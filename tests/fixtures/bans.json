@@ -1,0 +1,36 @@
+{
+  "source": "live_daemon",
+  "count": 5,
+  "bans": [
+    {
+      "kind": "ip",
+      "target": "203.0.113.77",
+      "verdict": "tarpit",
+      "expires_at_ms": 1798120248060
+    },
+    {
+      "kind": "ip",
+      "target": "203.0.113.140",
+      "verdict": "tarpit",
+      "expires_at_ms": 1798120248084
+    },
+    {
+      "kind": "ip",
+      "target": "203.0.113.141",
+      "verdict": "tarpit",
+      "expires_at_ms": 1798120250092
+    },
+    {
+      "kind": "ip",
+      "target": "203.0.113.142",
+      "verdict": "tarpit",
+      "expires_at_ms": 1798120252101
+    },
+    {
+      "kind": "ip",
+      "target": "198.51.100.23",
+      "verdict": "drop",
+      "expires_at_ms": 1798122052107
+    }
+  ]
+}

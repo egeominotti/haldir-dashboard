@@ -1,0 +1,157 @@
+//! Types shared with the browser. `ui/src/lib/types.ts` mirrors this file.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+/// How a request ended. Observing nodes detect without stopping, so they only ever say `Seen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Allowed,
+    Seen,
+    Trapped,
+    Dropped,
+}
+
+impl Verdict {
+    /// Allowlisted traffic is recorded by Haldir but is not a threat.
+    pub const fn is_threat(self) -> bool {
+        !matches!(self, Self::Allowed)
+    }
+}
+
+/// Part of Haldir that recognised the threat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Layer {
+    Canary,
+    Exploit,
+    Waf,
+    ApiDecoy,
+    Ssh,
+    DecoyService,
+    Kernel,
+    Sentinel,
+    Peer,
+    Operator,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ThreatEvent {
+    /// Assigned by the fleet on arrival; zero until then.
+    pub id: u64,
+    pub ts: u64,
+    pub node: Arc<str>,
+    pub verdict: Verdict,
+    pub ip: Option<Arc<str>>,
+    /// The address when there is one, otherwise the workload or session.
+    pub actor: Arc<str>,
+    pub class: Arc<str>,
+    pub layer: Layer,
+    pub kind: Arc<str>,
+    /// Requested path or, for a fake service, what was asked of it.
+    pub path: Option<Arc<str>>,
+    pub offense: Option<u32>,
+    pub canary: Option<Arc<str>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Link {
+    Connecting,
+    Live,
+    Stale,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Counts {
+    pub trapped: u32,
+    pub dropped: u32,
+    pub seen: u32,
+}
+
+impl Counts {
+    pub const fn add(&mut self, verdict: Verdict) {
+        match verdict {
+            Verdict::Allowed => {}
+            Verdict::Seen => self.seen += 1,
+            Verdict::Trapped => self.trapped += 1,
+            Verdict::Dropped => self.dropped += 1,
+        }
+    }
+}
+
+/// Everything known about a node. `None` means "not known", which the interface never shows as 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeView {
+    pub id: Arc<str>,
+    pub link: Link,
+    pub error: Option<String>,
+    pub last_seen: Option<u64>,
+    pub version: Option<String>,
+    pub mode: Option<String>,
+    pub shadow: Option<bool>,
+    pub supported: bool,
+    /// The server answers and Haldir does not.
+    pub stopped: bool,
+    pub service_since: Option<u64>,
+    pub landlock: Option<bool>,
+    pub dead_letters: Option<u64>,
+    pub bans: Option<usize>,
+    pub allowed_total: Option<u64>,
+    pub maze_pages: Option<u64>,
+    pub live_events: bool,
+    /// Start of the event history read from this node.
+    pub history_from: Option<u64>,
+    pub peers: Vec<String>,
+    /// Networks it never stops.
+    pub allowlist: Vec<String>,
+    pub hour: Counts,
+}
+
+impl NodeView {
+    pub fn new(id: &str) -> Self {
+        Self {
+            id: Arc::from(id),
+            link: Link::Connecting,
+            error: None,
+            last_seen: None,
+            version: None,
+            mode: None,
+            shadow: None,
+            supported: true,
+            stopped: false,
+            service_since: None,
+            landlock: None,
+            dead_letters: None,
+            bans: None,
+            allowed_total: None,
+            maze_pages: None,
+            live_events: false,
+            history_from: None,
+            peers: Vec::new(),
+            allowlist: Vec::new(),
+            hour: Counts::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Ban {
+    pub node: Arc<str>,
+    pub kind: String,
+    pub target: String,
+    /// Set when only one browser at that address is stopped, not everyone there.
+    pub session: Option<String>,
+    pub verdict: Verdict,
+    /// `None` for a permanent ban.
+    pub expires: Option<u64>,
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}

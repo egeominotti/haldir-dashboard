@@ -1,0 +1,10 @@
+{
+  "decision": "tarpit",
+  "uri": "/?q=1%27%20OR%201=1--",
+  "normalized_path": "/",
+  "client_ip": "203.0.113.9",
+  "allowlisted": false,
+  "shadow_mode": false,
+  "matched": "zero_rule_waf:syntactic_sqli:sqli:boolean_tautology",
+  "detail": "matched Zero-Rule WAF `syntactic_sqli` (`sqli:boolean_tautology` in query, mode=tarpit)"
+}

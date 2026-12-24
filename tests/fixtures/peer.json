@@ -1,0 +1,15 @@
+{
+  "healthy": true,
+  "local_node_id": "6858d1b3b774bde5",
+  "local_version": "0.3.6",
+  "local_online": true,
+  "local_active_bans": 5,
+  "local_outbox_dead_letter": 0,
+  "local_cert_serial": null,
+  "local_cert_days_remaining": null,
+  "anti_entropy_secs": 300,
+  "self_heal_enabled": true,
+  "revoked_node_ids_count": 0,
+  "revoked_cert_serials_count": 0,
+  "peers": []
+}

@@ -1,0 +1,33 @@
+{
+  "healthy": true,
+  "version": "haldir 0.3.6",
+  "binary": "/usr/local/bin/haldir",
+  "config_path": "haldir.toml",
+  "checks": [
+    {
+      "name": "binary",
+      "status": "ok",
+      "detail": "haldir 0.3.6 (/usr/local/bin/haldir)"
+    },
+    {
+      "name": "config",
+      "status": "ok",
+      "detail": "valid (haldir.toml) mode=standalone shadow=false h2=true h3=false ws=true waf=true dlp=false ssh=true decoys=false sink=stealth xdp_ifaces=0 peers=0"
+    },
+    {
+      "name": "files",
+      "status": "ok",
+      "detail": "6 sensitive key/SQLite file(s) symlink-safe & mode-0600"
+    },
+    {
+      "name": "daemon",
+      "status": "ok",
+      "detail": "reachable (http://127.0.0.1:38490/healthz) landlock=false dead_letters=0 xdp_drops=0"
+    },
+    {
+      "name": "kernel",
+      "status": "ok",
+      "detail": "macos aarch64 (userspace mode; Linux required for XDP & Landlock)"
+    }
+  ]
+}

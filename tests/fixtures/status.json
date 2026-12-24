@@ -1,0 +1,16 @@
+{
+  "online": true,
+  "version": "haldir 0.3.6",
+  "mode": "standalone",
+  "shadow_mode": false,
+  "admin_url": "http://127.0.0.1:38490",
+  "landlock_enforced": false,
+  "active_bans": 5,
+  "canaries_active": 13,
+  "outbox_pending": 0,
+  "outbox_dead_letter": 0,
+  "llm_calls_total": 0,
+  "xdp_drop_total": 0,
+  "http3_requests": 0,
+  "websocket_upgrades": 0
+}
