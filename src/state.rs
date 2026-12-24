@@ -145,6 +145,10 @@ impl Fleet {
         events
     }
 
+    pub fn nodes(&self) -> Vec<NodeView> {
+        self.lock().nodes.clone()
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let mut s = self.lock();
         s.count_last_hour(now_ms());

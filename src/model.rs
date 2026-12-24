@@ -94,6 +94,8 @@ pub struct NodeView {
     pub mode: Option<String>,
     pub shadow: Option<bool>,
     pub supported: bool,
+    /// The server answers and Haldir does not.
+    pub stopped: bool,
     pub service_since: Option<u64>,
     pub landlock: Option<bool>,
     pub dead_letters: Option<u64>,
@@ -118,6 +120,7 @@ impl NodeView {
             mode: None,
             shadow: None,
             supported: true,
+            stopped: false,
             service_since: None,
             landlock: None,
             dead_letters: None,

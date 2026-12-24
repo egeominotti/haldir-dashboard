@@ -1,0 +1,125 @@
+//! Messages waiting for the webhook, and what was already said, kept in a file so that a restart
+//! neither loses nor repeats anything.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::alert::{Alert, spell};
+use super::decide::Decider;
+use super::webhook::{Outcome, Webhook};
+use crate::config;
+
+/// More than this waiting means nobody is reading. The oldest go first.
+const MAX: usize = 100;
+/// Until then a message is news. After that it says how old it is.
+const OLD_MS: u64 = 120_000;
+const FIRST_PAUSE_MS: u64 = 15_000;
+const LAST_PAUSE_MS: u64 = 300_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub at: u64,
+    pub kind: String,
+    pub node: Option<String>,
+    text: String,
+}
+
+impl Message {
+    pub fn new(alert: &Alert, now: u64) -> Self {
+        let node = alert.node().map(Into::into);
+        Self { at: now, kind: alert.kind().into(), node, text: alert.text(now) }
+    }
+
+    pub fn test(now: u64) -> Self {
+        let text = "This is a test from Haldir Dashboard. Alerts about your nodes will arrive here.";
+        Self { at: now, kind: "test".into(), node: None, text: text.into() }
+    }
+
+    pub fn text(&self, now: u64) -> String {
+        match now.saturating_sub(self.at) {
+            age if age >= OLD_MS => format!("{} ago: {}", spell(age), self.text),
+            _ => self.text.clone(),
+        }
+    }
+}
+
+/// Everything worth keeping between two runs.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Memory {
+    pub decider: Decider,
+    waiting: VecDeque<Message>,
+    #[serde(skip)]
+    file: PathBuf,
+    #[serde(skip)]
+    saved: String,
+    #[serde(skip)]
+    next_try: u64,
+    #[serde(skip)]
+    pause: u64,
+}
+
+impl Memory {
+    /// A file that cannot be read costs a repeated message, not the watch.
+    pub fn load(file: &Path) -> Self {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        let memory: Self = serde_json::from_str(&text).unwrap_or_default();
+        Self { file: file.to_path_buf(), saved: text, ..memory }
+    }
+
+    /// Writes the file when something changed.
+    pub fn save(&mut self) -> Result<(), String> {
+        let text = serde_json::to_string(self).map_err(|err| err.to_string())?;
+        if text != self.saved {
+            config::replace(&self.file, &text)
+                .map_err(|err| format!("cannot save {}: {err}", self.file.display()))?;
+            self.saved = text;
+        }
+        Ok(())
+    }
+
+    pub fn push(&mut self, message: Message) {
+        self.waiting.push_back(message);
+        while self.waiting.len() > MAX {
+            self.waiting.pop_front();
+        }
+    }
+
+    /// Without a webhook there is nobody to wait for.
+    pub fn forget(&mut self) {
+        self.waiting.clear();
+    }
+
+    pub fn try_now(&mut self) {
+        (self.next_try, self.pause) = (0, 0);
+    }
+
+    /// Sends the oldest message, if it is time to. Returns a line for the terminal.
+    pub async fn deliver(&mut self, webhook: &Webhook, now: u64) -> Option<String> {
+        // A clock set back must not stop deliveries.
+        if now < self.next_try && self.next_try - now <= LAST_PAUSE_MS {
+            return None;
+        }
+        let outcome = webhook.send(self.waiting.front()?, now).await;
+        match outcome {
+            Outcome::Later(why) => {
+                let first = self.pause == 0;
+                self.pause = (self.pause * 2).clamp(FIRST_PAUSE_MS, LAST_PAUSE_MS);
+                self.next_try = now + self.pause;
+                first.then(|| format!("The webhook cannot be reached, messages will wait: {why}."))
+            }
+            Outcome::Sent => {
+                let waited = self.pause > 0;
+                self.waiting.pop_front();
+                self.try_now();
+                waited.then(|| "The webhook works again.".to_owned())
+            }
+            Outcome::Refused(why) => {
+                self.waiting.pop_front();
+                Some(format!("The webhook refused a message: {why}."))
+            }
+        }
+    }
+}

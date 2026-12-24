@@ -2,10 +2,12 @@
 
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+use crate::watch::webhook::Webhook;
 
 /// The name of this computer in the list of nodes. It is reached without ssh.
 pub const THIS_COMPUTER: &str = "localhost";
@@ -17,6 +19,23 @@ pub struct Config {
     pub ssh_config: Option<PathBuf>,
     #[serde(default)]
     pub nodes: Vec<NodeConfig>,
+    #[serde(default)]
+    pub alerts: Alerts,
+}
+
+/// Where `haldir-dashboard watch` sends its messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Alerts {
+    pub webhook: Option<Webhook>,
+    /// Notifications on this computer.
+    pub desktop: bool,
+}
+
+impl Alerts {
+    pub const fn any(&self) -> bool {
+        self.webhook.is_some() || self.desktop
+    }
 }
 
 /// Only `host` is needed when Haldir runs as the systemd service `haldir`.
@@ -115,13 +134,33 @@ fn parse(path: &Path, text: &str) -> Result<Config, String> {
     let wrong = |why: &str| {
         format!("{} has a mistake and was left as it is. Fix it and try again.\n{why}", path.display())
     };
-    let config: Config = toml::from_str(text).map_err(|err| wrong(err.to_string().trim_end()))?;
+    let config: Config = toml::from_str(text).map_err(|err| wrong(&explain(text, &err)))?;
+    if let Some(Err(why)) = config.alerts.webhook.as_ref().map(Webhook::check) {
+        return Err(wrong(&why));
+    }
     for (at, node) in config.nodes.iter().enumerate() {
         if config.nodes.iter().skip(at + 1).any(|other| other.host == node.host) {
             return Err(wrong(&format!("The node `{}` is listed twice.", node.host.as_str())));
         }
     }
     Ok(config)
+}
+
+/// The parser quotes the line with the mistake, which must not show the address of a webhook.
+fn explain(text: &str, err: &toml::de::Error) -> String {
+    let said = err.to_string();
+    if !said.contains("webhook") && !said.contains("//") {
+        return said.trim_end().to_owned();
+    }
+    let start = err.span().map_or(0, |s| s.start);
+    let line = text.bytes().take(start).filter(|b| *b == b'\n').count() + 1;
+    format!(
+        "Line {line} cannot be understood. A webhook is written as `webhook = \"https://...\"` below `[alerts]`."
+    )
+}
+
+pub fn others_can_read(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
 }
 
 /// Adds the hosts that are not listed yet. New entries go at the end of the text, so comments
@@ -146,17 +185,18 @@ pub fn add(path: &Path, hosts: &[Host]) -> Result<Config, String> {
             path.display()
         ));
     }
-    write(path, &text).map_err(|err| format!("Cannot save {}: {err}.", path.display()))?;
+    replace(path, &text).map_err(|err| format!("Cannot save {}: {err}.", path.display()))?;
     Ok(config)
 }
 
-/// Replaces the file in one step, so a crash leaves the old or the new one and never half.
-fn write(path: &Path, text: &str) -> std::io::Result<()> {
+/// Replaces a private file in one step, so a crash leaves the old or the new one and never half.
+pub(crate) fn replace(path: &Path, text: &str) -> std::io::Result<()> {
     // Follows a link, as people keep these files in a dotfiles repository.
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = path.parent().unwrap_or(Path::new("/"));
     fs::create_dir_all(dir)?;
-    let temporary = dir.join(format!(".dashboard.toml.{}", std::process::id()));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temporary = dir.join(format!(".{name}.{}", std::process::id()));
     let _ = fs::remove_file(&temporary);
     let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
     let done = file

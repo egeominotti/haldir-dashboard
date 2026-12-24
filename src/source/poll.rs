@@ -101,6 +101,7 @@ impl Watcher {
             format!("{} systemctl status haldir", self.ssh.by_hand(&self.remote.node.host))
         };
         self.fleet.update_node(id, |n| {
+            n.stopped = true;
             n.link = if n.last_seen.is_some() { Link::Stale } else { Link::Error };
             n.error = Some(format!("Haldir is not running on `{id}`. Look at `{by_hand}`."));
         });

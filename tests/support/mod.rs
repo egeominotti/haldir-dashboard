@@ -1,6 +1,8 @@
 //! A real Haldir and a real sshd, both temporary, on loopback and on free ports.
 #![allow(dead_code, clippy::unwrap_used, clippy::panic)]
 
+pub mod receiver;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
