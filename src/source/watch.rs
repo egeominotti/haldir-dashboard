@@ -27,7 +27,9 @@ use crate::state::Fleet;
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LAST_PAUSE: Duration = Duration::from_secs(60);
 const EVENTS_EVERY: Duration = Duration::from_secs(1);
-const FACTS_EVERY: Duration = Duration::from_secs(60);
+const NAMES_EVERY: Duration = Duration::from_secs(5);
+/// Facts are read again after naming the peers this many times: once a minute.
+const FACTS_EVERY: u32 = 12;
 /// Peers that did not answer are looked for again after this many rounds of facts.
 const PEERS_EVERY: u32 = 5;
 
@@ -135,7 +137,11 @@ impl Watcher {
         let id = self.remote.id();
         let Some(log) = log else {
             signs.caught_up.store(true, Relaxed);
-            self.fleet.update_node(id, |n| n.live_events = false);
+            self.fleet.update_node(id, |n| {
+                n.live_events = false;
+                // From now on nothing is known, also if there was a log before.
+                n.history_from = None;
+            });
             return std::future::pending().await;
         };
         let stopped = || Failure::passing(format!("Reading the events of `{id}` stopped. Trying again."));
@@ -171,7 +177,7 @@ impl Watcher {
                 self.fleet.update_node(id, |n| {
                     n.live_events = true;
                     // The fleet may have moved it, to make room for newer events.
-                    start = from.or(n.history_from);
+                    start = from.or(n.history_from).or_else(|| Some(now_ms()));
                     n.history_from = start;
                 });
                 if !events.is_empty() {
@@ -218,9 +224,12 @@ impl Watcher {
                     known.extend(status.identified());
                 }
             }
-            let peers = self.mesh.names(&now.peer_urls, &known);
-            self.fleet.update_node(id, |n| n.peers = peers);
-            sleep(FACTS_EVERY).await;
+            // Costs nothing, and a peer gets its name as soon as it is connected too.
+            for _ in 0..FACTS_EVERY {
+                let peers = self.mesh.names(&now.peer_urls, &known);
+                self.fleet.update_node(id, |n| n.peers = peers);
+                sleep(NAMES_EVERY).await;
+            }
             // A failure here is noticed sooner by those who read all the time.
             if let Ok(facts) = facts(shell, at, &self.remote.node).await {
                 if facts.admin != first.admin || facts.audit != first.audit {

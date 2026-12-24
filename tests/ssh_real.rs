@@ -105,7 +105,8 @@ async fn what_needs_a_person_says_what_to_do() {
     fs::write(&toml, good.replace("haldir.toml", "missing.toml")).unwrap();
     problem(&["configuration of Haldir on `aurora` cannot be read", "No such file"]).await;
     fs::write(&toml, good + "user = \"nobody-here\"\n").unwrap();
-    problem(&["needs the user `nobody-here`", "sudo visudo"]).await;
+    // As root this is `runuser`, otherwise `sudo`; both say who is missing.
+    problem(&["nobody-here", "`aurora`"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

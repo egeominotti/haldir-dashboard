@@ -3,6 +3,9 @@
 
 mod support;
 
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
 use haldir_dashboard::source::{ReadCommand, SafeUri};
 use support::{Dashboard, Haldir, configure, haldir_bin, recent, temp_dir};
 
@@ -40,4 +43,41 @@ async fn this_computer_is_watched_and_answers() {
         (answer["uri"].as_str(), answer["client_ip"].as_str()),
         (Some(uri.as_str()), Some("2001:db8::9"))
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_version_stays_visible_but_is_not_supported() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let haldir = Haldir::start(&bin, dir.path());
+    configure(dir.path(), "localhost", &haldir);
+    let newer = dir.path().join("newer");
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 'haldir 0.4.0' && exit\nexec '{}' \"$@\"\n",
+        bin.display()
+    );
+    fs::write(&newer, script).unwrap();
+    fs::set_permissions(&newer, fs::Permissions::from_mode(0o755)).unwrap();
+    let toml = dir.path().join(".haldir/dashboard.toml");
+    let text = fs::read_to_string(&toml).unwrap();
+    let (kept, _) = text.split_once("binary = ").unwrap();
+    fs::write(&toml, format!("{kept}binary = \"{}\"\n", newer.display())).unwrap();
+
+    let dashboard = Dashboard::open(dir.path()).await;
+    let view = dashboard.live("localhost").await;
+    assert_eq!((view.version.as_deref(), view.supported), (Some("0.4.0"), false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_an_audit_log_nothing_is_claimed_about_the_past() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let mut haldir = Haldir::start(&bin, dir.path());
+    let text = fs::read_to_string(&haldir.config).unwrap();
+    fs::write(&haldir.config, text.replace("audit_jsonl_path", "# audit_jsonl_path")).unwrap();
+    haldir.restart();
+    configure(dir.path(), "localhost", &haldir);
+    let dashboard = Dashboard::open(dir.path()).await;
+    let view = dashboard.live("localhost").await;
+    assert_eq!((view.live_events, view.history_from), (false, None));
 }
