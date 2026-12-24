@@ -1,6 +1,6 @@
 # Haldir Dashboard
 
-A local web interface to watch a fleet of [Haldir](https://github.com/egeominotti/haldir) nodes from one place: nodes, threats, attackers, bans, canaries and mesh health.
+A local web interface to watch and control a fleet of [Haldir](https://github.com/egeominotti/haldir) nodes from one place: nodes, threats, attackers, bans, canaries and mesh health.
 
 It is one program that runs on your own computer, macOS or Linux. It reaches your servers through the SSH access you already have, and nothing is installed on them.
 
@@ -11,11 +11,7 @@ It is one program that runs on your own computer, macOS or Linux. It reaches you
 
 **No release has been published yet**, so the install command below does not work today. Until then, [build from source](#build-from-source).
 
-The work is split into three stages:
-
-1. **See** (in progress): watch the fleet, read-only. This is what this page describes.
-2. **Act** (planned): ban and unban, mint canaries, requeue failed deliveries, export reports.
-3. **Govern** (planned): edit configuration, switch between observing and enforcing, update nodes.
+Everything on this page works when built from source. Still missing: exporting reports, bait snippets and the WordPress plugin, managing mesh certificates, and Tetragon policies.
 
 ## Install
 
@@ -48,6 +44,24 @@ haldir-dashboard --demo
 | `--no-open` | Print the link without opening the browser |
 | `--version`, `--help` | Print and exit |
 | `watch` | Send [alerts](#alerts) instead of showing the page |
+
+## Changing a node
+
+Blocks, decoys, configuration, observing or enforcing, restart, update and going back to the previous version can all be done from the page. Every change works the same way:
+
+1. **It is explained first**, per node: what will happen, what could go wrong, and the lines that change in `haldir.toml`. Nothing has happened yet.
+2. **You confirm.** The confirmation lasts two minutes and works once.
+3. **It is checked.** "Done" means that the node was read again and shows it. If the connection drops halfway, the dashboard waits for the node and looks; if it still cannot tell, it says "not confirmed".
+
+A new configuration is validated by Haldir before it replaces the file. If Haldir does not run with it, the previous file comes back by itself. A copy is kept next to it either way. Restarts, updates and configuration changes go one node at a time and stop at the first problem.
+
+Everything done from the page is listed in **Activity** and kept in `~/.haldir/dashboard-actions.jsonl`. The value of a decoy is shown once and never written there.
+
+These changes need `root`, or a user with `sudo` that does not ask for a password. Without it, blocks and decoys still work if you can become the user that runs Haldir; the rest says what is missing.
+
+### Someone was stopped by mistake
+
+Press `⌘K` or `Ctrl K` and type the address. The panel says whether it can get in, on which nodes it is stopped and why. **Unblock** lets it in now. **Never block** adds it to `allowlist_cidrs`, so it is not stopped again; the list is under Bans.
 
 ## Alerts
 
@@ -89,7 +103,7 @@ SSH never stops to ask for a password or a passphrase: load your key in the agen
 
 ## Security
 
-- **Read-only.** Stage 1 never changes anything on a node.
+- **Nothing changes without a yes.** Reading never changes a node, and every action waits for your confirmation.
 - **This computer only.** It listens on `127.0.0.1`, and there is no option to change that.
 - **One link per start.** The link printed in the terminal holds a code that works once. Without it, no data is served.
 - **Other sites are kept out.** `Host` and `Origin` are checked on every request, and the page loads nothing from other sites.

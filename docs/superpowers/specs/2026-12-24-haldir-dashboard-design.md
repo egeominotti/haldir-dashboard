@@ -128,7 +128,7 @@ A node that stops answering keeps its last values with their age ("last seen 40s
 
 ## 5. Full control
 
-Every action has four steps: **prepare** (the dashboard works out what will happen), **confirm** (node, effect, duration), **run**, **verify** (state read back from the node). A prepared action expires after 60 seconds and works once. Without verification the outcome is "not confirmed", never "done".
+Every action has four steps: **prepare** (the dashboard works out what will happen), **confirm** (node, effect, duration), **run**, **verify** (state read back from the node). A prepared action expires after 120 seconds and works once. Without verification the outcome is "not confirmed", never "done".
 
 | Stage | Capability | Haldir command |
 |---|---|---|
@@ -151,7 +151,10 @@ Every action has four steps: **prepare** (the dashboard works out what will happ
 **Rules that come from Haldir's code:**
 
 - A manual ban goes through the node's queue, so it is not instant. The dashboard shows "being delivered" until the address appears in the active bans.
-- `ban-cidr` records a real ban even on an observing node, and it can reach a firewall, Cloudflare or other peers. The confirmation lists the configured destinations. The exact effect must be tested on a VM before the button is enabled for observing nodes.
+- `ban-cidr` records a real ban even on an observing node, and it can reach a firewall, Cloudflare or other peers. The confirmation lists the configured destinations. Tested on a VM with 0.3.6: on an observing node a manual ban really blocks, and the confirmation says so.
+- `unban <ip>` answers "unbanned" but leaves a ban of `<ip>/32`. The dashboard lifts both, then reads the list. A ban of a network around the address stays, and is named.
+- Haldir can stop one browser at an address (`<ip> (session:…)`). It is found by its address, and `unban <ip>` lifts it.
+- Without systemd, `haldir reload` signals the first Haldir it finds. The dashboard picks the process by its configuration instead.
 - Haldir refuses to ban networks covered by `allowlist_cidrs`. The dashboard also warns when a network contains the address it connects from.
 - Commands that open the database run as the service user, even to read, so no files owned by `root` are left behind.
 - The mesh certificate authority key stays on the user's computer. It is never sent to a node or to the browser. Creating certificates therefore needs `haldir` installed locally; if it is missing, the screen says so.
@@ -165,6 +168,8 @@ Every action has four steps: **prepare** (the dashboard works out what will happ
 5. Keep a dated backup, then replace the file atomically, preserving owner and permissions.
 6. Reload or restart, then check the service, `/healthz` and the accepted and rejected reload counters.
 7. If a check fails, restore the backup, apply it again and say so plainly.
+
+**A lost connection is not a failure.** Reading, and orders that can safely be given twice, wait up to 45 seconds for the node and go on. What cannot be repeated, or stays unknown, ends as "not confirmed". If the dashboard itself is closed while a new file is being applied, nobody puts the old one back: Activity then shows the action as started, with no outcome.
 
 Across several nodes this runs one node at a time and stops at the first error. Before a restart the dashboard warns that, while Haldir is down, what visitors get depends on the site's proxy.
 
@@ -218,7 +223,7 @@ Only visible rows are drawn, updates are grouped per frame, and a dependency is 
 ## 9. Stages
 
 1. **See:** connection, collection, Fleet, Threats, Bans, node and attacker panels, read-only Canaries and Mesh, installer, first release.
-2. **Act:** action engine, Activity, bans, canaries, deliveries, alerts, reports.
-3. **Govern:** configuration, observing/enforcing, service, updates and rollback, kernel policies, mesh.
+2. **Act:** action engine, Activity, bans, canaries, deliveries, alerts. Still to do: reports, planting decoy files, bait snippets.
+3. **Govern:** configuration, observing/enforcing, service, updates and rollback. Still to do: kernel policies, mesh.
 
 Each stage has its own plan, is useful on its own and ships through the same installer.
