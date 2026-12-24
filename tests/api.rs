@@ -22,7 +22,8 @@ fn app() -> App {
     demo::fill(&fleet);
     let sources: HashMap<_, _> =
         demo::DemoNode::all().map(|(id, n)| (id.to_owned(), Arc::new(Source::Demo(n)))).collect();
-    App { fleet, session: Arc::new(Session::new(7420).unwrap()), sources: Arc::new(Sources::new(sources)) }
+    let session = Arc::new(Session::new(7420).unwrap());
+    App { fleet, session, sources: Arc::new(Sources::new(sources)), nodes: None }
 }
 
 fn cookie(app: &App) -> String {

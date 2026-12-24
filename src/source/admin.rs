@@ -1,0 +1,97 @@
+//! Asks Haldir's admin API over one connection that stays open between questions.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::body::{Buf, Bytes};
+use hyper::client::conn::http1::{SendRequest, handshake};
+use hyper::{Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use tokio::net::{TcpStream, UnixStream};
+
+const LIMIT: Duration = Duration::from_secs(8);
+/// Tens of thousands of bans fit.
+const MAX_BODY: usize = 16 << 20;
+
+#[derive(Debug, Clone)]
+pub enum Endpoint {
+    Unix(PathBuf),
+    Tcp(SocketAddr),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AdminError {
+    /// Nobody listens: Haldir is not running.
+    Closed,
+    /// No answer in time: the connection may be gone.
+    Silent,
+    /// It answered, but not with what was asked.
+    Refused(StatusCode),
+}
+
+pub struct Admin {
+    endpoint: Endpoint,
+    open: Option<SendRequest<Empty<Bytes>>>,
+}
+
+impl Admin {
+    pub const fn new(endpoint: Endpoint) -> Self {
+        Self { endpoint, open: None }
+    }
+
+    pub async fn get(&mut self, path: &str) -> Result<String, AdminError> {
+        let result = tokio::time::timeout(LIMIT, async {
+            // A connection kept from last time may have been closed by the other side.
+            let kept = self.open.is_some();
+            match self.ask(path).await {
+                Err(AdminError::Closed) if kept => self.ask(path).await,
+                other => other,
+            }
+        });
+        let result = result.await.unwrap_or(Err(AdminError::Silent));
+        if result.is_err() {
+            self.open = None;
+        }
+        result
+    }
+
+    async fn ask(&mut self, path: &str) -> Result<String, AdminError> {
+        let mut sender = match self.open.take() {
+            Some(sender) => sender,
+            None => self.connect().await?,
+        };
+        let request = Request::get(path).header("host", "localhost").body(Empty::new());
+        let request = request.map_err(|_| AdminError::Closed)?;
+        let response = sender.send_request(request).await.map_err(|_| AdminError::Closed)?;
+        let status = response.status();
+        let body = Limited::new(response.into_body(), MAX_BODY).collect().await;
+        let mut body = body.map_err(|_| AdminError::Closed)?.aggregate();
+        self.open = Some(sender);
+        if !status.is_success() {
+            return Err(AdminError::Refused(status));
+        }
+        let bytes = body.copy_to_bytes(body.remaining());
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn connect(&self) -> Result<SendRequest<Empty<Bytes>>, AdminError> {
+        match &self.endpoint {
+            Endpoint::Unix(path) => {
+                let stream = UnixStream::connect(path).await.map_err(|_| AdminError::Closed)?;
+                let (sender, connection) =
+                    handshake(TokioIo::new(stream)).await.map_err(|_| AdminError::Closed)?;
+                tokio::spawn(connection);
+                Ok(sender)
+            }
+            Endpoint::Tcp(address) => {
+                let stream = TcpStream::connect(address).await.map_err(|_| AdminError::Closed)?;
+                let (sender, connection) =
+                    handshake(TokioIo::new(stream)).await.map_err(|_| AdminError::Closed)?;
+                tokio::spawn(connection);
+                Ok(sender)
+            }
+        }
+    }
+}

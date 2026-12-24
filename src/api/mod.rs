@@ -2,6 +2,7 @@
 
 mod charts;
 mod fleet;
+mod setup;
 mod stream;
 
 use std::collections::HashMap;
@@ -19,6 +20,7 @@ use serde_json::json;
 use tokio::sync::RwLock;
 
 use crate::assets;
+use crate::nodes::Nodes;
 use crate::session::{self, Session};
 use crate::source::{Source, SourceError};
 use crate::state::Fleet;
@@ -30,6 +32,8 @@ pub struct App {
     pub fleet: Fleet,
     pub session: Arc<Session>,
     pub sources: Arc<Sources>,
+    /// `None` in a demo.
+    pub nodes: Option<Arc<Nodes>>,
 }
 
 /// A status and a sentence the reader can act on.
@@ -72,6 +76,9 @@ pub fn router(app: App) -> Router {
         .route("/api/campaigns", get(fleet::campaigns))
         .route("/api/nodes/{id}/doctor", get(fleet::doctor))
         .route("/api/nodes/{id}/check", post(fleet::check))
+        .route("/api/setup/hosts", get(setup::hosts))
+        .route("/api/setup/probe", post(setup::probe))
+        .route("/api/setup/nodes", post(setup::add))
         .fallback(assets::serve)
         .layer(middleware::from_fn_with_state(app.clone(), session::guard))
         .layer(middleware::from_fn(security_headers))

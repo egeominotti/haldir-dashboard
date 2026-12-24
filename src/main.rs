@@ -1,14 +1,17 @@
 use std::collections::HashMap;
 use std::error::Error;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use haldir_dashboard::api::{App, Sources, router};
+use haldir_dashboard::nodes::Nodes;
 use haldir_dashboard::session::Session;
 use haldir_dashboard::source::{Source, demo};
 use haldir_dashboard::state::Fleet;
 use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
 
 const HELP: &str = "\
 Watch a Haldir fleet from your browser.
@@ -84,17 +87,41 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         demo::fill(&fleet);
         tokio::spawn(demo::run(fleet.clone()));
     }
+    let sources = Arc::new(Sources::new(sources));
+    let nodes = if options.demo {
+        None
+    } else {
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+        let home = home.ok_or("HOME is not set, so ~/.haldir/dashboard.toml cannot be found")?;
+        Some(Arc::new(Nodes::open(&home, fleet.clone(), Arc::clone(&sources)).await?))
+    };
     tokio::spawn(publish(fleet.clone()));
     let link = session.link();
     println!("Haldir Dashboard is running. Open {link}\nPress Ctrl+C to stop.");
     if options.open {
         open_browser(&link);
     }
-    let app = App { fleet, session, sources: Arc::new(Sources::new(sources)) };
+    let app = App { fleet, session, sources, nodes: nodes.clone() };
     // Live streams never end on their own, so stopping does not wait for them.
+    let ended = tokio::select! {
+        served = axum::serve(listener, router(app)) => served,
+        stopped = stopped() => stopped,
+    };
+    if let Some(nodes) = nodes {
+        nodes.close().await;
+    }
+    Ok(ended?)
+}
+
+/// Ctrl+C, a closed terminal or a polite `kill`.
+async fn stopped() -> std::io::Result<()> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
-        served = axum::serve(listener, router(app)) => served?,
-        signal = tokio::signal::ctrl_c() => signal?,
+        _ = interrupt.recv() => {}
+        _ = hangup.recv() => {}
+        _ = terminate.recv() => {}
     }
     Ok(())
 }
