@@ -236,12 +236,20 @@ pub fn bans(node: &str, text: &str) -> Result<Vec<Ban>, serde_json::Error> {
     }
     let node: Arc<str> = Arc::from(node);
     let body: Body = serde_json::from_str(text)?;
-    let ban = |e: Entry| Ban {
-        node: Arc::clone(&node),
-        kind: clean(&e.kind, 32),
-        target: clean(&e.target, 256),
-        verdict: if e.verdict == "tarpit" { Verdict::Trapped } else { Verdict::Dropped },
-        expires: (e.expires_at_ms > 0).then_some(e.expires_at_ms),
+    let ban = |e: Entry| {
+        // `192.0.2.1 (session:6e68a3aa)`
+        let (target, session) = match e.target.split_once(" (session:") {
+            Some((ip, rest)) if e.kind == "session" => (ip, Some(clean(rest.trim_end_matches(')'), 32))),
+            _ => (&*e.target, None),
+        };
+        Ban {
+            node: Arc::clone(&node),
+            kind: clean(&e.kind, 32),
+            target: clean(target, 256),
+            session,
+            verdict: if e.verdict == "tarpit" { Verdict::Trapped } else { Verdict::Dropped },
+            expires: (e.expires_at_ms > 0).then_some(e.expires_at_ms),
+        }
     };
     Ok(body.bans.into_iter().map(ban).collect())
 }

@@ -34,8 +34,9 @@
     {#each stopped as p (p.node)}
       <div class="place">
         <b>{p.node}</b>
-        {#each p.bans as b (b.kind + b.target)}
+        {#each p.bans as b (`${b.kind}|${b.target}|${b.session}`)}
           <p><Mark verdict={b.verdict} text="{b.verdict}, {b.expires === null ? 'for good' : `${span(b.expires - fleet.now)} left`}" />
+            {#if b.session}<span class="note">Only one browser at this address. Others behind it get in.</span>{/if}
             {#if !same(b.target)}<span class="note">because of the network {b.target}. <button class="word" onclick={() => doing.ask({ do: 'lift', target: b.target }, [p.node])}>Unblock the network</button></span>{/if}</p>
         {/each}
         {#if p.stopped}<p class="why">Why: {kindWord(p.stopped.kind).toLowerCase()}{p.stopped.path ? `, ${p.stopped.path}` : ''}<small>{stamp(p.stopped.ts, fleet.now)}</small></p>

@@ -51,10 +51,10 @@
       <input class="field search" bind:value={text} placeholder="Filter by target or node" aria-label="Filter bans" spellcheck="false" autocomplete="off" />
       <div class="scroll"><table>
         <thead><tr><th>Target</th><th>Node</th><th>Effect</th><th>Kind</th><th>Lifts in</th><th><span class="sr">Actions</span></th></tr></thead>
-        <tbody>{#each found.slice(0, limit) as b (`${b.node}|${b.kind}|${b.target}`)}
-          <tr><td>{#if b.kind === 'ip'}<button class="word" onclick={() => view.selectActor(b.target)}>{b.target}</button>{:else}{b.target}{/if}</td>
+        <tbody>{#each found.slice(0, limit) as b (`${b.node}|${b.kind}|${b.target}|${b.session}`)}
+          <tr><td>{#if b.kind === 'ip' || b.kind === 'session'}<button class="word" onclick={() => view.selectActor(b.target)}>{b.target}</button>{:else}{b.target}{/if}</td>
             <td>{b.node}</td><td><Mark verdict={b.verdict} /></td><td>{b.kind}</td><td>{b.expires === null ? 'permanent' : span(b.expires - fleet.now)}</td>
-            <td class="num">{#if b.kind === 'ip' || b.kind === 'cidr'}<button class="word" onclick={() => doing.ask({ do: 'lift', target: b.target }, bans.filter((o) => o.target === b.target).map((o) => o.node))}>Unblock</button>{/if}</td></tr>
+            <td class="num">{#if b.kind === 'ip' || b.kind === 'cidr' || b.kind === 'session'}<button class="word" onclick={() => doing.ask({ do: 'lift', target: b.target }, bans.filter((o) => o.target === b.target).map((o) => o.node))}>Unblock</button>{/if}</td></tr>
         {:else}<tr><td colspan="6">No ban matches.</td></tr>{/each}</tbody>
       </table></div>
       {#if found.length > limit}<button class="btn more" onclick={() => (limit += 500)}>Show {Math.min(500, found.length - limit)} more of {found.length - limit}</button>{/if}

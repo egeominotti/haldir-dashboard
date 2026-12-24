@@ -45,6 +45,7 @@ impl DemoNode {
                 bans.retain(|b| !is(b, *target));
                 bans.push(Ban {
                     node: Arc::from(id),
+                    session: None,
                     kind: "cidr".into(),
                     target: target.network().to_string(),
                     verdict: Verdict::Dropped,

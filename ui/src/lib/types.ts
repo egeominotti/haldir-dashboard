@@ -15,7 +15,7 @@ export interface NodeView {
   live_events: boolean; history_from: number | null; peers: string[]; allowlist: string[]; hour: Counts;
 }
 export interface Snapshot { demo: boolean; version: string; now: number; nodes: NodeView[]; events: ThreatEvent[] }
-export interface Ban { node: string; kind: string; target: string; verdict: 'trapped' | 'dropped'; expires: number | null }
+export interface Ban { node: string; kind: string; target: string; session: string | null; verdict: 'trapped' | 'dropped'; expires: number | null }
 export interface NodeSeries { covered: [number, number] | null; trapped: number[]; dropped: number[]; seen: number[] }
 export interface Series { from: number; to: number; bucket_ms: number; nodes: Record<string, NodeSeries> }
 export interface FlowLink { kind: string; layer: Layer; node: string; verdict: Verdict; count: number }

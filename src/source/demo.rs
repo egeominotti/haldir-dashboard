@@ -70,6 +70,7 @@ fn bans(node: &str, events: &[ThreatEvent], now: u64) -> Vec<Ban> {
         if seen.insert(&*e.actor) && e.ts + ttl > now {
             out.push(Ban {
                 node: Arc::from(node),
+                session: None,
                 kind: "ip".into(),
                 target: e.actor.to_string(),
                 verdict: e.verdict,

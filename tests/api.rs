@@ -173,6 +173,7 @@ fn the_trap_lists_only_who_is_inside_now() {
     let soon = now_ms() + 60_000;
     let ban = |node: &str, target: &str, verdict, expires| Ban {
         node: Arc::from(node),
+        session: None,
         kind: "ip".into(),
         target: target.into(),
         verdict,

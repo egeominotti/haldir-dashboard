@@ -60,7 +60,10 @@ impl Remote {
         let kept = backup.as_ref().map(|b| format!(" The previous file is {b}.")).unwrap_or_default();
         let why = match self.apply(&ready, how).await {
             Ok(health) if health.shadow_mode != shadow => "Haldir kept its old mode".to_owned(),
-            Ok(_) => return Ok((Status::Done, format!("Active now.{kept}"))),
+            Ok(_) => {
+                self.changed.notify_one();
+                return Ok((Status::Done, format!("Active now.{kept}")));
+            }
             // Going back needs the node too, and the new file may be fine.
             Err(Trouble::Lost(why)) => {
                 let text =

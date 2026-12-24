@@ -108,3 +108,10 @@ fn bans_are_read() {
     let forever = r#"{"bans":[{"kind":"cidr","target":"2001:db8::/64","verdict":"drop","expires_at_ms":0}]}"#;
     assert_eq!(parse::bans("n", forever).unwrap()[0].expires, None);
 }
+
+#[test]
+fn a_blocked_session_is_found_by_its_address() {
+    let text = r#"{"bans":[{"kind":"session","target":"2001:db8::9 (session:6e68a3aa)","verdict":"tarpit","expires_at_ms":5}]}"#;
+    let ban = parse::bans("n", text).unwrap().remove(0);
+    assert_eq!((ban.target.as_str(), ban.session.as_deref()), ("2001:db8::9", Some("6e68a3aa")));
+}

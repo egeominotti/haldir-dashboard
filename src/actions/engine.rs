@@ -131,6 +131,12 @@ impl Engine {
         {
             self.fleet.set_bans(&step.node, bans);
         }
+        if let (Ok(done), Work::Edit { new, shadow, .. }) = (&outcome, &step.work)
+            && done.status == Status::Done
+        {
+            let list = super::toml_edit::allowed(new).iter().map(ToString::to_string).collect();
+            self.fleet.update_node(&step.node, |n| (n.shadow, n.allowlist) = (Some(*shadow), list));
+        }
         let outcome = outcome.unwrap_or_else(|why| match why {
             Trouble::Refused(why) => Outcome::new(&step.node, Status::Failed, sentence(why)),
             Trouble::Lost(why) => {

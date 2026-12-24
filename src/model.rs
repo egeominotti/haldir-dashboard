@@ -143,6 +143,8 @@ pub struct Ban {
     pub node: Arc<str>,
     pub kind: String,
     pub target: String,
+    /// Set when only one browser at that address is stopped, not everyone there.
+    pub session: Option<String>,
     pub verdict: Verdict,
     /// `None` for a permanent ban.
     pub expires: Option<u64>,
