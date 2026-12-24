@@ -34,12 +34,13 @@
         {#if s.dropped}<i class="dropped" style:height="{Math.max(3, (s.dropped / peak) * 72)}px"></i>{/if}
         {#if s.trapped}<i class="trapped" style:height="{Math.max(3, (s.trapped / peak) * 72)}px"></i>{/if}
       </span>
-      <small>{i === 0 ? 'now' : i === HOURS ? 'later' : i > HOURS ? 'never' : i % 6 === 0 ? `${i}h` : ''}</small>
+      <small class={{ edge: i === HOURS }}>{i === 0 ? 'now' : i === HOURS ? 'later' : i > HOURS ? 'never' : i % 6 === 0 ? `${i}h` : ''}</small>
     </button>
   {/each}
 </div>
 
 <style>
+  @media (max-width: 560px) { .edge { visibility: hidden; } }
   .horizon { display: flex; gap: 3px; margin-bottom: 24px; max-width: 1000px; }
   button { flex: 1 1 0; min-width: 0; }
   button[disabled] { cursor: default; }

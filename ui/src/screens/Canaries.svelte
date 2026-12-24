@@ -9,7 +9,8 @@
     route: 'decoy page', bearer_token: 'token', api_key: 'API key', aws_access_key: 'AWS key', ssh_pub_key: 'SSH key', semantic_nonce: 'hidden instruction', mcp_bait_tool: 'fake AI tool',
   };
   const NEW = [['route', 'Secret page'], ['aws-key', 'AWS key'], ['api-key', 'API key'], ['bearer', 'Access token'], ['mcp-tool', 'Fake AI tool'], ['semantic', 'Hidden instruction']] as const;
-  let kind = $state('route');
+  /** One choice per node. */
+  const kinds = $state<Record<string, string>>({});
   const answers = $derived.by(() => (void [fleet.epoch, doing.done], get<Answer<Canary[]>[]>('/api/canaries')));
 </script>
 
@@ -21,7 +22,7 @@
     {#each all as a (a.node)}
       <section>
         <div class="head"><h2>{a.node}</h2>
-          {#if a.ok}<div class="make"><select class="field" bind:value={kind} aria-label="Kind of decoy">{#each NEW as [id, name] (id)}<option value={id}>{name}</option>{/each}</select><button class="btn" onclick={() => doing.ask({ do: 'new_canary', kind }, [a.node])}>Create a decoy</button></div>{/if}
+          {#if a.ok}<div class="make"><select class="field" value={kinds[a.node] ?? 'route'} onchange={(e) => (kinds[a.node] = e.currentTarget.value)} aria-label="Kind of decoy">{#each NEW as [id, name] (id)}<option value={id}>{name}</option>{/each}</select><button class="btn" onclick={() => doing.ask({ do: 'new_canary', kind: kinds[a.node] ?? 'route' }, [a.node])}>Create a decoy</button></div>{/if}
         </div>
         {#if !a.ok || !a.data}<p class="bad">{a.error}</p>
         {:else}

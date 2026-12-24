@@ -56,6 +56,10 @@ impl Fleet {
         Self(Arc::new(Inner { demo, state: Mutex::default(), updates }))
     }
 
+    pub fn bans(&self, node: &str) -> Vec<Ban> {
+        self.lock().bans.get(node).cloned().unwrap_or_default()
+    }
+
     pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
         self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -143,6 +147,10 @@ impl Fleet {
             }
         }
         events
+    }
+
+    pub fn nodes(&self) -> Vec<NodeView> {
+        self.lock().nodes.clone()
     }
 
     pub fn snapshot(&self) -> Snapshot {

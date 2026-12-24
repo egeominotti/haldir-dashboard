@@ -10,7 +10,7 @@ export interface ThreatEvent {
 export interface Counts { trapped: number; dropped: number; seen: number }
 export interface NodeView {
   id: string; link: 'connecting' | 'live' | 'stale' | 'error'; error: string | null; last_seen: number | null;
-  version: string | null; mode: string | null; shadow: boolean | null; supported: boolean; service_since: number | null;
+  version: string | null; mode: string | null; shadow: boolean | null; supported: boolean; stopped: boolean; service_since: number | null;
   landlock: boolean | null; dead_letters: number | null; bans: number | null; allowed_total: number | null; maze_pages: number | null;
   live_events: boolean; history_from: number | null; peers: string[]; allowlist: string[]; hour: Counts;
 }

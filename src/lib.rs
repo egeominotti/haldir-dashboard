@@ -14,3 +14,4 @@ pub mod setup;
 pub mod source;
 pub mod state;
 pub mod trapped;
+pub mod watch;

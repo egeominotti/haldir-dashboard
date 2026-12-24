@@ -11,6 +11,7 @@ use haldir_dashboard::nodes::Nodes;
 use haldir_dashboard::session::Session;
 use haldir_dashboard::source::{Source, demo};
 use haldir_dashboard::state::Fleet;
+use haldir_dashboard::watch::{self, decide::Limits};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -25,7 +26,29 @@ Usage: haldir-dashboard [options]
   --version      Print the version
   --help         Print this help
 
-The nodes to watch are in ~/.haldir/dashboard.toml.";
+The nodes to watch are in ~/.haldir/dashboard.toml.
+
+Usage: haldir-dashboard watch [--test | --install | --uninstall]
+
+  Stays in the background, without a page, and sends a message when a node stops
+  answering, comes back, fails a delivery, stops enforcing, or has a mesh certificate
+  about to expire. Say where in ~/.haldir/dashboard.toml:
+
+    [alerts]
+    webhook = \"https://...\"    Slack, Discord, or any address that accepts JSON
+    desktop = true               notifications on this computer
+
+  --test         Send one message now, and say what failed
+  --install      Start it now and at every login, without sudo
+  --uninstall    Stop it and remove it";
+
+enum Task {
+    Serve(Options),
+    Watch,
+    TestAlerts,
+    Install,
+    Uninstall,
+}
 
 struct Options {
     demo: bool,
@@ -34,9 +57,26 @@ struct Options {
 }
 
 /// `Ok(None)` when the answer was already printed.
-fn options() -> Result<Option<Options>, String> {
+fn options() -> Result<Option<Task>, String> {
     let mut out = Options { demo: false, port: 7420, open: true };
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|a| a == "watch").is_some() {
+        let task = match args.next().as_deref() {
+            None => Task::Watch,
+            Some("--test") => Task::TestAlerts,
+            Some("--install") => Task::Install,
+            Some("--uninstall") => Task::Uninstall,
+            Some("--help" | "-h") => {
+                println!("{HELP}");
+                return Ok(None);
+            }
+            Some(other) => return Err(format!("unknown option `watch {other}`. Try --help")),
+        };
+        return match args.next() {
+            Some(extra) => Err(format!("unexpected `{extra}`. Try --help")),
+            None => Ok(Some(task)),
+        };
+    }
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => out.demo = true,
@@ -56,26 +96,48 @@ fn options() -> Result<Option<Options>, String> {
             other => return Err(format!("unknown option `{other}`. Try --help")),
         }
     }
-    Ok(Some(out))
+    Ok(Some(Task::Serve(out)))
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let options = match options() {
-        Ok(Some(options)) => options,
+    let task = match options() {
+        Ok(Some(task)) => task,
         Ok(None) => return ExitCode::SUCCESS,
         Err(text) => {
             eprintln!("haldir-dashboard: {text}");
             return ExitCode::from(2);
         }
     };
-    match run(options).await {
-        Ok(()) => ExitCode::SUCCESS,
+    let done = match task {
+        Task::Serve(options) => run(options).await.map(|()| true),
+        other => alerts(other).await.map_err(Into::into),
+    };
+    match done {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(err) => {
             eprintln!("haldir-dashboard: {err}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// False when something failed and was already explained.
+async fn alerts(task: Task) -> Result<bool, String> {
+    let home = home()?;
+    match task {
+        Task::TestAlerts => return watch::test(&home).await,
+        Task::Install => println!("{}", watch::install(&home)?),
+        Task::Uninstall => println!("{}", watch::service::uninstall(&home)?),
+        Task::Watch | Task::Serve(_) => watch::run(&home, Limits::default(), stopped()).await?,
+    }
+    Ok(true)
+}
+
+fn home() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    home.ok_or_else(|| "HOME is not set, so ~/.haldir/dashboard.toml cannot be found".into())
 }
 
 async fn run(options: Options) -> Result<(), Box<dyn Error>> {
@@ -95,8 +157,7 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let nodes = if options.demo {
         None
     } else {
-        let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
-        let home = home.ok_or("HOME is not set, so ~/.haldir/dashboard.toml cannot be found")?;
+        let home = home()?;
         record = Some(home.join(".haldir/dashboard-actions.jsonl"));
         Some(Arc::new(Nodes::open(&home, fleet.clone(), Arc::clone(&sources)).await?))
     };

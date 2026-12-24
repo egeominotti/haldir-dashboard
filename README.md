@@ -47,6 +47,39 @@ haldir-dashboard --demo
 | `--port <n>` | Port on `127.0.0.1`. Default `7420`; `0` picks a free one |
 | `--no-open` | Print the link without opening the browser |
 | `--version`, `--help` | Print and exit |
+| `watch` | Send [alerts](#alerts) instead of showing the page |
+
+## Alerts
+
+The page only helps while you look at it. `haldir-dashboard watch` stays in the background and sends a message when:
+
+- a node cannot be reached for 3 minutes, or Haldir is down on a server that still answers;
+- it is back, and how long it was away;
+- a node gave up on delivering a ban;
+- a node changed from enforcing to observing;
+- its mesh certificate expires in less than 14 days.
+
+Each change is told once. If every node disappears at the same moment, the message says that your computer may be the one offline. Messages that cannot be sent wait, and say how old they are when they arrive.
+
+Say where to send them in `~/.haldir/dashboard.toml`, with one or both lines:
+
+```toml
+[alerts]
+webhook = "https://hooks.slack.com/services/..."
+desktop = true
+```
+
+Slack and Discord addresses are recognised; any other address receives JSON with `kind`, `node`, `text` and `at_ms`. Then try it, and keep it running:
+
+```bash
+haldir-dashboard watch --test       # sends one message and says what failed
+haldir-dashboard watch --install    # starts now and at every login, without sudo
+haldir-dashboard watch --uninstall
+```
+
+It uses a launchd agent on macOS and a systemd user unit on Linux, where `sudo loginctl enable-linger "$USER"` keeps it running after you log out. After an update of the program, run `--install` again.
+
+A computer that is off or asleep cannot warn you, so use one that stays on. A key with a passphrase must be available without asking, from an agent or the macOS keychain. The webhook address works like a password: it is never printed, and `curl` receives it without showing it in the list of processes.
 
 ## How it connects
 
@@ -61,7 +94,7 @@ SSH never stops to ask for a password or a passphrase: load your key in the agen
 - **One link per start.** The link printed in the terminal holds a code that works once. Without it, no data is served.
 - **Other sites are kept out.** `Host` and `Origin` are checked on every request, and the page loads nothing from other sites.
 - **Attackers write the logs.** Paths and names in events are shown as plain text, without control characters.
-- **No telemetry.** The only outgoing connections are SSH to the nodes you picked.
+- **No telemetry.** The only outgoing connections are SSH to the nodes you picked and, if you set one, the webhook for alerts.
 
 Anyone who can use your account on this computer can already use your SSH keys. The dashboard does not protect against that.
 
@@ -74,7 +107,7 @@ curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/downl
 curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --uninstall
 ```
 
-Uninstalling removes the program and keeps `~/.haldir/dashboard.toml`.
+Uninstalling removes the program and keeps `~/.haldir/dashboard.toml`. If you use alerts in the background, run `haldir-dashboard watch --uninstall` first.
 
 ## Build from source
 

@@ -79,6 +79,7 @@ impl Watcher {
 
     fn show(&self, failure: &Failure) {
         self.fleet.update_node(self.remote.id(), |n| {
+            n.stopped = false;
             n.link = match (failure.person, n.last_seen) {
                 (Some(_), _) => Link::Error,
                 (None, Some(_)) => Link::Stale,
@@ -194,6 +195,7 @@ impl Watcher {
     pub(super) fn look_alive(&self, signs: &Signs, note: Option<&str>) {
         if signs.caught_up.load(Relaxed) && signs.answering.load(Relaxed) {
             self.fleet.update_node(self.remote.id(), |n| {
+                n.stopped = false;
                 n.link = Link::Live;
                 n.last_seen = Some(now_ms());
                 n.error = note.map(Into::into);

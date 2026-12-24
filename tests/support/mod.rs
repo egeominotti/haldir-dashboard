@@ -1,6 +1,8 @@
 //! A real Haldir and a real sshd, both temporary, on loopback and on free ports.
 #![allow(dead_code, clippy::unwrap_used, clippy::panic)]
 
+pub mod receiver;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -14,7 +16,7 @@ use haldir_dashboard::api::Sources;
 use haldir_dashboard::model::{Link, NodeView, ThreatEvent, now_ms};
 use haldir_dashboard::nodes::Nodes;
 use haldir_dashboard::query::{self, EventFilter};
-use haldir_dashboard::source::{ReadCommand, SourceError};
+use haldir_dashboard::source::{ReadCommand, Source, SourceError};
 use haldir_dashboard::state::Fleet;
 use tempfile::TempDir;
 
@@ -281,8 +283,12 @@ impl Dashboard {
         }
     }
 
+    pub async fn source(&self, id: &str) -> Arc<Source> {
+        self.sources.read().await.get(id).cloned().unwrap()
+    }
+
     pub async fn ask(&self, id: &str, command: ReadCommand) -> Result<serde_json::Value, SourceError> {
-        let source = self.sources.read().await.get(id).cloned().unwrap();
+        let source = self.source(id).await;
         source.query(&command).await.map(|text| serde_json::from_str(&text).unwrap())
     }
 }

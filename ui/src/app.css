@@ -48,7 +48,7 @@ b { font-weight: 600; color: var(--ink); }
 .page { overflow: auto; padding: 24px; flex: 1; min-height: 0; }
 .page h1 { font-size: 22px; margin-bottom: 6px; }
 .page > p { max-width: 82ch; margin-bottom: 20px; }
-.scroll { overflow-x: auto; }
+.scroll { overflow-x: auto; position: relative; }
 table { border-collapse: collapse; width: 100%; }
 th { font-weight: 400; color: var(--muted); text-align: left; }
 th, td { padding: 7px 14px 7px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }

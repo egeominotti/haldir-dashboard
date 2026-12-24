@@ -4,6 +4,7 @@
   import { doing } from '../lib/doing.svelte';
   import { fleet } from '../lib/store.svelte';
   import { STATUS_WORDS } from '../lib/words';
+  import type { Outcome, Step } from '../lib/types';
   import Diff from './Diff.svelte';
 
   const WORDS: Record<string, string> = {
@@ -14,6 +15,17 @@
   const single = $derived(doing.action?.do === 'configure' || doing.action?.do === 'revoke_canary');
   const word = $derived(WORDS[doing.action?.do ?? ''] ?? 'Run');
   const names = $derived(doing.ready.map((s) => s.node));
+  /** Nodes that would go through exactly the same are described once. */
+  const groups = $derived.by(() => {
+    const same: Record<string, { nodes: string[]; step: Step }> = {};
+    for (const step of doing.plan?.steps ?? []) (same[JSON.stringify({ ...step, node: '' })] ??= { nodes: [], step }).nodes.push(step.node);
+    return Object.values(same);
+  });
+  const results = $derived.by(() => {
+    const same: Record<string, { nodes: string[]; outcome: Outcome }> = {};
+    for (const o of doing.outcomes ?? []) (same[JSON.stringify([o.status, o.text, o.bait])] ??= { nodes: [], outcome: o }).nodes.push(o.node);
+    return Object.values(same);
+  });
   let heading = $state<HTMLElement>();
   let copied = $state(false);
   $effect(() => heading?.focus());
@@ -26,15 +38,15 @@
 
 <div class="sec">
   <h2 tabindex="-1" bind:this={heading}>{doing.plan?.title ?? word}</h2>
-  {#if doing.outcomes}<p>{doing.outcomes.every((o) => o.status === 'done') ? 'Done, and checked on the node.' : 'Not everything went well.'}</p>
+  {#if doing.outcomes}<p>{doing.outcomes.every((o) => o.status === 'done') ? (fleet.demo ? 'Done.' : 'Done, and checked on the node.') : 'Not everything went well.'}</p>
   {:else if doing.running}<p>Running. You can leave this page, it goes on.</p>
   {:else}<p class="note">Nothing has changed yet.</p>{/if}
 </div>
 
 {#if doing.outcomes}
-  {#each doing.outcomes as o (o.node)}
+  {#each results as { nodes, outcome: o } (nodes[0])}
     <div class="sec">
-      <h3>{o.node}</h3>
+      <h3>{list(nodes)}</h3>
       <p class={['status', o.status]}>{STATUS_WORDS[o.status]}</p>
       <p class="text">{o.text}</p>
       {#if o.bait}<pre class="bait">{o.bait}</pre><button class="btn" onclick={() => copy(o.bait ?? '')}>{copied ? 'Copied' : 'Copy the decoy'}</button><p class="note">It is not shown again.</p>{/if}
@@ -56,9 +68,9 @@
   {:else if !doing.nodes.length}<div class="sec"><p class="note">Choose at least one node.</p></div>
   {:else if !doing.plan}<div class="sec"><p class="note">Asking {list(doing.nodes)} what would happen</p></div>
   {:else}
-    {#each doing.plan.steps as s (s.node)}
+    {#each groups as { nodes, step: s } (nodes[0])}
       <div class="sec">
-        <h3>{s.node}</h3>
+        <h3>{list(nodes)}</h3>
         {#if s.problem}<p class="bad">{s.problem}</p>
         {:else}
           <ul>{#each s.effects as e (e)}<li>{e}</li>{/each}</ul>

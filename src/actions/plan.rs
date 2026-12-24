@@ -12,7 +12,8 @@ use super::{Action, toml_edit};
 use crate::lookup::lookup;
 use crate::model::{Link, NodeView, Verdict, now_ms};
 use crate::source::Source;
-use crate::source::act::Apply;
+use crate::source::apply::Apply;
+use crate::source::trouble::Trouble;
 use crate::state::Fleet;
 
 /// What one node is about to go through, in words a person can judge.
@@ -338,7 +339,7 @@ impl Source {
     pub async fn read_config(&self) -> Result<String, String> {
         match self {
             Self::Demo(node) => Ok(node.config()),
-            Self::Ssh(node) | Self::Local(node) => node.read_config().await,
+            Self::Ssh(node) | Self::Local(node) => node.read_config().await.map_err(Trouble::text),
         }
     }
 
@@ -346,7 +347,7 @@ impl Source {
     async fn other_version(&self, up: bool) -> Result<(String, String), String> {
         match self {
             Self::Demo(_) => Err("a demo has no other version".into()),
-            Self::Ssh(node) | Self::Local(node) => node.other_version(up).await,
+            Self::Ssh(node) | Self::Local(node) => node.other_version(up).await.map_err(Trouble::text),
         }
     }
 }

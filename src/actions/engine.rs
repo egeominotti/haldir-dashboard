@@ -12,8 +12,10 @@ use super::journal::{Entry, Journal};
 use super::plan::{Step, Work, prepare, sentence};
 use super::{Action, Outcome, Status};
 use crate::source::Source;
-use crate::source::act::{Apply, Ended};
+use crate::source::act::Ended;
+use crate::source::apply::Apply;
 use crate::source::remote::Remote;
+use crate::source::trouble::Trouble;
 use crate::state::Fleet;
 
 /// Long enough to read a change, short enough that what was read is still true.
@@ -116,8 +118,11 @@ impl Engine {
             );
         }
         let outcome = match &*step.source {
-            Source::Demo(node) => node.act(&self.fleet, action, &step.work),
-            Source::Ssh(node) | Source::Local(node) => act(node, action, &step.work).await,
+            Source::Demo(node) => node.act(&self.fleet, action, &step.work).map_err(Trouble::from),
+            Source::Ssh(node) | Source::Local(node) => match node.ready() {
+                Ok(_) => act(node, action, &step.work).await,
+                Err(_) => Err("the node is not connected. Nothing was done".into()),
+            },
         };
         // The list on screen follows at once, not at the next reading.
         if let Source::Ssh(node) | Source::Local(node) = &*step.source
@@ -126,7 +131,13 @@ impl Engine {
         {
             self.fleet.set_bans(&step.node, bans);
         }
-        let outcome = outcome.unwrap_or_else(|why| Outcome::new(&step.node, Status::Failed, sentence(why)));
+        let outcome = outcome.unwrap_or_else(|why| match why {
+            Trouble::Refused(why) => Outcome::new(&step.node, Status::Failed, sentence(why)),
+            Trouble::Lost(why) => {
+                let text = format!("{} It may have happened: look at the node.", sentence(why));
+                Outcome::new(&step.node, Status::Unconfirmed, text)
+            }
+        });
         if let Err(why) = self.journal.add(&title, &outcome) {
             eprintln!("haldir-dashboard: the outcome of an action was not recorded: {why}.");
         }
@@ -134,7 +145,7 @@ impl Engine {
     }
 }
 
-async fn act(node: &Remote, action: &Action, work: &Work) -> Result<Outcome, String> {
+async fn act(node: &Remote, action: &Action, work: &Work) -> Result<Outcome, Trouble> {
     let (status, text): Ended = match (action, work) {
         (Action::Lift { target, mesh }, _) => node.lift(*target, *mesh).await?,
         (Action::Ban { target, secs }, _) => node.ban(*target, secs.0).await?,
@@ -180,7 +191,7 @@ async fn act(node: &Remote, action: &Action, work: &Work) -> Result<Outcome, Str
     Ok(Outcome::new(node.id(), status, text))
 }
 
-async fn simple(node: &Remote, arguments: &str) -> Result<Ended, String> {
-    let ran = node.haldir(arguments).await?;
-    if ran.ok() { Ok((Status::Done, sentence(ran.reason()))) } else { Err(ran.reason()) }
+async fn simple(node: &Remote, arguments: &str) -> Result<Ended, Trouble> {
+    let ran = node.haldir_once(arguments).await?;
+    if ran.ok() { Ok((Status::Done, sentence(ran.reason()))) } else { Err(ran.reason().into()) }
 }

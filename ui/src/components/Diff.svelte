@@ -11,9 +11,9 @@
 </div>
 
 <style>
-  .diff { border: 1px solid var(--line); margin-top: 12px; overflow-x: auto; font-size: 12px; }
-  pre { font: inherit; padding: 1px 10px 1px 8px; color: var(--muted); width: max-content; min-width: 100%; }
-  pre span:first-child { display: inline-block; width: 14px; }
+  .diff { border: 1px solid var(--line); margin-top: 12px; font-size: 12px; }
+  pre { font: inherit; padding: 1px 10px 1px 22px; text-indent: -14px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre span:first-child { display: inline-block; width: 14px; text-indent: 0; }
   .add { background: var(--okf); color: var(--ink); }
   .cut { background: var(--critf); color: var(--ink); }
   .jump { color: var(--dim); }

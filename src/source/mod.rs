@@ -2,6 +2,7 @@
 
 pub mod act;
 mod admin;
+pub mod apply;
 pub mod demo;
 mod discover;
 mod failure;
@@ -14,6 +15,7 @@ pub mod remote;
 pub mod run_dir;
 mod shell;
 pub mod ssh;
+pub mod trouble;
 mod version;
 pub mod watch;
 

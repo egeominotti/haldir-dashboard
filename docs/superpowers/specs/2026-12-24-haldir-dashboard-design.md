@@ -181,7 +181,17 @@ The dashboard can act as an administrator on the servers, so it is protected lik
 - Remote commands only receive values already parsed into exact types (address, network, duration, identifier, percent-encoded request path). Never free text.
 - Node secrets and keys are not read or sent to the browser.
 - Actions are recorded in `~/.haldir/dashboard-actions.jsonl` (`0600`).
-- No telemetry. The only outgoing connections are SSH to the chosen nodes.
+- No telemetry. The only outgoing connections are SSH to the chosen nodes and, when the user sets one, the webhook for alerts. Its address is a secret: it is never logged, printed or sent to the browser, and it reaches `curl` on standard input.
+
+### Alerts
+
+`haldir-dashboard watch` runs without a page or a port, on a computer that stays on. It reads the nodes the way the dashboard does and changes nothing.
+
+- One message per change: node unreachable for 3 minutes, Haldir down on a server that answers, node refused, back again, failed deliveries, enforcing to observing, mesh certificate under 14 days.
+- When every node is lost within 90 seconds, one message says this computer may be offline.
+- Time asleep or stopped does not count as an outage. What was said and what waits to be sent is kept in `~/.haldir/alerts.json`, so a restart neither repeats nor loses messages.
+- Destinations: Slack, Discord or JSON over HTTPS without redirects, and notifications of the desktop. Text from nodes cannot mention people or format anything.
+- One watcher per computer. It is installed per user, without `sudo`.
 
 ## 7. Efficiency
 

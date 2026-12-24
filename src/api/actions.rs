@@ -19,7 +19,10 @@ pub struct PrepareBody {
     action: Action,
 }
 
-pub async fn prepare(State(app): State<App>, body: Result<Json<PrepareBody>, JsonRejection>) -> Result<Json<Value>, ApiError> {
+pub async fn prepare(
+    State(app): State<App>,
+    body: Result<Json<PrepareBody>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
     let Json(body) = body.map_err(|err| ApiError(StatusCode::BAD_REQUEST, explain(&err)))?;
     let mut nodes = Vec::new();
     for id in body.nodes {

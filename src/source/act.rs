@@ -3,36 +3,16 @@
 use std::time::Duration;
 
 use serde::Deserialize;
-use tokio::time::{Instant, sleep};
 
 use super::admin::{Admin, AdminError};
-use super::file::{CHANGED, REFUSED, replace, restore};
-use super::probe::SERVICE;
-use super::remote::{Ready, Remote};
-use super::shell::{RunAs, quote};
+use super::remote::Remote;
+use super::trouble::{AWAY, Trouble, again, eventually};
 use crate::actions::target::Target;
 use crate::actions::{CanaryKind, Outcome, Status};
 use crate::model::Ban;
 use crate::parse::{self, clean};
 
 pub(super) const LIMIT: Duration = Duration::from_secs(30);
-const LOOK: Duration = Duration::from_millis(400);
-
-/// Asks again until it is true or the time is over.
-macro_rules! eventually {
-    ($within:expr, $ok:expr) => {{
-        let end = Instant::now() + $within;
-        loop {
-            if $ok {
-                break true;
-            }
-            if Instant::now() > end {
-                break false;
-            }
-            sleep(LOOK).await;
-        }
-    }};
-}
 
 /// How a script ended on the node.
 pub struct Ran {
@@ -49,19 +29,18 @@ impl Ran {
     /// Why it failed, in the words of the program.
     pub fn reason(&self) -> String {
         let line = self.error.lines().chain(self.text.lines()).rev().map(str::trim).find(|l| !l.is_empty());
-        clean(line.unwrap_or("no reason was given").trim_start_matches("error: ").trim_start_matches("Error: ").trim_end_matches('.'), 300)
+        clean(
+            line.unwrap_or("no reason was given")
+                .trim_start_matches("error: ")
+                .trim_start_matches("Error: ")
+                .trim_end_matches('.'),
+            300,
+        )
     }
 }
 
 /// A status and what to tell the reader.
 pub type Ended = (Status, String);
-
-/// How a new configuration takes effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Apply {
-    Reload,
-    Restart,
-}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Health {
@@ -72,57 +51,34 @@ pub struct Health {
 }
 
 impl Remote {
-    pub async fn script(&self, run_as: &RunAs, script: &str, limit: Duration) -> Result<Ran, String> {
-        const END: &str = "#haldir-dashboard-ended";
-        let ready = self.ready()?;
-        let whole = format!("(\n{script}\n)\nended=$?\necho\necho \"{END} $ended\"");
-        let output = ready.shell.run(run_as, &whole, limit).await?;
-        if !output.started {
-            let who = match run_as {
-                RunAs::Sudo(user) => format!("sudo to `{}` was refused: ", user.as_str()),
-                _ => String::new(),
-            };
-            return Err(format!("{who}{}", clean(output.reason(), 200)));
-        }
-        let (text, code) = output.text.rsplit_once(END).ok_or("the connection ended before the answer")?;
-        let code = code.trim().parse().map_err(|_| "the node gave an unreadable answer")?;
-        Ok(Ran { code, text: text.trim_end_matches('\n').to_owned(), error: output.error })
+    /// Runs `haldir <arguments>`, again if the connection drops.
+    pub async fn haldir(&self, arguments: &str) -> Result<Ran, Trouble> {
+        again!(self.haldir_once(arguments).await)
     }
 
-    /// Runs `haldir <arguments>` as the user that runs Haldir.
-    pub async fn haldir(&self, arguments: &str) -> Result<Ran, String> {
-        let at = self.ready()?.at;
-        let script = format!(
-            "cd {} 2>/dev/null\n{} {arguments} --config {}",
-            quote(at.dir.as_str()),
-            quote(at.binary.as_str()),
-            quote(at.config.as_str())
-        );
-        self.script(&at.run_as, &script, LIMIT).await
+    /// Runs `haldir <arguments>` one time and no more.
+    pub async fn haldir_once(&self, arguments: &str) -> Result<Ran, Trouble> {
+        let (run_as, script) = self.command(arguments)?;
+        self.script(&run_as, &script, LIMIT).await
     }
 
-    pub(super) async fn manage(&self, script: &str, limit: Duration) -> Result<Ran, String> {
-        let at = self.ready()?.at;
+    pub(super) async fn manage(&self, script: &str, limit: Duration) -> Result<Ran, Trouble> {
+        let at = self.ready().map_err(|_| Trouble::Lost("the connection was lost".into()))?.at;
         self.script(&at.manage_as, script, limit).await
+    }
+
+    /// The same, again if the connection drops.
+    pub(super) async fn look(&self, script: &str) -> Result<Ran, Trouble> {
+        again!(self.manage(script, LIMIT).await)
     }
 
     pub fn at(&self) -> Result<super::discover::Installation, String> {
         self.ready().map(|r| r.at)
     }
 
-    /// `haldir.toml` exactly as it is.
-    pub async fn read_config(&self) -> Result<String, String> {
-        let at = self.ready()?.at;
-        // The mark keeps empty lines at the end of the file.
-        let script = format!("cat {} && printf '#'", quote(at.config.as_str()));
-        let ran = self.script(&at.run_as, &script, LIMIT).await?;
-        let text = ran.text.strip_suffix('#').filter(|_| ran.ok());
-        text.map(str::to_owned).ok_or_else(|| format!("the configuration cannot be read: {}", ran.reason()))
-    }
-
-    pub async fn health(&self) -> Result<Health, String> {
+    pub async fn health(&self) -> Result<Health, Trouble> {
         let ran = self.haldir("status --json").await?;
-        serde_json::from_str(&ran.text).map_err(|_| ran.reason())
+        serde_json::from_str(&ran.text).map_err(|_| ran.reason().into())
     }
 
     async fn admin(&self, path: &str) -> Result<String, AdminError> {
@@ -130,7 +86,7 @@ impl Remote {
         Admin::new(endpoint).get(path).await
     }
 
-    async fn counters(&self) -> Option<parse::Metrics> {
+    pub(super) async fn counters(&self) -> Option<parse::Metrics> {
         self.admin("/metrics").await.ok().map(|text| parse::metrics(&text))
     }
 
@@ -139,14 +95,14 @@ impl Remote {
         parse::bans(self.id(), &text).ok()
     }
 
-    pub async fn ban(&self, target: Target, secs: u64) -> Result<Ended, String> {
+    pub async fn ban(&self, target: Target, secs: u64) -> Result<Ended, Trouble> {
         let ran =
             self.haldir(&format!("bans ban-cidr {} --ttl-secs {secs} --json", target.network())).await?;
         if !ran.ok() {
-            return Err(ran.reason());
+            return Err(ran.reason().into());
         }
         let shown = |bans: &[Ban]| bans.iter().any(|b| Target::parse(&b.target) == Ok(target));
-        if eventually!(Duration::from_secs(15), self.bans().await.is_some_and(|b| shown(&b))) {
+        if eventually!(AWAY, self.bans().await.is_some_and(|b| shown(&b))) {
             Ok((Status::Done, format!("{target} is blocked.")))
         } else {
             Ok((Status::Unconfirmed, "The block is saved but not active yet.".into()))
@@ -155,7 +111,7 @@ impl Remote {
 
     /// Haldir keeps bans of an address and of a network of one address apart, and answers
     /// "unbanned" even when the other one stays. Both are lifted, and then the list is read.
-    pub async fn lift(&self, target: Target, mesh: bool) -> Result<Ended, String> {
+    pub async fn lift(&self, target: Target, mesh: bool) -> Result<Ended, Trouble> {
         let mesh = if mesh { " --cluster" } else { "" };
         let mut ways = vec![target.network().to_string()];
         ways.extend(target.single().map(|ip| ip.to_string()));
@@ -163,7 +119,7 @@ impl Remote {
         for way in ways {
             let ran = self.haldir(&format!("unban {way} --json{mesh}")).await?;
             if !ran.ok() {
-                return Err(ran.reason());
+                return Err(ran.reason().into());
             }
             let answer: serde_json::Value = serde_json::from_str(&ran.text).unwrap_or_default();
             unreached =
@@ -194,130 +150,14 @@ impl Remote {
         })
     }
 
-    /// Replaces the configuration and puts the old one back if Haldir does not take it.
-    pub async fn configure(&self, old: &str, new: &str, how: Apply, shadow: bool) -> Result<Ended, String> {
-        let ready = self.ready()?;
-        let ran = self.manage(&replace(&ready, old, new), LIMIT).await?;
-        match ran.code {
-            0 => {}
-            CHANGED => {
-                return Err(
-                    "the configuration on the node changed in the meantime. Nothing was touched".into()
-                );
-            }
-            REFUSED => return Err(format!("Haldir refused it: {}. Nothing was touched", ran.reason())),
-            _ => {
-                return Err(format!("the file could not be replaced: {}. Nothing was touched", ran.reason()));
-            }
-        }
-        let backup = ran.text.trim().to_owned();
-        let applied = match self.apply(&ready, how).await {
-            Ok(health) if health.shadow_mode != shadow => Err("Haldir kept its old mode".to_owned()),
-            other => other.map(|_| ()),
-        };
-        let Err(why) = applied else {
-            self.changed.notify_one();
-            return Ok((Status::Done, format!("Active now. The previous file is {backup}.")));
-        };
-        let back = match self.manage(&restore(&ready, &backup), LIMIT).await {
-            Ok(ran) if ran.ok() => self.apply(&ready, how).await.map(|_| ()),
-            Ok(ran) => Err(ran.reason()),
-            Err(why) => Err(why),
-        };
-        self.changed.notify_one();
-        Err(match back {
-            Ok(()) => format!("{why}. The previous configuration is back and running"),
-            Err(again) => format!(
-                "{why}. Going back failed too: {again}. The previous file is {backup}: put it back by hand"
-            ),
-        })
-    }
-
-    pub async fn apply(&self, ready: &Ready, how: Apply) -> Result<Health, String> {
-        match how {
-            Apply::Restart => self.restart().await,
-            Apply::Reload => {
-                let before = self.counters().await;
-                let ran = if ready.at.service {
-                    self.manage(&format!("systemctl reload {SERVICE}"), LIMIT).await?
-                } else {
-                    self.haldir("reload --json").await?
-                };
-                if !ran.ok() {
-                    return Err(ran.reason());
-                }
-                let Some(before) = before else {
-                    return Err("Haldir did not say whether it accepted the configuration".into());
-                };
-                let end = Instant::now() + Duration::from_secs(10);
-                while Instant::now() < end {
-                    if let Some(now) = self.counters().await {
-                        if now.reloads > before.reloads {
-                            return self.health().await;
-                        }
-                        if now.reloads_refused > before.reloads_refused {
-                            return Err("Haldir refused the configuration while loading it".into());
-                        }
-                    }
-                    sleep(LOOK).await;
-                }
-                Err("Haldir did not confirm the new configuration within 10 seconds".into())
-            }
-        }
-    }
-
-    pub async fn restart(&self) -> Result<Health, String> {
-        let ran = self.manage(&format!("systemctl restart {SERVICE}"), LIMIT * 2).await?;
-        if !ran.ok() {
-            return Err(format!("Haldir did not start again: {}", ran.reason()));
-        }
-        let health = self.settled().await;
-        self.changed.notify_one();
-        health
-    }
-
-    /// Haldir answers twice, two seconds apart: a service that keeps crashing answers in between.
-    pub(super) async fn settled(&self) -> Result<Health, String> {
-        let mut crashed;
-        let online = eventually!(Duration::from_secs(20), {
-            crashed = self.is_crashing().await;
-            crashed || self.health().await.is_ok_and(|h| h.online)
-        });
-        if online && !crashed {
-            sleep(Duration::from_secs(2)).await;
-            if !self.is_crashing().await
-                && let Ok(health) = self.health().await
-                && health.online
-            {
-                return Ok(health);
-            }
-        }
-        Err(format!("Haldir does not start: {}", self.last_words().await))
-    }
-
-    /// systemd is about to start it again, or gave up.
-    async fn is_crashing(&self) -> bool {
-        let script = format!("systemctl show {SERVICE} -p ActiveState -p SubState");
-        let ran = self.manage(&script, LIMIT).await;
-        ran.is_ok_and(|r| r.text.contains("SubState=auto-restart") || r.text.contains("ActiveState=failed"))
-    }
-
-    /// Why it stopped, from its own log.
-    async fn last_words(&self) -> String {
-        let script = format!("journalctl -u {SERVICE} -n 40 -o cat --no-pager | grep -i error | tail -1");
-        let ran = self.manage(&script, LIMIT).await;
-        let said = ran.ok().filter(|r| !r.text.trim().is_empty()).map(|r| r.reason());
-        said.unwrap_or_else(|| format!("its log does not say why. Look at `journalctl -u {SERVICE}`"))
-    }
-
-    pub async fn new_canary(&self, kind: CanaryKind) -> Result<Outcome, String> {
+    pub async fn new_canary(&self, kind: CanaryKind) -> Result<Outcome, Trouble> {
         #[derive(Deserialize)]
         struct Made {
             id_hex: String,
             token: String,
             secret: Option<String>,
         }
-        let ran = self.haldir(&format!("canary generate --kind {}", kind.argument())).await?;
+        let ran = self.haldir_once(&format!("canary generate --kind {}", kind.argument())).await?;
         let made: Made = serde_json::from_str(&ran.text).map_err(|_| ran.reason())?;
         let status =
             if self.canary_is(&made.id_hex, "active").await { Status::Done } else { Status::Unconfirmed };
