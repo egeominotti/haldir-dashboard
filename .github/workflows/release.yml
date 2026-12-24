@@ -1,5 +1,7 @@
 # Runs only when a tag such as v0.1.0 is pushed. The tag must match the version in Cargo.toml.
-# Nothing is published until the installer has worked with these exact archives on all four systems.
+# Nothing is published until the installer has worked with these exact archives on Linux and on an Intel Mac.
+# Apple silicon runners can stay in the queue until GitHub gives up. That archive is therefore built on an
+# Intel Mac, and its installer test does not hold the release back: try it on an Apple silicon Mac yourself.
 name: Release
 
 on:
@@ -78,7 +80,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-26 }
+          - { target: aarch64-apple-darwin, os: macos-26-intel }
           - { target: x86_64-apple-darwin, os: macos-26-intel }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
           - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
@@ -102,7 +104,14 @@ jobs:
       - name: Check the program
         run: |
           program=target/$TARGET/release/haldir-dashboard
-          test "$("$program" --version)" = "haldir-dashboard $VERSION"
+          case $TARGET in
+            aarch64-apple-darwin)
+              # An Intel Mac cannot start it. Apple silicon refuses a program without a valid signature.
+              test "$(lipo -archs "$program")" = arm64
+              codesign --verify --strict "$program"
+              ;;
+            *) test "$("$program" --version)" = "haldir-dashboard $VERSION" ;;
+          esac
           case $TARGET in
             *-linux-musl)
               # Static: no loader and no shared libraries, so it runs on any distribution.
@@ -159,10 +168,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, macos-26-intel, ubuntu-24.04-arm, ubuntu-24.04]
+        os: [macos-26-intel, ubuntu-24.04-arm, ubuntu-24.04]
     env:
       VERSION: ${{ needs.version.outputs.version }}
-    steps:
+    steps: &smoke
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -174,6 +183,15 @@ jobs:
         run: |
           cmp install.sh release/install.sh
           ./scripts/test-install.sh --release release "$VERSION"
+
+  smoke-apple-silicon:
+    name: Installer (macos-26, does not block)
+    needs: [version, assemble]
+    runs-on: macos-26
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps: *smoke
 
   publish:
     name: Publish
