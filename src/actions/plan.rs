@@ -162,7 +162,7 @@ impl Step {
     fn ban(&mut self, target: Target, settings: &Settings, view: &NodeView) -> Result<(), Problem> {
         let list = toml_edit::allowed(&settings.text);
         if let Some(net) = list.iter().find(|net| net.covers(target)) {
-            return Err(format!("{target} is on its list of who is never blocked, as {net}."));
+            return Err(format!("{net} is on its list of who is never blocked."));
         }
         self.says(format!("Everything from {target} is refused, usually within a second."));
         let places = settings.destinations();
@@ -195,7 +195,10 @@ impl Step {
     async fn allow(&mut self, fleet: &Fleet, target: Target) -> Result<(), Problem> {
         let settings = self.settings().await?;
         if let Some(net) = toml_edit::allowed(&settings.text).into_iter().find(|net| net.covers(target)) {
-            return Err(format!("{target} is already never blocked here, as {net}."));
+            return Err(match net == target {
+                true => format!("{target} is already never blocked here."),
+                false => format!("{target} is already never blocked here, as part of {net}."),
+            });
         }
         self.says(format!("Haldir never stops {target} again, whatever it does. Its blocks are lifted."));
         self.says("Traffic is not interrupted.");

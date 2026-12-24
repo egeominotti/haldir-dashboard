@@ -12,7 +12,7 @@ export interface NodeView {
   id: string; link: 'connecting' | 'live' | 'stale' | 'error'; error: string | null; last_seen: number | null;
   version: string | null; mode: string | null; shadow: boolean | null; supported: boolean; service_since: number | null;
   landlock: boolean | null; dead_letters: number | null; bans: number | null; allowed_total: number | null; maze_pages: number | null;
-  live_events: boolean; history_from: number | null; peers: string[]; hour: Counts;
+  live_events: boolean; history_from: number | null; peers: string[]; allowlist: string[]; hour: Counts;
 }
 export interface Snapshot { demo: boolean; version: string; now: number; nodes: NodeView[]; events: ThreatEvent[] }
 export interface Ban { node: string; kind: string; target: string; verdict: 'trapped' | 'dropped'; expires: number | null }
@@ -40,3 +40,19 @@ export interface Peer {
 export interface Mesh { healthy: boolean; local_cert_days_remaining: number | null; peers: Peer[] }
 export interface Doctor { healthy: boolean; checks: { name: string; status: string; detail: string }[] }
 export interface CheckResult { decision: string; normalized_path: string; client_ip: string; allowlisted: boolean; shadow_mode: boolean; matched: string | null; detail: string }
+
+/** Mirrors `src/actions` and `src/lookup.rs`. */
+export type Action =
+  | { do: 'lift'; target: string; mesh?: boolean } | { do: 'ban'; target: string; secs: number }
+  | { do: 'allow' | 'disallow'; target: string }
+  | { do: 'retry_deliveries' | 'test_alert' | 'observe' | 'enforce' | 'reload' | 'restart' | 'update' | 'rollback' }
+  | { do: 'new_canary'; kind: string } | { do: 'revoke_canary'; id: string }
+  | { do: 'configure'; text: string; base: string };
+export type DiffLine = [' ' | '-' | '+', string] | null;
+export interface Step { node: string; effects: string[]; warnings: string[]; problem: string | null; diff: DiffLine[] }
+export interface Plan { id: string; title: string; valid_secs: number; steps: Step[] }
+export type Status = 'started' | 'done' | 'unconfirmed' | 'failed' | 'skipped';
+export interface Outcome { node: string; status: Status; text: string; bait?: string }
+export interface Activity { ts: number; title: string; node: string; status: Status; text: string }
+export interface Place { node: string; live: boolean; bans: Ban[]; exempt: string | null; stopped: ThreatEvent | null; since: number | null }
+export interface Lookup { target: string; places: Place[] }

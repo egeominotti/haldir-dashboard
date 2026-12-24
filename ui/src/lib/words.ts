@@ -1,5 +1,5 @@
 /** Haldir's identifiers in plain words. An unknown identifier is shown as it is. */
-import type { Layer, Verdict } from './types';
+import type { Layer, Status, Verdict } from './types';
 
 const KINDS: Record<string, string> = {
   adaptive_rate_limit: 'Too many requests',
@@ -62,3 +62,13 @@ export const LAYER_WORDS: Record<Layer, string> = {
   canary: 'decoy', exploit: 'exploit trap', waf: 'WAF', api_decoy: 'fake API', ssh: 'fake SSH', decoy_service: 'fake service',
   kernel: 'kernel', sentinel: 'edge sentinel', peer: 'mesh peer', operator: 'operator',
 };
+
+export const STATUS_WORDS: Record<Status, string> = {
+  started: 'started, outcome not known', done: 'done', unconfirmed: 'not confirmed', failed: 'failed', skipped: 'not tried',
+};
+/** What the reader typed, when it is an address or a network. The dashboard process checks it properly. */
+export function addressIn(text: string): string | null {
+  const t = text.trim().toLowerCase();
+  if (/^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(t)) return t.split(/[./]/).slice(0, 4).every((n) => Number(n) < 256) ? t : null;
+  return /^[0-9a-f:]+(\/\d{1,3})?$/.test(t) && t.split(':').length > 2 ? t : null;
+}

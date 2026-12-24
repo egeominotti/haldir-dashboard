@@ -49,7 +49,7 @@ impl Ran {
     /// Why it failed, in the words of the program.
     pub fn reason(&self) -> String {
         let line = self.error.lines().chain(self.text.lines()).rev().map(str::trim).find(|l| !l.is_empty());
-        clean(line.unwrap_or("no reason was given").trim_start_matches("error: ").trim_end_matches('.'), 300)
+        clean(line.unwrap_or("no reason was given").trim_start_matches("error: ").trim_start_matches("Error: ").trim_end_matches('.'), 300)
     }
 }
 
@@ -134,7 +134,7 @@ impl Remote {
         self.admin("/metrics").await.ok().map(|text| parse::metrics(&text))
     }
 
-    async fn bans(&self) -> Option<Vec<Ban>> {
+    pub async fn bans(&self) -> Option<Vec<Ban>> {
         let text = self.admin("/_haldir/admin/bans").await.ok()?;
         parse::bans(self.id(), &text).ok()
     }
@@ -170,28 +170,27 @@ impl Remote {
                 unreached.max(answer.get("peers_failed").and_then(serde_json::Value::as_u64).unwrap_or(0));
         }
         let mut left;
-        let gone = eventually!(Duration::from_secs(5), {
+        let lifted = eventually!(Duration::from_secs(5), {
             left = self.bans().await.map(|b| still_stopping(&b, target));
-            left.as_ref().is_some_and(Vec::is_empty)
+            left.as_ref().is_some_and(|nets| !nets.contains(&target))
         });
-        if gone {
-            return Ok(match unreached {
-                0 => (Status::Done, format!("{target} is not blocked any more.")),
-                n => (
-                    Status::Unconfirmed,
-                    format!("Not blocked here any more, but {n} mesh peers did not answer."),
-                ),
-            });
-        }
-        Ok(match left {
-            Some(nets) if !nets.is_empty() => (
+        let around: Vec<String> = left.iter().flatten().map(ToString::to_string).collect();
+        Ok(match (lifted, around.is_empty(), unreached) {
+            (true, true, 0) => (Status::Done, format!("{target} is not blocked any more.")),
+            (true, true, n) => (
+                Status::Unconfirmed,
+                format!("Not blocked here any more, but {n} mesh peers did not answer."),
+            ),
+            (_, false, _) => (
                 Status::Failed,
                 format!(
                     "{target} is still blocked, by {}. Unblock that, or never block {target}.",
-                    nets.join(", ")
+                    around.join(", ")
                 ),
             ),
-            _ => (Status::Unconfirmed, "It ran, but the list of blocks cannot be read.".into()),
+            (false, true, _) => {
+                (Status::Unconfirmed, "It ran, but the list of blocks cannot be read.".into())
+            }
         })
     }
 
@@ -279,18 +278,36 @@ impl Remote {
 
     /// Haldir answers twice, two seconds apart: a service that keeps crashing answers in between.
     pub(super) async fn settled(&self) -> Result<Health, String> {
-        if eventually!(Duration::from_secs(20), self.health().await.is_ok_and(|h| h.online)) {
+        let mut crashed;
+        let online = eventually!(Duration::from_secs(20), {
+            crashed = self.is_crashing().await;
+            crashed || self.health().await.is_ok_and(|h| h.online)
+        });
+        if online && !crashed {
             sleep(Duration::from_secs(2)).await;
-            if let Ok(health) = self.health().await
+            if !self.is_crashing().await
+                && let Ok(health) = self.health().await
                 && health.online
             {
                 return Ok(health);
             }
         }
-        let said =
-            self.manage(&format!("systemctl status {SERVICE} --no-pager -n 3 2>&1 | tail -1"), LIMIT).await;
-        let said = said.map_or_else(|_| String::new(), |r| clean(r.text.trim(), 300));
-        Err(format!("Haldir does not answer after starting again. Its last line: {said}"))
+        Err(format!("Haldir does not start: {}", self.last_words().await))
+    }
+
+    /// systemd is about to start it again, or gave up.
+    async fn is_crashing(&self) -> bool {
+        let script = format!("systemctl show {SERVICE} -p ActiveState -p SubState");
+        let ran = self.manage(&script, LIMIT).await;
+        ran.is_ok_and(|r| r.text.contains("SubState=auto-restart") || r.text.contains("ActiveState=failed"))
+    }
+
+    /// Why it stopped, from its own log.
+    async fn last_words(&self) -> String {
+        let script = format!("journalctl -u {SERVICE} -n 40 -o cat --no-pager | grep -i error | tail -1");
+        let ran = self.manage(&script, LIMIT).await;
+        let said = ran.ok().filter(|r| !r.text.trim().is_empty()).map(|r| r.reason());
+        said.unwrap_or_else(|| format!("its log does not say why. Look at `journalctl -u {SERVICE}`"))
     }
 
     pub async fn new_canary(&self, kind: CanaryKind) -> Result<Outcome, String> {
@@ -318,10 +335,13 @@ impl Remote {
 }
 
 /// Bans that still stop some of `target`: its own and those of a network around it.
-fn still_stopping(bans: &[Ban], target: Target) -> Vec<String> {
-    let covering = bans.iter().filter(|b| Target::parse(&b.target).is_ok_and(|net| net.covers(target)));
-    let mut names: Vec<String> = covering.map(|b| b.target.clone()).collect();
-    names.sort();
-    names.dedup();
-    names
+fn still_stopping(bans: &[Ban], target: Target) -> Vec<Target> {
+    let nets = bans.iter().filter_map(|b| Target::parse(&b.target).ok());
+    let mut out: Vec<Target> = Vec::new();
+    for net in nets.filter(|net| net.covers(target)) {
+        if !out.contains(&net) {
+            out.push(net);
+        }
+    }
+    out
 }

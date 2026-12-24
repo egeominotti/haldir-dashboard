@@ -3,10 +3,13 @@
   import Inspector from './components/Inspector.svelte';
   import Stream from './components/Stream.svelte';
   import TopBar from './components/TopBar.svelte';
+  import { doing } from './lib/doing.svelte';
   import { fleet, SCREENS, view } from './lib/store.svelte';
+  import Activity from './screens/Activity.svelte';
   import Analysis from './screens/Analysis.svelte';
   import Bans from './screens/Bans.svelte';
   import Canaries from './screens/Canaries.svelte';
+  import Config from './screens/Config.svelte';
   import Fleet from './screens/Fleet.svelte';
   import Mesh from './screens/Mesh.svelte';
   import Setup from './screens/Setup.svelte';
@@ -26,7 +29,8 @@
     const target = SCREENS[Number(e.key) - 1];
     if (target) view.go(target.id);
     else if (e.key === 'Escape') {
-      if (view.actor) view.back();
+      if (doing.open) doing.close();
+      else if (view.actor) view.back();
       else if (view.range) view.range = null;
       else view.sheet = false;
     }
@@ -40,7 +44,7 @@
     <main class={{ alone: empty }}>
       <div class="view">
         {#if screen === 'fleet'}<Fleet />{:else if screen === 'threats'}<Stream search />{:else if screen === 'trapped'}<Trapped />{:else if screen === 'analysis'}<Analysis />
-        {:else if screen === 'bans'}<Bans />{:else if screen === 'canaries'}<Canaries />{:else if screen === 'mesh'}<Mesh />{:else}<Setup />{/if}
+        {:else if screen === 'bans'}<Bans />{:else if screen === 'canaries'}<Canaries />{:else if screen === 'mesh'}<Mesh />{:else if screen === 'config'}<Config />{:else if screen === 'activity'}<Activity />{:else}<Setup />{/if}
       </div>
       {#if !empty}<Inspector />{/if}
     </main>

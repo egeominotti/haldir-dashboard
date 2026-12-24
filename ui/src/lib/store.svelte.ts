@@ -5,11 +5,12 @@ import type { NodeView, Snapshot, ThreatEvent } from './types';
 
 const KEEP = 500;
 type Phase = 'opening' | 'locked' | 'ready';
-export type Screen = 'fleet' | 'threats' | 'trapped' | 'analysis' | 'bans' | 'canaries' | 'mesh' | 'setup';
+export type Screen = 'fleet' | 'threats' | 'trapped' | 'analysis' | 'bans' | 'canaries' | 'mesh' | 'config' | 'activity' | 'setup';
 export const SCREENS: { id: Screen; name: string }[] = [
   { id: 'fleet', name: 'Fleet' }, { id: 'threats', name: 'Threats' }, 
   { id: 'trapped', name: 'Trapped' }, { id: 'analysis', name: 'Analysis' },
   { id: 'bans', name: 'Bans' }, { id: 'canaries', name: 'Canaries' }, { id: 'mesh', name: 'Mesh' },
+  { id: 'config', name: 'Config' }, { id: 'activity', name: 'Activity' },
 ];
 
 class Fleet {
@@ -127,6 +128,7 @@ class View {
     this.event = null;
     this.sheet = true;
   }
+  /** Any address, seen before or not. */
   selectActor(actor: string, event: ThreatEvent | null = null) {
     this.actor = actor;
     this.event = event?.id ?? null;

@@ -1,7 +1,8 @@
 <script lang="ts">
   import { fleet, SCREENS, view } from '../lib/store.svelte';
   import { toggleTheme } from '../lib/theme.svelte';
-  import { classWord } from '../lib/words';
+  import { doing } from '../lib/doing.svelte';
+  import { addressIn, classWord } from '../lib/words';
 
   type Command = { name: string; hint: string; run: () => void };
   let dialog: HTMLDialogElement;
@@ -19,6 +20,10 @@
         run: () => { view.go('fleet'); view.selectNode(n.id); },
       })),
       ...SCREENS.map((s) => ({ name: `Go to ${s.name}`, hint: 'screen', run: () => view.go(s.id) })),
+      ...fleet.live.flatMap((n) => [
+        { name: `Restart ${n.id}`, hint: 'action', run: () => doing.ask({ do: 'restart' }, [n.id]) },
+        { name: `Update ${n.id}`, hint: 'action', run: () => doing.ask({ do: 'update' }, [n.id]) },
+      ]),
       { name: 'Connect nodes', hint: 'setup', run: () => view.go('setup') },
       { name: 'Switch light and dark', hint: 'appearance', run: toggleTheme },
       ...actors.map((e) => ({ name: e.actor, hint: classWord(e.class), run: () => view.selectActor(e.actor, e) })),
@@ -26,7 +31,14 @@
   });
   const found = $derived.by(() => {
     const q = query.trim().toLowerCase();
-    return all.filter((c) => `${c.name} ${c.hint}`.toLowerCase().includes(q)).slice(0, 40);
+    const address = addressIn(q);
+    const live = fleet.live.map((n) => n.id);
+    const direct: Command[] = address ? [
+      { name: `Look up ${address}`, hint: 'is it blocked, and why', run: () => view.selectActor(address) },
+      { name: `Block ${address}`, hint: 'for a day', run: () => doing.ask({ do: 'ban', target: address, secs: 86_400 }, live) },
+      { name: `Never block ${address}`, hint: 'on every node', run: () => doing.ask({ do: 'allow', target: address }, live) },
+    ] : [];
+    return direct.concat(all.filter((c) => `${c.name} ${c.hint}`.toLowerCase().includes(q))).slice(0, 40);
   });
 
   $effect(() => {

@@ -1,13 +1,16 @@
 <script lang="ts">
   import { fleet, view } from '../lib/store.svelte';
+  import { doing } from '../lib/doing.svelte';
+  import ActionPanel from './ActionPanel.svelte';
   import ActorPanel from './ActorPanel.svelte';
   import NodePanel from './NodePanel.svelte';
   const node = $derived(fleet.node(view.node) ?? fleet.nodes[0]);
 </script>
 
-<aside class={{ open: view.sheet }} aria-label="Details">
-  <button class="close" onclick={() => (view.sheet = false)}>Close</button>
-  {#if view.actor}
+<aside class={{ open: view.sheet || doing.open }} aria-label="Details">
+  <button class="close" onclick={() => { view.sheet = false; doing.close(); }}>Close</button>
+  {#if doing.open}<ActionPanel />
+  {:else if view.actor}
     <button class="back" onclick={() => view.back()}>Back to {node?.id ?? 'the node'}</button>
     {#key view.actor}<ActorPanel id={view.actor} />{/key}
   {:else if node}{#key node.id}<NodePanel {node} />{/key}{/if}

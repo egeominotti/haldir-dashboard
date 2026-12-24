@@ -119,6 +119,13 @@ impl Engine {
             Source::Demo(node) => node.act(&self.fleet, action, &step.work),
             Source::Ssh(node) | Source::Local(node) => act(node, action, &step.work).await,
         };
+        // The list on screen follows at once, not at the next reading.
+        if let Source::Ssh(node) | Source::Local(node) = &*step.source
+            && matches!(action, Action::Lift { .. } | Action::Ban { .. } | Action::Allow { .. })
+            && let Some(bans) = node.bans().await
+        {
+            self.fleet.set_bans(&step.node, bans);
+        }
         let outcome = outcome.unwrap_or_else(|why| Outcome::new(&step.node, Status::Failed, sentence(why)));
         if let Err(why) = self.journal.add(&title, &outcome) {
             eprintln!("haldir-dashboard: the outcome of an action was not recorded: {why}.");

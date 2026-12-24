@@ -1,4 +1,5 @@
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,8 @@ pub struct PrepareBody {
     action: Action,
 }
 
-pub async fn prepare(State(app): State<App>, Json(body): Json<PrepareBody>) -> Result<Json<Value>, ApiError> {
+pub async fn prepare(State(app): State<App>, body: Result<Json<PrepareBody>, JsonRejection>) -> Result<Json<Value>, ApiError> {
+    let Json(body) = body.map_err(|err| ApiError(StatusCode::BAD_REQUEST, explain(&err)))?;
     let mut nodes = Vec::new();
     for id in body.nodes {
         let source = source(&app, &id).await?;
@@ -34,6 +36,14 @@ pub async fn prepare(State(app): State<App>, Json(body): Json<PrepareBody>) -> R
     }
     let plan = app.engine.prepare(body.action, nodes).await;
     plan.map(Json).map_err(|text| ApiError(StatusCode::INTERNAL_SERVER_ERROR, text))
+}
+
+/// The reason alone, without the position in the JSON that nobody typed.
+fn explain(err: &JsonRejection) -> String {
+    let text = err.body_text();
+    let text = text.rsplit("target type: ").next().unwrap_or_default();
+    let text = text.strip_prefix("action: ").unwrap_or(text);
+    sentence(text.split(" at line ").next().unwrap_or_default().to_owned())
 }
 
 #[derive(Deserialize)]

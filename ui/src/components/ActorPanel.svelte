@@ -6,7 +6,8 @@
   import { fleet, view } from '../lib/store.svelte';
   import { Decoys, steps } from '../lib/story';
   import type { Actor, Verdict } from '../lib/types';
-  import { classWord, kindWord } from '../lib/words';
+  import { addressIn, classWord, kindWord } from '../lib/words';
+  import AddressPanel from './AddressPanel.svelte';
   import Mark from './Mark.svelte';
 
   let { id }: { id: string } = $props();
@@ -35,15 +36,16 @@
   {#if actor}
     <p>{actor.class === 'unknown' ? 'Not classified' : classWord(actor.class).replace(/^./, (c) => c.toUpperCase())}, seen on {list(actor.nodes)}.
       {plural(actor.count, 'event')} in {span(Math.max(1000, actor.last - actor.first))}{actor.canaries.length ? `, ${plural(actor.canaries.length, 'decoy')} tripped` : ''}.</p>
-  {:else if data.error}<p class="bad">{data.error}</p>{:else}<p class="note">Loading</p>{/if}
+  {:else if data.error}<p class={{ bad: !addressIn(id) }}>{addressIn(id) ? 'No events in memory for this address.' : data.error}</p>{:else}<p class="note">Loading</p>{/if}
 </div>
+{#if addressIn(id)}<AddressPanel {id} />{/if}
 {#if actor}
-  <div class="sec">
+  {#if !addressIn(id)}<div class="sec">
     <h3>Bans</h3>
     {#if active.length}
       <dl>{#each active as b (b.node + b.kind)}<dt>{b.node}</dt><dd><Mark verdict={b.verdict} text="{b.verdict}, {b.expires ? `${span(b.expires - fleet.now)} left` : 'permanent'}" /></dd>{/each}</dl>
     {:else}<p class="note">Not banned on any connected node.</p>{/if}
-  </div>
+  </div>{/if}
   {#if gaps.length}
     <div class="sec">
       <h3>Pauses between events</h3>

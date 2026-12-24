@@ -2,7 +2,8 @@
   import MinuteBars from '../charts/MinuteBars.svelte';
   import { get } from '../lib/api';
   import { count, span } from '../lib/format';
-  import { fleet } from '../lib/store.svelte';
+  import { doing } from '../lib/doing.svelte';
+  import { fleet, view } from '../lib/store.svelte';
   import type { Doctor, NodeView } from '../lib/types';
   import Mark from './Mark.svelte';
   import RequestTester from './RequestTester.svelte';
@@ -67,9 +68,25 @@
     </ul>
   {/if}
 </div>
-{#if node.link === 'live'}<RequestTester node={node.id} />{/if}
+{#if node.link === 'live'}
+  <div class="sec">
+    <h3>Change it</h3>
+    <div class="acts">
+      {#if node.shadow}<button class="btn" onclick={() => doing.ask({ do: 'enforce' }, [node.id])}>Start enforcing</button>
+      {:else}<button class="btn" onclick={() => doing.ask({ do: 'observe' }, [node.id])}>Only observe</button>{/if}
+      <button class="btn" onclick={() => view.go('config')}>Configuration</button>
+      <button class="btn" onclick={() => doing.ask({ do: 'restart' }, [node.id])}>Restart</button>
+      <button class="btn" onclick={() => doing.ask({ do: 'update' }, [node.id])}>Update</button>
+      <button class="btn" onclick={() => doing.ask({ do: 'rollback' }, [node.id])}>Previous version</button>
+      <button class="btn" onclick={() => doing.ask({ do: 'test_alert' }, [node.id])}>Test alert</button>
+      {#if node.dead_letters}<button class="btn" onclick={() => doing.ask({ do: 'retry_deliveries' }, [node.id])}>Retry deliveries</button>{/if}
+    </div>
+    <p class="note small">Every change is explained first and asks for a yes.</p>
+  </div>
+  <RequestTester node={node.id} />{/if}
 
 <style>
+  .acts { display: flex; flex-wrap: wrap; gap: 8px; }
   .gap { margin-top: 12px; }
   .small { font-size: 12px; margin-top: 8px; }
   ul { list-style: none; padding: 0; }
