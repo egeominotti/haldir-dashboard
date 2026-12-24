@@ -3,7 +3,9 @@
   import { doing } from '../lib/doing.svelte';
   import { fleet, view } from '../lib/store.svelte';
 
-  const id = $derived(fleet.node(view.node)?.link === 'live' ? view.node : (fleet.live[0]?.id ?? null));
+  /** The file can be read, and fixed, also where Haldir does not start. */
+  const readable = $derived(fleet.nodes.filter((n) => n.link === 'live' || n.stopped));
+  const id = $derived((readable.find((n) => n.id === view.node) ?? readable[0])?.id ?? null);
   let text = $state('');
   let file = $state.raw<{ text: string; base: string } | null>(null);
   let error = $state<string | null>(null);
@@ -38,7 +40,7 @@
   <div class="head">
     <div><h1>Configuration</h1><p class="note">Haldir checks every change before it replaces the file, and the old one comes back if anything goes wrong.</p></div>
     <select class="field" aria-label="Node" value={id} disabled={changed} onchange={(e) => view.selectNode(e.currentTarget.value)}>
-      {#each fleet.nodes as n (n.id)}<option value={n.id} disabled={n.link !== 'live'}>{n.id}</option>{/each}
+      {#each fleet.nodes as n (n.id)}<option value={n.id} disabled={!readable.includes(n)}>{n.id}</option>{/each}
     </select>
   </div>
   {#if error}<p class="bad">{error}</p>

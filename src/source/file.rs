@@ -30,6 +30,12 @@ impl fmt::Display for Digest {
 
 pub(super) const CHANGED: i32 = 3;
 pub(super) const REFUSED: i32 = 5;
+/// Someone else is changing the file, or it took too long. Nothing was replaced.
+pub(super) const BUSY: i32 = 6;
+/// Seconds to wait for another change to end: longer than the longest one.
+const PATIENCE: u32 = 25;
+/// Seconds after which a script no longer replaces the file. Shorter than the dashboard waits.
+const DEADLINE: u32 = 20;
 
 /// `haldir` as the user that runs it, from the shell that manages it.
 fn as_service(ready: &Ready) -> String {
@@ -42,40 +48,83 @@ fn as_service(ready: &Ready) -> String {
     }
 }
 
-/// Prints the path of the backup. The copy keeps owner and permissions, and lies next to the
-/// original so that the last step cannot leave half a file.
-pub(super) fn replace(ready: &Ready, old: &str, new: &str) -> String {
+/// Finds the file and waits its turn: another dashboard may be changing it. The lock is a link to
+/// the number of the process that holds it, so one left behind by a crash is recognised.
+fn turn(ready: &Ready) -> String {
     format!(
         "f=$(readlink -f {config}) && [ -f \"$f\" ] || exit 4\n\
-         t=\"$f.haldir-dashboard\"\n\
-         trap 'rm -f \"$t\"' EXIT\n\
-         umask 077\n\
-         printf %s {old} | cmp -s - \"$f\" || exit {CHANGED}\n\
-         cp -p \"$f\" \"$t\" && printf %s {new} > \"$t\" || exit 4\n\
-         cd {dir} 2>/dev/null\n\
+         l=\"$f.haldir-dashboard\"\n\
+         n=0\n\
+         until ln -s $$ \"$l\" 2>/dev/null; do\n\
+           p=$(readlink \"$l\") || p=\n\
+           if [ -n \"$p\" ] && ! kill -0 \"$p\" 2>/dev/null; then rm -f \"$l\"; continue; fi\n\
+           n=$((n + 1)); [ $n -lt {PATIENCE} ] || exit {BUSY}\n\
+           sleep 1\n\
+         done\n\
+         t=\n\
+         trap '[ -z \"$t\" ] || rm -f \"$t\"; rm -f \"$l\"' EXIT\n\
+         trap 'exit {BUSY}' HUP INT TERM PIPE\n\
+         start=$(date +%s)\n\
+         umask 077\n",
+        config = quote(ready.at.config.as_str()),
+    )
+}
+
+/// Writes `text` next to the file with a name nobody can guess, then moves it in place. The copy
+/// keeps owner and permissions. Too late means that the dashboard already gave up on this.
+fn put(text: &str, was: &str) -> String {
+    format!(
+        "printf %s {text} | cmp -s - \"$t\" || exit 4\n\
+         sync \"$t\" 2>/dev/null\n\
+         printf %s {was} | cmp -s - \"$f\" || exit {CHANGED}\n\
+         [ $(($(date +%s) - start)) -lt {DEADLINE} ] || exit {BUSY}\n\
+         mv -f \"$t\" \"$f\" || exit 4\n\
+         t=\n",
+        text = quote(text),
+        was = quote(was),
+    )
+}
+
+fn copy(text: &str) -> String {
+    format!(
+        "t=$(mktemp \"$f.XXXXXX\") && cp -p \"$f\" \"$t\" && printf %s {} > \"$t\" || exit 4\n",
+        quote(text)
+    )
+}
+
+/// Prints the path of the backup.
+pub(super) fn replace(ready: &Ready, old: &str, new: &str) -> String {
+    format!(
+        "{turn}printf %s {old} | cmp -s - \"$f\" || exit {CHANGED}\n\
+         {copy}cd {dir} 2>/dev/null\n\
          {haldir} validate-config --config \"$t\" >/dev/null || exit {REFUSED}\n\
          b=\"$f.$(date -u +%Y%m%d-%H%M%S).bak\"\n\
          cp -p \"$f\" \"$b\" || exit 4\n\
-         sync 2>/dev/null\n\
-         printf %s {old} | cmp -s - \"$f\" || exit {CHANGED}\n\
-         mv -f \"$t\" \"$f\" || exit 4\n\
-         printf %s \"$b\"",
-        config = quote(ready.at.config.as_str()),
+         {put}printf %s \"$b\"",
+        turn = turn(ready),
+        copy = copy(new),
+        put = put(new, old),
         dir = quote(ready.at.dir.as_str()),
         haldir = as_service(ready),
+        old = quote(old),
+    )
+}
+
+/// Puts `old` back, only over what the dashboard wrote. Safe to run twice.
+pub(super) fn restore(ready: &Ready, old: &str, new: &str) -> String {
+    format!(
+        "{turn}printf %s {old} | cmp -s - \"$f\" && exit 0\n\
+         printf %s {new} | cmp -s - \"$f\" || exit {CHANGED}\n\
+         {copy}{put}",
+        turn = turn(ready),
+        copy = copy(old),
+        put = put(old, new),
         old = quote(old),
         new = quote(new),
     )
 }
 
-/// Puts the backup back, keeping the backup.
-pub(super) fn restore(ready: &Ready, backup: &str) -> String {
-    format!(
-        "f=$(readlink -f {config}) || exit 4\n\
-         t=\"$f.haldir-dashboard\"\n\
-         trap 'rm -f \"$t\"' EXIT\n\
-         cp -p {backup} \"$t\" && mv -f \"$t\" \"$f\"",
-        config = quote(ready.at.config.as_str()),
-        backup = quote(backup),
-    )
+/// The file once nobody is writing it any more.
+pub(super) fn settled(ready: &Ready) -> String {
+    format!("{}cat \"$f\" && printf '#'", turn(ready))
 }

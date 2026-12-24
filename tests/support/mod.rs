@@ -99,13 +99,12 @@ impl Haldir {
 
     /// One attack. Its path tells it apart from the others.
     pub fn attack(&self, number: usize) {
+        self.visit(&format!("/hit-{number}?q=1%27%20OR%201=1--"), &format!("203.0.113.{}", number % 250 + 1));
+    }
+
+    pub fn visit(&self, path: &str, ip: &str) {
         let mut stream = TcpStream::connect(("127.0.0.1", self.http)).unwrap();
-        write!(
-            stream,
-            "GET /hit-{number}?q=1%27%20OR%201=1-- HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 203.0.113.{}\r\n\r\n",
-            number % 250 + 1
-        )
-        .unwrap();
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: {ip}\r\n\r\n",).unwrap();
         // The answer is slow on purpose; its first byte means the request was judged.
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let _ = stream.read(&mut [0; 1]);

@@ -1,5 +1,5 @@
 /** One copy of the fleet, one time window, one selection. Every screen reads these. */
-import { ApiError, get, openSession } from './api';
+import { ApiError, get, openSession, token } from './api';
 import { DAY, HOUR } from './format';
 import type { NodeView, Snapshot, ThreatEvent } from './types';
 
@@ -58,7 +58,7 @@ class Fleet {
   }
 
   #listen() {
-    const source = new EventSource('/api/stream');
+    const source = new EventSource(`/api/stream?token=${token()}`);
     const on = <T>(name: string, handle: (value: T) => void) =>
       source.addEventListener(name, (e) => handle(JSON.parse((e as MessageEvent<string>).data) as T));
     on<Snapshot>('snapshot', (s) => {

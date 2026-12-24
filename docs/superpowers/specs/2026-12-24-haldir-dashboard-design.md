@@ -153,6 +153,11 @@ Every action has four steps: **prepare** (the dashboard works out what will happ
 - A manual ban goes through the node's queue, so it is not instant. The dashboard shows "being delivered" until the address appears in the active bans.
 - `ban-cidr` records a real ban even on an observing node, and it can reach a firewall, Cloudflare or other peers. The confirmation lists the configured destinations. Tested on a VM with 0.3.6: on an observing node a manual ban really blocks, and the confirmation says so.
 - `unban <ip>` answers "unbanned" but leaves a ban of `<ip>/32`. The dashboard lifts both, then reads the list. A ban of a network around the address stays, and is named.
+- One change at a time per node, also with two dashboards: a lock next to the file, a private temporary name, and a last comparison right before the file is replaced. A change that takes over 20 seconds gives up by itself, so it never happens after the page said it did not.
+- `unban --cluster` exits with an error when a peer does not answer, after lifting the block on the node. The list of blocks decides, not the exit code.
+- Decoys are read when Haldir starts or reloads, so making or revoking one ends with a reload.
+- A node whose Haldir is down but whose server answers can still be started, taken back a version, or given a corrected configuration.
+- Haldir only adds blocks to a firewall, Cloudflare or CrowdSec. Unblocking says that they stay there until they end.
 - Haldir can stop one browser at an address (`<ip> (session:…)`). It is found by its address, and `unban <ip>` lifts it.
 - Without systemd, `haldir reload` signals the first Haldir it finds. The dashboard picks the process by its configuration instead.
 - Haldir refuses to ban networks covered by `allowlist_cidrs`. The dashboard also warns when a network contains the address it connects from.
@@ -180,7 +185,8 @@ Across several nodes this runs one node at a time and stops at the first error. 
 The dashboard can act as an administrator on the servers, so it is protected like an SSH key.
 
 - Listens on `127.0.0.1` only, with no option to expose it.
-- Each start creates a one-time code, exchanged for an `HttpOnly`, `SameSite=Strict` cookie. No data is served without a session. Quitting ends it.
+- Each start creates a one-time code, exchanged for an `HttpOnly`, `SameSite=Strict` cookie and a token. Both are asked for: browsers send a cookie to every port of the computer, but the token stays with this address and port. No data is served without them. Quitting ends the session.
+- The code is not shown to other users of the computer: on macOS the browser opens a page only this user can read, on Linux the code is refused to connections of other users.
 - `Host` and `Origin` are checked on every request, with a Content-Security-Policy that allows no inline scripts and no external resources.
 - Paths, user agents and every other string in an event are written by attackers. They are shown as text only, with control and text-direction characters removed. `{@html}` is banned and checked in CI.
 - Remote commands only receive values already parsed into exact types (address, network, duration, identifier, percent-encoded request path). Never free text.

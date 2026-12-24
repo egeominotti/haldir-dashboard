@@ -55,6 +55,8 @@ Blocks, decoys, configuration, observing or enforcing, restart, update and going
 
 A new configuration is validated by Haldir before it replaces the file. If Haldir does not run with it, the previous file comes back by itself. A copy is kept next to it either way. Restarts, updates and configuration changes go one node at a time and stop at the first problem.
 
+If Haldir does not start on a node, the page can still start it, go back a version or fix its configuration, as long as the server answers.
+
 Everything done from the page is listed in **Activity** and kept in `~/.haldir/dashboard-actions.jsonl`. The value of a decoy is shown once and never written there.
 
 These changes need `root`, or a user with `sudo` that does not ask for a password. Without it, blocks and decoys still work if you can become the user that runs Haldir; the rest says what is missing.

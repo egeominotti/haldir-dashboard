@@ -91,9 +91,14 @@ impl Engine {
     async fn carry_out(&self, prepared: Prepared) -> Vec<Outcome> {
         let _turn = self.turn.lock().await;
         let Prepared { action, steps, .. } = prepared;
-        let steps: Vec<Step> = steps.into_iter().filter(|s| s.problem.is_none()).collect();
+        // Left out from the start, and said again at the end: nobody should think it was done there.
+        let (steps, left): (Vec<Step>, Vec<Step>) = steps.into_iter().partition(|s| s.problem.is_none());
+        let left = left
+            .iter()
+            .map(|s| Outcome::new(&s.node, Status::Skipped, s.problem.clone().unwrap_or_default()));
         if !action.is_careful() {
-            return join_all(steps.iter().map(|step| self.step(&action, step))).await;
+            let ran = join_all(steps.iter().map(|step| self.step(&action, step))).await;
+            return ran.into_iter().chain(left).collect();
         }
         let mut out: Vec<Outcome> = Vec::new();
         for step in &steps {
@@ -104,6 +109,7 @@ impl Engine {
                 out.push(self.step(&action, step).await);
             }
         }
+        out.extend(left);
         out
     }
 
@@ -144,7 +150,14 @@ impl Engine {
                 Outcome::new(&step.node, Status::Unconfirmed, text)
             }
         });
-        if let Err(why) = self.journal.add(&title, &outcome) {
+        // Why a file was refused can quote a value from it: that is for the screen only.
+        let mut kept = outcome.clone();
+        if let (Action::Configure { .. }, Some((first, _))) = (action, outcome.text.split_once(':'))
+            && outcome.status == Status::Failed
+        {
+            kept.text = format!("{first}.");
+        }
+        if let Err(why) = self.journal.add(&title, &kept) {
             eprintln!("haldir-dashboard: the outcome of an action was not recorded: {why}.");
         }
         outcome
@@ -157,14 +170,13 @@ async fn act(node: &Remote, action: &Action, work: &Work) -> Result<Outcome, Tro
         (Action::Ban { target, secs }, _) => node.ban(*target, secs.0).await?,
         (Action::Allow { target }, Work::Edit { old, new, how, shadow }) => {
             node.configure(old, new, *how, *shadow).await?;
-            let (status, text) = node.lift(*target, false).await?;
-            match status {
-                Status::Done => (Status::Done, format!("{target} is never blocked any more.")),
-                // A block of a network around it does not matter: the allowlist wins.
-                Status::Failed => {
-                    (Status::Done, format!("{target} gets through, even if a network around it is blocked."))
-                }
-                _ => (status, text),
+            // The allowlist wins over any block that is left.
+            match node.lift(*target, false).await {
+                Ok((Status::Done, _)) => (Status::Done, format!("{target} is never blocked any more.")),
+                _ => (
+                    Status::Done,
+                    format!("{target} is never blocked any more, even though a block is still in the list."),
+                ),
             }
         }
         (_, Work::Edit { old, new, how, shadow }) => node.configure(old, new, *how, *shadow).await?,
@@ -184,14 +196,7 @@ async fn act(node: &Remote, action: &Action, work: &Work) -> Result<Outcome, Tro
         (Action::RetryDeliveries, _) => simple(node, "bans requeue-dead-letters").await?,
         (Action::TestAlert, _) => simple(node, "test-alert").await?,
         (Action::NewCanary { kind }, _) => return node.new_canary(*kind).await,
-        (Action::RevokeCanary { id }, _) => {
-            let (_, text) = simple(node, &format!("canary revoke --id {}", id.0)).await?;
-            if node.canary_is(&id.0, "revoked").await {
-                (Status::Done, "It does not catch anyone any more.".into())
-            } else {
-                (Status::Unconfirmed, text)
-            }
-        }
+        (Action::RevokeCanary { id }, _) => node.revoke_canary(&id.0).await?,
         _ => return Err("this action was prepared in a way that cannot run".into()),
     };
     Ok(Outcome::new(node.id(), status, text))

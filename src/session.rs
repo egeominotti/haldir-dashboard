@@ -1,24 +1,35 @@
 //! Who may talk to the dashboard: this computer, through a link printed in its terminal.
 
+use std::net::SocketAddr;
 use std::sync::{Mutex, PoisonError};
 
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{COOKIE, HOST, ORIGIN};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::api::{ApiError, App};
+use crate::browser::is_stranger;
 
 pub struct Session {
     port: u16,
     code: Mutex<String>,
     cookie: String,
+    /// Asked together with the cookie, because browsers send cookies to every port of this
+    /// computer, where someone else may be listening.
+    token: String,
+}
+
+/// What a browser gets for a code.
+pub struct Pass {
+    pub cookie: String,
+    pub token: String,
 }
 
 impl Session {
     pub fn new(port: u16) -> Result<Self, getrandom::Error> {
-        Ok(Self { port, code: Mutex::new(random_hex()?), cookie: random_hex()? })
+        Ok(Self { port, code: Mutex::new(random_hex()?), cookie: random_hex()?, token: random_hex()? })
     }
 
     /// Address to open. The code sits after `#`, so it is never sent in a request line or logged.
@@ -27,14 +38,15 @@ impl Session {
         format!("http://127.0.0.1:{}/#code={code}", self.port)
     }
 
-    /// Exchanges a code for the cookie. Each code works once.
-    pub fn redeem(&self, given: &str) -> Option<String> {
+    /// Exchanges a code for a pass. Each code works once.
+    pub fn redeem(&self, given: &str) -> Option<Pass> {
         let mut code = self.code.lock().unwrap_or_else(PoisonError::into_inner);
         if !same(given, &code) {
             return None;
         }
         *code = random_hex().ok()?;
-        Some(format!("{}={}; Path=/; HttpOnly; SameSite=Strict", self.name(), self.cookie))
+        let cookie = format!("{}={}; Path=/; HttpOnly; SameSite=Strict", self.name(), self.cookie);
+        Some(Pass { cookie, token: self.token.clone() })
     }
 
     /// Browsers share cookies between ports of one host, so the port is part of the name.
@@ -42,7 +54,16 @@ impl Session {
         format!("haldir_dashboard_{}", self.port)
     }
 
-    fn knows(&self, headers: &HeaderMap) -> bool {
+    fn knows(&self, request: &Request) -> bool {
+        let headers = request.headers();
+        let given = headers.get("x-haldir-token").and_then(|v| v.to_str().ok());
+        // A live stream cannot carry headers of its own.
+        let stream = request.uri().path() == "/api/stream";
+        let given = given.or_else(|| request.uri().query()?.strip_prefix("token=").filter(|_| stream));
+        given.is_some_and(|token| same(token, &self.token)) && self.has_cookie(headers)
+    }
+
+    fn has_cookie(&self, headers: &HeaderMap) -> bool {
         let name = self.name();
         headers
             .get_all(COOKIE)
@@ -71,7 +92,11 @@ pub async fn guard(State(app): State<App>, request: Request, next: Next) -> Resp
         return ApiError(StatusCode::FORBIDDEN, "This address is not allowed.".into()).into_response();
     }
     let path = request.uri().path();
-    if path.starts_with("/api/") && path != "/api/session" && !app.session.knows(request.headers()) {
+    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
+    if path == "/api/session" && peer.is_some_and(|peer| is_stranger(peer.0)) {
+        return ApiError(StatusCode::FORBIDDEN, "This link belongs to another user.".into()).into_response();
+    }
+    if path.starts_with("/api/") && path != "/api/session" && !app.session.knows(&request) {
         let text = "Open the link printed in the terminal where haldir-dashboard is running.";
         return ApiError(StatusCode::UNAUTHORIZED, text.into()).into_response();
     }

@@ -4,7 +4,7 @@
   import { doing } from '../lib/doing.svelte';
   import { fleet } from '../lib/store.svelte';
   import { STATUS_WORDS } from '../lib/words';
-  import type { Outcome, Step } from '../lib/types';
+  import type { NodeView, Outcome, Step } from '../lib/types';
   import Diff from './Diff.svelte';
 
   const WORDS: Record<string, string> = {
@@ -26,6 +26,8 @@
     for (const o of doing.outcomes ?? []) (same[JSON.stringify([o.status, o.text, o.bait])] ??= { nodes: [], outcome: o }).nodes.push(o.node);
     return Object.values(same);
   });
+  /** The server says what can be done where Haldir is stopped. */
+  const within = (n: NodeView) => n.link === 'live' || n.stopped;
   let heading = $state<HTMLElement>();
   let copied = $state(false);
   $effect(() => heading?.focus());
@@ -59,7 +61,7 @@
       <legend>Where</legend>
       <div class="nodes">
         {#each fleet.nodes as n (n.id)}
-          <label class={{ off: n.link !== 'live' }}><input type="checkbox" checked={doing.nodes.includes(n.id)} disabled={n.link !== 'live'} onchange={() => toggle(n.id)} />{n.id}</label>
+          <label class={{ off: !within(n) }}><input type="checkbox" checked={doing.nodes.includes(n.id)} disabled={!within(n)} onchange={() => toggle(n.id)} />{n.id}</label>
         {/each}
       </div>
     </fieldset>

@@ -20,6 +20,19 @@ struct Parsed {
     trusted_proxies: Vec<String>,
     sentinel: Sentinel,
     enforce: Enforce,
+    observability: Observability,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct Observability {
+    metrics_enabled: bool,
+}
+
+impl Default for Observability {
+    fn default() -> Self {
+        Self { metrics_enabled: true }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -59,6 +72,16 @@ impl Settings {
 
     pub fn proxies(&self) -> Vec<Target> {
         self.parsed.trusted_proxies.iter().filter_map(|p| Target::parse(p).ok()).collect()
+    }
+
+    /// Without its counters nobody can tell whether Haldir took a reload.
+    pub fn is_counting(&self) -> bool {
+        self.parsed.observability.metrics_enabled
+    }
+
+    /// Places that keep a block when Haldir lifts its own.
+    pub fn keepers(&self) -> Vec<String> {
+        self.destinations().into_iter().filter(|d| d != "a webhook" && !d.contains("mesh peer")).collect()
     }
 
     /// Where a block goes besides Haldir itself.

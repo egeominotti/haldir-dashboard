@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::admin::{Admin, AdminError};
+use super::apply::Apply;
 use super::remote::Remote;
 use super::trouble::{AWAY, Trouble, again, eventually};
 use crate::actions::target::Target;
@@ -28,7 +29,8 @@ impl Ran {
 
     /// Why it failed, in the words of the program.
     pub fn reason(&self) -> String {
-        let line = self.error.lines().chain(self.text.lines()).rev().map(str::trim).find(|l| !l.is_empty());
+        let line =
+            self.error.lines().rev().chain(self.text.lines().rev()).map(str::trim).find(|l| !l.is_empty());
         clean(
             line.unwrap_or("no reason was given")
                 .trim_start_matches("error: ")
@@ -96,12 +98,20 @@ impl Remote {
     }
 
     pub async fn ban(&self, target: Target, secs: u64) -> Result<Ended, Trouble> {
+        // An older ban of the same target is not this one.
+        let before = self.bans().await.unwrap_or_default();
+        let ends = crate::model::now_ms() + secs * 1000;
         let ran =
             self.haldir(&format!("bans ban-cidr {} --ttl-secs {secs} --json", target.network())).await?;
         if !ran.ok() {
             return Err(ran.reason().into());
         }
-        let shown = |bans: &[Ban]| bans.iter().any(|b| Target::parse(&b.target) == Ok(target));
+        let same = |a: &Ban, b: &Ban| a.kind == b.kind && a.target == b.target && a.expires == b.expires;
+        let new = |b: &Ban| !before.iter().any(|old| same(old, b));
+        let enough = |b: &Ban| b.expires.is_none_or(|at| at + 60_000 >= ends);
+        let shown = |bans: &[Ban]| {
+            bans.iter().any(|b| Target::parse(&b.target) == Ok(target) && (new(b) || enough(b)))
+        };
         if eventually!(AWAY, self.bans().await.is_some_and(|b| shown(&b))) {
             Ok((Status::Done, format!("{target} is blocked.")))
         } else {
@@ -115,38 +125,47 @@ impl Remote {
         let mesh = if mesh { " --cluster" } else { "" };
         let mut ways = vec![target.network().to_string()];
         ways.extend(target.single().map(|ip| ip.to_string()));
-        let mut unreached = 0;
+        let (mut unreached, mut refused) = (0, None);
         for way in ways {
+            // With a peer that does not answer it fails too, after lifting the ban here.
             let ran = self.haldir(&format!("unban {way} --json{mesh}")).await?;
-            if !ran.ok() {
-                return Err(ran.reason().into());
-            }
             let answer: serde_json::Value = serde_json::from_str(&ran.text).unwrap_or_default();
-            unreached =
-                unreached.max(answer.get("peers_failed").and_then(serde_json::Value::as_u64).unwrap_or(0));
+            let failed = answer.get("peers_failed").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            unreached = unreached.max(failed);
+            if !ran.ok() && failed == 0 {
+                refused = Some(ran.reason());
+            }
         }
         let mut left;
         let lifted = eventually!(Duration::from_secs(5), {
-            left = self.bans().await.map(|b| still_stopping(&b, target));
-            left.as_ref().is_some_and(|nets| !nets.contains(&target))
+            left = self.bans().await;
+            left.as_ref().is_some_and(|bans| !still_stopping(bans, target).contains(&target))
         });
-        let around: Vec<String> = left.iter().flatten().map(ToString::to_string).collect();
-        Ok(match (lifted, around.is_empty(), unreached) {
-            (true, true, 0) => (Status::Done, format!("{target} is not blocked any more.")),
-            (true, true, n) => (
-                Status::Unconfirmed,
-                format!("Not blocked here any more, but {n} mesh peers did not answer."),
-            ),
-            (_, false, _) => (
-                Status::Failed,
-                format!(
-                    "{target} is still blocked, by {}. Unblock that, or never block {target}.",
-                    around.join(", ")
-                ),
-            ),
-            (false, true, _) => {
-                (Status::Unconfirmed, "It ran, but the list of blocks cannot be read.".into())
-            }
+        let Some(bans) = left else {
+            return Err(Trouble::Lost("it ran, but the list of blocks cannot be read".into()));
+        };
+        let around = still_stopping(&bans, target);
+        if let Some(why) = refused.filter(|_| !lifted) {
+            return Err(format!("{target} is still blocked: {why}").into());
+        }
+        if !around.is_empty() {
+            let nets: Vec<String> = around.iter().map(ToString::to_string).collect();
+            let nets = nets.join(", ");
+            let text =
+                format!("{target} is still blocked, by {nets}. Unblock that, or never block {target}.");
+            return Ok((Status::Failed, text));
+        }
+        let inside = bans.iter().filter_map(|b| Target::parse(&b.target).ok()).filter(|b| target.covers(*b));
+        let inside = match inside.count() {
+            0 => String::new(),
+            n => format!(" {n} blocks of addresses inside it stay."),
+        };
+        Ok(if unreached > 0 {
+            let peers = if unreached == 1 { "1 mesh peer".into() } else { format!("{unreached} mesh peers") };
+            let text = format!("Not blocked here any more, but {peers} did not confirm.{inside}");
+            (Status::Unconfirmed, text)
+        } else {
+            (Status::Done, format!("Haldir does not block {target} any more.{inside}"))
         })
     }
 
@@ -159,15 +178,38 @@ impl Remote {
         }
         let ran = self.haldir_once(&format!("canary generate --kind {}", kind.argument())).await?;
         let made: Made = serde_json::from_str(&ran.text).map_err(|_| ran.reason())?;
-        let status =
-            if self.canary_is(&made.id_hex, "active").await { Status::Done } else { Status::Unconfirmed };
-        let mut outcome =
-            Outcome::new(self.id(), status, "Active. Put it where only an intruder would look.");
-        outcome.bait = Some(made.secret.map_or(made.token.clone(), |s| format!("{}\n{s}", made.token)));
+        let bait = made.secret.map_or(made.token.clone(), |s| format!("{}\n{s}", made.token));
+        // Whatever happens next, this is the only time its value can be shown.
+        let (status, text) = match self.decoys(&made.id_hex, "active").await {
+            Ok(()) => (Status::Done, "Active. Put it where only an intruder would look.".to_owned()),
+            Err(why) => (Status::Unconfirmed, format!("Created, but maybe not active yet: {why}.")),
+        };
+        let mut outcome = Outcome::new(self.id(), status, text);
+        outcome.bait = Some(bait);
         Ok(outcome)
     }
 
-    pub async fn canary_is(&self, id: &str, status: &str) -> bool {
+    pub async fn revoke_canary(&self, id: &str) -> Result<Ended, Trouble> {
+        let ran = self.haldir(&format!("canary revoke --id {id}")).await?;
+        if !ran.ok() {
+            return Err(ran.reason().into());
+        }
+        Ok(match self.decoys(id, "revoked").await {
+            Ok(()) => (Status::Done, "It does not catch anyone any more.".into()),
+            Err(why) => (Status::Unconfirmed, format!("Revoked, but it may still catch someone: {why}.")),
+        })
+    }
+
+    /// Haldir reads its decoys when it starts and when it reloads, not when they change.
+    async fn decoys(&self, id: &str, status: &str) -> Result<(), String> {
+        if !self.canary_is(id, status).await {
+            return Err(format!("the list does not show it as {status}"));
+        }
+        let ready = self.ready()?;
+        self.apply(&ready, Apply::Reload).await.map(|_| ()).map_err(Trouble::text)
+    }
+
+    async fn canary_is(&self, id: &str, status: &str) -> bool {
         let Ok(ran) = self.haldir("canary list --json").await else { return false };
         let list: Vec<serde_json::Value> = serde_json::from_str(&ran.text).unwrap_or_default();
         list.iter().any(|c| c["id_hex"] == id && c["status"] == status)

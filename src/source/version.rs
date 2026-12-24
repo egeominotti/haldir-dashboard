@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::act::{Ended, Health, LIMIT, Ran};
+use super::probe::SERVICE;
 use super::remote::Remote;
 use super::shell::quote;
 use super::trouble::Trouble;
@@ -12,6 +13,9 @@ use crate::actions::Status;
 
 /// Downloads a release.
 const UPDATE_LIMIT: Duration = Duration::from_secs(240);
+
+/// The version of a program that cannot say it.
+pub const UNKNOWN: &str = "unknown";
 
 impl Remote {
     /// The running version and the one an update or a rollback leads to.
@@ -32,7 +36,8 @@ impl Remote {
             (plain(&check.current_version), plain(&check.target_version))
         } else {
             let binary = quote(self.ready()?.at.binary.as_str());
-            let ran = self.manage(&format!("{binary}.prev --version && {binary} --version"), LIMIT).await?;
+            let script = format!("{binary}.prev --version && {{ {binary} --version || echo {UNKNOWN}; }}");
+            let ran = self.manage(&script, LIMIT).await?;
             match ran.text.lines().collect::<Vec<_>>().as_slice() {
                 [to, from] if ran.ok() => (plain(from), plain(to)),
                 _ => return Err("there is no previous version on this node".into()),
@@ -49,11 +54,19 @@ impl Remote {
 
     /// Updates or goes back. A new version that does not run is replaced by the old one.
     pub async fn change_version(&self, arguments: &str, to: &str, undo: bool) -> Result<Ended, Trouble> {
-        let sent = self.update(&format!("{arguments} --restart-systemd")).await;
+        let sent = if !undo && self.is_broken().await? {
+            self.put_back().await
+        } else {
+            self.update(&format!("{arguments} --restart-systemd")).await
+        };
         if let Ok(ran) = &sent
             && !ran.ok()
         {
             return Err(ran.reason().into());
+        }
+        // Haldir puts the old program back but does not always start it.
+        if !undo && sent.is_ok() {
+            self.start_again().await?;
         }
         let why = match (self.runs(to).await, sent) {
             (Ok(_), _) => return Ok((Status::Done, format!("Haldir {to} is running."))),
@@ -64,16 +77,40 @@ impl Remote {
             (Err(Trouble::Refused(why)), _) if undo => why,
             (Err(why), _) => return Err(why),
         };
-        let back = self.update("--rollback --restart-systemd").await;
-        let running = match back {
-            Ok(ran) if ran.ok() => self.settled().await.map(|h| h.version),
+        let back = match self.update("--rollback --restart-systemd").await {
+            Ok(ran) if ran.ok() => match self.start_again().await {
+                Ok(()) => self.settled().await.map(|h| h.version),
+                Err(why) => Err(why),
+            },
             Ok(ran) => Err(ran.reason().into()),
             Err(why) => Err(why),
         };
-        Err(match running {
+        Err(match back {
             Ok(version) => format!("{why}. It went back to {version}, which is running").into(),
-            Err(again) => format!("{why}. Going back failed too: {}", again.text()).into(),
+            Err(Trouble::Lost(again)) => Trouble::Lost(format!("{why}. {again} while going back")),
+            Err(Trouble::Refused(again)) => format!("{why}. Going back failed too: {again}").into(),
         })
+    }
+
+    async fn is_broken(&self) -> Result<bool, Trouble> {
+        let binary = quote(self.ready()?.at.binary.as_str());
+        Ok(!self.look(&format!("{binary} --version")).await?.ok())
+    }
+
+    /// What `haldir update --rollback` does, for when that program does not run.
+    async fn put_back(&self) -> Result<Ran, Trouble> {
+        let binary = quote(self.ready()?.at.binary.as_str());
+        let script = format!(
+            "b={binary}\ncp -p \"$b.prev\" \"$b.haldir-dashboard\" && mv -f \"$b.haldir-dashboard\" \"$b\""
+        );
+        self.manage(&script, LIMIT).await
+    }
+
+    /// Also after systemd gave up on it.
+    async fn start_again(&self) -> Result<(), Trouble> {
+        let ran =
+            self.look(&format!("systemctl reset-failed {SERVICE}; systemctl restart {SERVICE}")).await?;
+        if ran.ok() { Ok(()) } else { Err(ran.reason().into()) }
     }
 
     async fn update(&self, arguments: &str) -> Result<Ran, Trouble> {

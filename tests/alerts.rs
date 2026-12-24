@@ -257,3 +257,27 @@ fn hostile_names_and_reasons_stay_short_plain_text() {
     let text = lost.text(200_000);
     assert!(text.chars().count() <= 901 && !text.contains(|c: char| c.is_control() || c == '\u{202e}'));
 }
+
+#[test]
+fn a_growing_problem_is_told_again_but_not_at_every_step() {
+    let mut decider = Decider::default();
+    let mut told = Vec::new();
+    for (i, (letters, days)) in
+        [(1, 13), (2, 13), (9, 12), (10, 0), (40, -1), (900, -2), (901, -3)].into_iter().enumerate()
+    {
+        let seen = Seen {
+            node: "a".into(),
+            problem: None,
+            why: String::new(),
+            dead_letters: Some(letters),
+            shadow: Some(false),
+            certificate_days: Some(days),
+        };
+        let alerts = decider.tick(1_000_000 + i as u64 * 2000, &[seen]);
+        told.extend(alerts.iter().map(|a| (i, a.kind())));
+    }
+    let letters: Vec<_> =
+        told.iter().filter(|(_, k)| *k != "certificate_expiring").map(|(i, _)| *i).collect();
+    let days: Vec<_> = told.iter().filter(|(_, k)| *k == "certificate_expiring").map(|(i, _)| *i).collect();
+    assert_eq!((letters, days), (vec![0, 3, 5], vec![0, 4]));
+}

@@ -100,14 +100,14 @@ struct Code {
 }
 
 async fn open_session(State(app): State<App>, Json(body): Json<Code>) -> Result<Response, ApiError> {
-    let cookie = app.session.redeem(&body.code).ok_or_else(|| {
+    let pass = app.session.redeem(&body.code).ok_or_else(|| {
         ApiError(
             StatusCode::FORBIDDEN,
             "This link was already used. Take the new one from the terminal.".into(),
         )
     })?;
     println!("Connected. To open another browser use {}", app.session.link());
-    Ok((StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response())
+    Ok(([(SET_COOKIE, pass.cookie)], Json(json!({ "token": pass.token }))).into_response())
 }
 
 async fn security_headers(request: Request, next: Next) -> Response {

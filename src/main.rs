@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::error::Error;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -7,6 +8,7 @@ use std::time::Duration;
 
 use haldir_dashboard::actions::engine::Engine;
 use haldir_dashboard::api::{App, Sources, router};
+use haldir_dashboard::browser;
 use haldir_dashboard::nodes::Nodes;
 use haldir_dashboard::session::Session;
 use haldir_dashboard::source::{Source, demo};
@@ -165,13 +167,13 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let link = session.link();
     println!("Haldir Dashboard is running. Open {link}\nPress Ctrl+C to stop.");
     if options.open {
-        open_browser(&link);
+        browser::open(&link);
     }
     let engine = Arc::new(Engine::new(fleet.clone(), record));
     let app = App { fleet, session, sources, engine, nodes: nodes.clone() };
     // Live streams never end on their own, so stopping does not wait for them.
     let ended = tokio::select! {
-        served = axum::serve(listener, router(app)) => served,
+        served = axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>()) => served,
         stopped = stopped() => stopped,
     };
     if let Some(nodes) = nodes {
@@ -199,11 +201,4 @@ async fn publish(fleet: Fleet) {
         tick.tick().await;
         fleet.publish_nodes();
     }
-}
-
-/// Best effort: the link is already on screen.
-fn open_browser(link: &str) {
-    let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    let quiet = std::process::Stdio::null;
-    let _ = std::process::Command::new(program).arg(link).stdout(quiet()).stderr(quiet()).spawn();
 }

@@ -26,6 +26,9 @@ pub struct Step {
     pub problem: Option<String>,
     /// Lines that change in the configuration; `None` marks a jump.
     pub diff: Vec<Option<(char, String)>>,
+    /// Haldir is down, so it has to be started, not reloaded.
+    #[serde(skip)]
+    pub(super) stopped: bool,
     #[serde(skip)]
     pub work: Work,
     #[serde(skip)]
@@ -45,7 +48,7 @@ pub enum Work {
     Version(String),
 }
 
-type Problem = String;
+pub(super) type Problem = String;
 
 pub async fn prepare(fleet: &Fleet, action: &Action, node: &str, source: Arc<Source>) -> Step {
     let mut step = Step {
@@ -54,14 +57,21 @@ pub async fn prepare(fleet: &Fleet, action: &Action, node: &str, source: Arc<Sou
         warnings: Vec::new(),
         problem: None,
         diff: Vec::new(),
+        stopped: false,
         work: Work::Plain,
         source,
     };
     let view = fleet.lock().nodes.iter().find(|n| &*n.id == node).cloned();
     step.problem = match view {
         None => Some("There is no node with this name.".into()),
-        Some(view) if view.link != Link::Live => {
-            Some("It is not answering, so nothing can be changed.".into())
+        // With Haldir down but the server there, what can bring it back is allowed.
+        Some(view) if view.link != Link::Live && !(view.stopped && action.is_first_aid()) => {
+            let why = if view.stopped {
+                "Haldir is not running there. Start it, go back a version or fix its configuration."
+            } else {
+                "It is not answering, so nothing can be changed."
+            };
+            Some(why.into())
         }
         // Every command here was tried against these versions only.
         Some(view) if !view.supported && !matches!(action, Action::Update | Action::Rollback) => {
@@ -70,23 +80,30 @@ pub async fn prepare(fleet: &Fleet, action: &Action, node: &str, source: Arc<Sou
                 view.version.as_deref().unwrap_or("of an unknown version")
             ))
         }
-        Some(view) => step.fill(fleet, action, &view).await.err(),
+        Some(view) => {
+            step.stopped = view.stopped;
+            step.fill(fleet, action, &view).await.err()
+        }
     };
     step
 }
 
 impl Step {
-    fn says(&mut self, text: impl Into<String>) {
+    pub(super) fn says(&mut self, text: impl Into<String>) {
         self.effects.push(text.into());
     }
 
-    fn warns(&mut self, text: impl Into<String>) {
+    pub(super) fn warns(&mut self, text: impl Into<String>) {
         self.warnings.push(text.into());
     }
 
     async fn fill(&mut self, fleet: &Fleet, action: &Action, view: &NodeView) -> Result<(), Problem> {
         match action {
-            Action::Lift { target, mesh } => self.lift(fleet, *target, *mesh, view),
+            Action::Lift { target, mesh } => {
+                self.lift(fleet, *target, *mesh, view);
+                let settings = self.settings().await?;
+                self.keepers(&settings);
+            }
             Action::Ban { target, .. } => {
                 let settings = self.settings().await?;
                 self.ban(*target, &settings, view)?;
@@ -117,13 +134,23 @@ impl Step {
                 self.says("Sends one test message to the alert channel set in its configuration.")
             }
             Action::NewCanary { .. } => {
+                let settings = self.settings().await?;
+                self.counts(&settings)?;
+                self.says("Haldir reads its configuration again, to start using it.");
                 self.says("Creates the decoy. Whoever uses it is trapped or dropped.");
                 self.says("Its value is shown once, here.");
             }
             Action::RevokeCanary { .. } => {
+                let settings = self.settings().await?;
+                self.counts(&settings)?;
+                self.says("Haldir reads its configuration again, to forget it.");
                 self.says("The decoy stops catching anyone. This cannot be undone.");
             }
-            Action::Reload => self.says("Haldir reads its configuration again. Traffic is not interrupted."),
+            Action::Reload => {
+                let settings = self.settings().await?;
+                self.counts(&settings)?;
+                self.says("Haldir reads its configuration again. Traffic is not interrupted.");
+            }
             Action::Restart => {
                 self.needs_service()?;
                 self.restarts();
@@ -146,7 +173,7 @@ impl Step {
         if own.is_empty() {
             self.says(format!("{target} has no block of its own here. This makes sure of it."));
         } else {
-            self.says(format!("{target} can reach the site again at once."));
+            self.says(format!("Haldir lets {target} in again at once."));
         }
         self.warnings.extend(around.iter().map(|b| {
             format!(
@@ -158,6 +185,24 @@ impl Step {
             self.says(format!("Its mesh peers are asked to do the same: {}.", view.peers.join(", ")));
         }
         self.says("If it does the same thing again, it is stopped again.");
+    }
+
+    /// Haldir only adds blocks to these. Taking them away is not in its power.
+    fn keepers(&mut self, settings: &Settings) {
+        let places = settings.keepers();
+        if !places.is_empty() {
+            let places = places.join(", ");
+            self.warns(format!(
+                "If the block was also sent to {places}, it stays there until it ends by itself."
+            ));
+        }
+    }
+
+    pub(super) fn counts(&self, settings: &Settings) -> Result<(), Problem> {
+        if settings.is_counting() || matches!(&*self.source, Source::Demo(_)) {
+            return Ok(());
+        }
+        Err("Its metrics are off (observability.metrics_enabled), so nobody could tell whether Haldir took the change.".into())
     }
 
     fn ban(&mut self, target: Target, settings: &Settings, view: &NodeView) -> Result<(), Problem> {
@@ -215,6 +260,7 @@ impl Step {
                 "It caused {caught} events in the last day. Make sure it is not an attacker."
             ));
         }
+        self.keepers(&settings);
         let new = toml_edit::allow(&settings.text, target)?;
         self.edit(&settings, new)
     }
@@ -250,63 +296,6 @@ impl Step {
         }
         let new = toml_edit::observe(&settings.text, observe)?;
         self.edit(&settings, new)
-    }
-
-    fn edit(&mut self, old: &Settings, new: String) -> Result<(), Problem> {
-        if old.text == new {
-            return Err("Nothing changes.".into());
-        }
-        let next = Settings::read(new)?;
-        if next.sentinel && !next.shadow && (!old.sentinel || old.shadow) {
-            return Err(
-                "Sentinel is experimental. The dashboard does not run it on an enforcing node.".into()
-            );
-        }
-        let restart = toml_edit::needs_restart(&old.text, &next.text).unwrap_or_default();
-        let how = if restart.is_empty() { Apply::Reload } else { Apply::Restart };
-        if how == Apply::Restart {
-            self.needs_service()?;
-            self.says(format!("Haldir has to start again, because of: {}.", restart.join(", ")));
-            self.restarts();
-        }
-        self.says("The current file is kept next to it. If Haldir does not take the new one, it goes back.");
-        self.diff = toml_edit::diff(&old.text, &next.text);
-        self.work = Work::Edit { old: old.text.clone(), shadow: next.shadow, new: next.text, how };
-        Ok(())
-    }
-
-    fn needs_service(&self) -> Result<(), Problem> {
-        if self.source.is_service() {
-            Ok(())
-        } else {
-            Err("Haldir does not run as a systemd service here, so it has to be restarted by hand.".into())
-        }
-    }
-
-    fn restarts(&mut self) {
-        self.says("Haldir stops for a few seconds. Saved blocks come back with it.");
-        self.warns("While it is down, what visitors get depends on the proxy in front of it.");
-    }
-
-    async fn version(&mut self, up: bool) -> Result<(), Problem> {
-        self.needs_service()?;
-        let (from, to) = self.source.other_version(up).await.map_err(sentence)?;
-        if up {
-            self.says(format!(
-                "Haldir goes from {from} to {to}. The node downloads the release and checks it."
-            ));
-            self.says("The current version is kept, to go back to.");
-        } else {
-            self.says(format!("Haldir goes back from {from} to {to}."));
-        }
-        self.restarts();
-        if !to.starts_with("0.3.") {
-            self.warns(format!(
-                "This dashboard was made for Haldir 0.3. With {to} it will only watch this node."
-            ));
-        }
-        self.work = Work::Version(to);
-        Ok(())
     }
 }
 
@@ -344,7 +333,7 @@ impl Source {
     }
 
     /// The running version and the one an update or a rollback leads to.
-    async fn other_version(&self, up: bool) -> Result<(String, String), String> {
+    pub(super) async fn other_version(&self, up: bool) -> Result<(String, String), String> {
         match self {
             Self::Demo(_) => Err("a demo has no other version".into()),
             Self::Ssh(node) | Self::Local(node) => node.other_version(up).await.map_err(Trouble::text),

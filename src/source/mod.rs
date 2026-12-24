@@ -16,7 +16,7 @@ pub mod run_dir;
 mod shell;
 pub mod ssh;
 pub mod trouble;
-mod version;
+pub mod version;
 pub mod watch;
 
 use std::fmt;

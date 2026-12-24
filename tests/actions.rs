@@ -71,8 +71,9 @@ async fn a_node_that_does_not_answer_is_left_out_and_said() {
     let action = json!({"do": "ban", "target": "198.51.100.1", "secs": 600});
     let plan = desk.plan(&["delta", "borea"], action.clone()).await;
     assert!(plan["steps"][0]["problem"].is_null() && plan["steps"][1]["problem"].is_string());
-    let nodes: Vec<_> = desk.run(&["delta", "borea"], action).await.into_iter().map(|o| o.node).collect();
-    assert_eq!(nodes, ["delta"]);
+    let ended = desk.run(&["delta", "borea"], action).await;
+    let ended: Vec<_> = ended.iter().map(|o| (o.node.as_str(), o.status)).collect();
+    assert_eq!(ended, [("delta", Status::Done), ("borea", Status::Skipped)]);
 }
 
 #[tokio::test]

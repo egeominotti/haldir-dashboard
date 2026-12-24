@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod api;
 mod assets;
+pub mod browser;
 pub mod config;
 pub mod lookup;
 pub mod model;

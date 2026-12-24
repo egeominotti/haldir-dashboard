@@ -1,6 +1,7 @@
 //! Everything the dashboard can change on a node. Each action is prepared, confirmed by a person,
 //! run, and then verified by reading the node again.
 
+mod change;
 pub mod engine;
 pub mod journal;
 pub mod plan;
@@ -57,6 +58,11 @@ pub enum Action {
 }
 
 impl Action {
+    /// Can help a node whose Haldir does not run.
+    pub const fn is_first_aid(&self) -> bool {
+        matches!(self, Self::Restart | Self::Rollback | Self::Configure { .. })
+    }
+
     /// Actions that can interrupt a node run on one node at a time and stop at the first problem.
     pub const fn is_careful(&self) -> bool {
         !matches!(self, Self::Lift { .. } | Self::Ban { .. } | Self::RetryDeliveries | Self::TestAlert)

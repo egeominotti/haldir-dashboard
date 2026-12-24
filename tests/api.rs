@@ -32,15 +32,17 @@ fn app() -> App {
     App { fleet, session, sources: Arc::new(Sources::new(sources)), engine, nodes: None }
 }
 
+/// The cookie and the token, as `cookie|token`.
 fn cookie(app: &App) -> String {
     let link = app.session.link();
-    let cookie = app.session.redeem(link.split_once("#code=").unwrap().1).unwrap();
-    cookie.split(';').next().unwrap().to_owned()
+    let pass = app.session.redeem(link.split_once("#code=").unwrap().1).unwrap();
+    format!("{}|{}", pass.cookie.split(';').next().unwrap(), pass.token)
 }
 
 async fn get(router: &Router, path: &str, cookie: &str) -> (StatusCode, Value) {
-    let request =
-        Request::get(path).header("host", HOST).header("cookie", cookie).body(Body::empty()).unwrap();
+    let (cookie, token) = cookie.split_once('|').unwrap_or((cookie, ""));
+    let request = Request::get(path).header("host", HOST).header("cookie", cookie);
+    let request = request.header("x-haldir-token", token).body(Body::empty()).unwrap();
     read(router, request).await
 }
 
@@ -52,7 +54,9 @@ async fn read(router: &Router, request: Request<Body>) -> (StatusCode, Value) {
 }
 
 async fn post(router: &Router, path: &str, cookie: &str, body: Value) -> (StatusCode, Value) {
+    let (cookie, token) = cookie.split_once('|').unwrap_or((cookie, ""));
     let request = Request::post(path)
+        .header("x-haldir-token", token)
         .header("host", HOST)
         .header("origin", format!("http://{HOST}"))
         .header("cookie", cookie)
@@ -94,7 +98,8 @@ async fn only_the_printed_link_opens_the_dashboard() {
             .body(Body::from(json!({ "code": code }).to_string()))
             .unwrap()
     };
-    assert_eq!(read(&router, open()).await.0, StatusCode::NO_CONTENT);
+    let (status, body) = read(&router, open()).await;
+    assert_eq!((status, body["token"].as_str().map(str::len)), (StatusCode::OK, Some(48)));
     assert_eq!(read(&router, open()).await.0, StatusCode::FORBIDDEN, "a code works once");
     assert_eq!(get(&router, "/api/bans", &cookie(&app)).await.0, StatusCode::OK);
 }
@@ -104,8 +109,12 @@ async fn other_sites_and_names_are_refused_even_with_the_cookie() {
     let app = app();
     let (router, cookie) = (router(app.clone()), cookie(&app));
     let send = |method: &str, host: &str, origin: Option<&str>| {
-        let mut r =
-            Request::builder().method(method).uri("/api/bans").header("host", host).header("cookie", &cookie);
+        let mut r = Request::builder()
+            .method(method)
+            .uri("/api/bans")
+            .header("host", host)
+            .header("cookie", cookie.split('|').next().unwrap())
+            .header("x-haldir-token", cookie.split('|').next_back().unwrap());
         if let Some(origin) = origin {
             r = r.header("origin", origin);
         }
@@ -306,4 +315,20 @@ async fn setup_refuses_bad_hosts_and_never_touches_a_file_it_cannot_read() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], json!(config::load(&toml).unwrap_err()));
     assert_eq!(std::fs::read_to_string(&toml).unwrap(), "[[nodes]\n");
+}
+
+#[tokio::test]
+async fn a_cookie_seen_on_another_port_opens_nothing() {
+    let app = app();
+    let (router, pass) = (router(app.clone()), cookie(&app));
+    let (cookie, token) = pass.split_once('|').unwrap();
+    let status = async |path: &str, cookie: &str| {
+        let request = Request::get(path).header("host", HOST).header("cookie", cookie).body(Body::empty());
+        router.clone().oneshot(request.unwrap()).await.unwrap().status()
+    };
+    assert_eq!(status("/api/bans", cookie).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status("/api/stream", cookie).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status(&format!("/api/stream?token={token}"), "").await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status(&format!("/api/bans?token={token}"), cookie).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(status(&format!("/api/stream?token={token}"), cookie).await, StatusCode::OK);
 }

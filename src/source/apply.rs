@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
 use super::act::{Ended, Health, LIMIT};
-use super::file::{CHANGED, REFUSED, replace, restore};
+use super::file::{BUSY, CHANGED, REFUSED, replace, restore, settled};
 use super::probe::SERVICE;
 use super::remote::{Ready, Remote};
 use super::shell::quote;
@@ -22,7 +22,7 @@ pub enum Apply {
 impl Remote {
     /// `haldir.toml` exactly as it is.
     pub async fn read_config(&self) -> Result<String, Trouble> {
-        let at = self.ready()?.at;
+        let at = self.at()?;
         // The mark keeps empty lines at the end of the file.
         let script = format!("cat {} && printf '#'", quote(at.config.as_str()));
         let ran = again!(self.script(&at.run_as, &script, LIMIT).await)?;
@@ -33,12 +33,18 @@ impl Remote {
 
     /// Replaces the configuration and puts the old one back if Haldir does not take it.
     pub async fn configure(&self, old: &str, new: &str, how: Apply, shadow: bool) -> Result<Ended, Trouble> {
+        // The node waits for its turn, then has a deadline of its own.
+        let patience = LIMIT * 2;
         let ready = self.ready()?;
-        let backup = match self.manage(&replace(&ready, old, new), LIMIT).await {
-            // It stopped before, or after: the file knows.
-            Err(Trouble::Lost(_)) if self.read_config().await? == new => None,
+        let backup = match self.manage(&replace(&ready, old, new), patience).await {
+            // The script may still run: the file is read when nobody writes it any more.
             Err(Trouble::Lost(why)) => {
-                return Err(format!("{why} before the change. Nothing was touched").into());
+                let now = self.look(&settled(&ready)).await?;
+                if now.text.strip_suffix('#') != Some(new) {
+                    let text = format!("{why}. When the node was read again, its file was not the new one");
+                    return Err(Trouble::Lost(text));
+                }
+                None
             }
             Err(why) => return Err(why),
             Ok(ran) => Some(match ran.code {
@@ -50,6 +56,11 @@ impl Remote {
                 REFUSED => {
                     return Err(format!("Haldir refused it: {}. Nothing was touched", ran.reason()).into());
                 }
+                BUSY => {
+                    let why =
+                        "someone else is changing this file, or the node is too slow. Nothing was touched";
+                    return Err(why.into());
+                }
                 _ => {
                     let why =
                         format!("the file could not be replaced: {}. Nothing was touched", ran.reason());
@@ -57,7 +68,7 @@ impl Remote {
                 }
             }),
         };
-        let kept = backup.as_ref().map(|b| format!(" The previous file is {b}.")).unwrap_or_default();
+        let kept = backup.map(|b| format!(" The previous file is {b}.")).unwrap_or_default();
         let why = match self.apply(&ready, how).await {
             Ok(health) if health.shadow_mode != shadow => "Haldir kept its old mode".to_owned(),
             Ok(_) => {
@@ -72,12 +83,14 @@ impl Remote {
             }
             Err(Trouble::Refused(why)) => why,
         };
-        let undo = match &backup {
-            Some(backup) => restore(&ready, backup),
-            None => replace(&ready, new, old),
-        };
-        let back = match self.look(&undo).await {
+        let back = match self.look(&restore(&ready, old, new)).await {
             Ok(ran) if ran.ok() => self.apply(&ready, how).await,
+            Ok(ran) if ran.code == CHANGED => {
+                let text = format!(
+                    "{why}. Meanwhile someone else changed the file, so the previous one was not put back.{kept}"
+                );
+                return Err(text.into());
+            }
             Ok(ran) => {
                 let text = format!("{why}. The previous file could not be put back: {}.{kept}", ran.reason());
                 return Err(text.into());
@@ -89,7 +102,10 @@ impl Remote {
         };
         Err(match back {
             Ok(_) => format!("{why}. The previous configuration is back and running").into(),
-            Err(again) => format!("{why}. The previous file is back, but: {}", again.text()).into(),
+            Err(Trouble::Lost(again)) => {
+                Trouble::Lost(format!("{why}. The previous file is back, but {again} before it was applied"))
+            }
+            Err(Trouble::Refused(again)) => format!("{why}. The previous file is back, but: {again}").into(),
         })
     }
 
@@ -134,7 +150,10 @@ impl Remote {
 
     pub async fn restart(&self) -> Result<Health, Trouble> {
         let before = self.started_at().await?;
-        match self.manage(&format!("systemctl restart {SERVICE}"), LIMIT * 2).await {
+        match self
+            .manage(&format!("systemctl reset-failed {SERVICE}; systemctl restart {SERVICE}"), LIMIT * 2)
+            .await
+        {
             Ok(ran) if !ran.ok() => {
                 return Err(format!("Haldir did not start again: {}", ran.reason()).into());
             }

@@ -55,8 +55,10 @@ struct Track {
     told: Option<Problem>,
     /// Part of the absence was not observed.
     blind: bool,
-    told_letters: bool,
+    /// How many failures the last message counted.
+    letters: u64,
     told_certificate: bool,
+    told_expired: bool,
     told_observing: bool,
     shadow: Option<bool>,
 }
@@ -251,10 +253,13 @@ impl Track {
     fn condition(&mut self, seen: &Seen, out: &mut Vec<Alert>) {
         let node = || seen.node.clone();
         if let Some(count) = seen.dead_letters {
-            if count > 0 && !self.told_letters {
+            // Told again when it gets ten times worse, not at every step.
+            if count > 0 && (self.letters == 0 || count / 10 >= self.letters) {
                 out.push(Alert::Undelivered { node: node(), count });
+                self.letters = count;
+            } else if count == 0 {
+                self.letters = 0;
             }
-            self.told_letters = count > 0;
         }
         if let Some(shadow) = seen.shadow {
             if shadow && self.shadow == Some(false) {
@@ -268,10 +273,12 @@ impl Track {
         }
         if let Some(days) = seen.certificate_days {
             let soon = days < CERTIFICATE_DAYS;
-            if soon && !self.told_certificate {
+            let expired = days < 0;
+            if (soon && !self.told_certificate) || (expired && !self.told_expired) {
                 out.push(Alert::Certificate { node: node(), days });
             }
             self.told_certificate = soon;
+            self.told_expired = expired;
         }
     }
 }
