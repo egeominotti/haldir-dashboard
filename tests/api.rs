@@ -6,6 +6,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use haldir_dashboard::actions::engine::Engine;
 use haldir_dashboard::api::{App, Sources, router};
 use haldir_dashboard::model::{Ban, Layer, Link, ThreatEvent, Verdict, now_ms};
 use haldir_dashboard::query::{self, Rank};
@@ -25,7 +26,8 @@ fn app() -> App {
     let sources: HashMap<_, _> =
         demo::DemoNode::all().map(|(id, n)| (id.to_owned(), Arc::new(Source::Demo(n)))).collect();
     let session = Arc::new(Session::new(7420).unwrap());
-    App { fleet, session, sources: Arc::new(Sources::new(sources)), nodes: None }
+    let engine = Arc::new(Engine::new(fleet.clone(), None));
+    App { fleet, session, sources: Arc::new(Sources::new(sources)), engine, nodes: None }
 }
 
 fn cookie(app: &App) -> String {

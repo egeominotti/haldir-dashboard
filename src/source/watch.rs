@@ -111,11 +111,13 @@ impl Watcher {
         let at = discover(&shell, node).await?;
         let first = facts(&shell, &at, node).await?;
         self.show_facts(&first);
-        self.remote.set(Ok(Ready { shell: shell.clone(), at: at.clone() }));
+        let ready = |endpoint| Ok(Ready { shell: shell.clone(), at: at.clone(), endpoint });
+        self.remote.set(ready(None));
         let (endpoint, said) = match connection {
             Some(c) => (Endpoint::Unix(c.forward(first.admin).await?), Some(c.said())),
             None => (Endpoint::Tcp(first.admin), None),
         };
+        self.remote.set(ready(Some(endpoint.clone())));
         tokio::select! {
             result = self.follow(&shell, &at, first.audit.as_deref(), tail, signs) => result,
             result = self.poll(endpoint, said, signs) => result,
@@ -199,6 +201,7 @@ impl Watcher {
             n.supported = facts.supported;
             n.mode = Some(facts.mode.clone());
             n.shadow = Some(facts.shadow);
+            n.allowlist.clone_from(&facts.allowlist);
             n.service_since = facts.service_since;
             n.dead_letters = facts.dead_letters;
         });
@@ -220,7 +223,10 @@ impl Watcher {
             }
             let peers = self.mesh.names(&now.peer_urls, &known);
             self.fleet.update_node(id, |n| n.peers = peers);
-            sleep(FACTS_EVERY).await;
+            tokio::select! {
+                () = sleep(FACTS_EVERY) => {}
+                () = self.remote.changed.notified() => {}
+            }
             // A failure here is noticed sooner by those who read all the time.
             if let Ok(facts) = facts(shell, at, &self.remote.node).await {
                 if facts.admin != first.admin || facts.audit != first.audit {

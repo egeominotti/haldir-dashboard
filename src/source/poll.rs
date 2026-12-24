@@ -69,6 +69,7 @@ impl Watcher {
                 self.fleet.update_node(self.remote.id(), |n| {
                     n.landlock = metrics.landlock;
                     n.allowed_total = metrics.allowed_total;
+                    n.maze_pages = metrics.maze_pages;
                 });
                 Ok(())
             }

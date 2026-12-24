@@ -1,8 +1,10 @@
 //! Local web interface to watch a Haldir fleet.
 
+pub mod actions;
 pub mod api;
 mod assets;
 pub mod config;
+pub mod lookup;
 pub mod model;
 pub mod nodes;
 pub mod parse;

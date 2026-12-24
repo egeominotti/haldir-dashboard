@@ -74,7 +74,7 @@ pub async fn check(
     Ok(Json(ask(&*source(&app, &id).await?, &command).await?))
 }
 
-async fn source(app: &App, id: &str) -> Result<Arc<Source>, ApiError> {
+pub(super) async fn source(app: &App, id: &str) -> Result<Arc<Source>, ApiError> {
     let missing = || ApiError(StatusCode::NOT_FOUND, "There is no node with this name.".into());
     app.sources.read().await.get(id).cloned().ok_or_else(missing)
 }

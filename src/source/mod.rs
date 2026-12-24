@@ -1,9 +1,11 @@
 //! Where a node's data comes from.
 
+pub mod act;
 mod admin;
 pub mod demo;
 mod discover;
 mod failure;
+pub mod file;
 pub mod follow;
 pub mod peers;
 mod poll;
@@ -12,6 +14,7 @@ pub mod remote;
 pub mod run_dir;
 mod shell;
 pub mod ssh;
+mod version;
 pub mod watch;
 
 use std::fmt;

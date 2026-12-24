@@ -1,5 +1,6 @@
 //! HTTP interface used by the browser.
 
+mod actions;
 mod charts;
 mod fleet;
 mod setup;
@@ -19,6 +20,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::RwLock;
 
+use crate::actions::engine::Engine;
 use crate::assets;
 use crate::nodes::Nodes;
 use crate::session::{self, Session};
@@ -32,6 +34,7 @@ pub struct App {
     pub fleet: Fleet,
     pub session: Arc<Session>,
     pub sources: Arc<Sources>,
+    pub engine: Arc<Engine>,
     /// `None` in a demo.
     pub nodes: Option<Arc<Nodes>>,
 }
@@ -75,6 +78,11 @@ pub fn router(app: App) -> Router {
         .route("/api/canaries", get(fleet::canaries))
         .route("/api/mesh", get(fleet::mesh))
         .route("/api/campaigns", get(fleet::campaigns))
+        .route("/api/address", get(actions::address))
+        .route("/api/activity", get(actions::activity))
+        .route("/api/actions/prepare", post(actions::prepare))
+        .route("/api/actions/run", post(actions::run))
+        .route("/api/nodes/{id}/config", get(actions::config))
         .route("/api/nodes/{id}/doctor", get(fleet::doctor))
         .route("/api/nodes/{id}/check", post(fleet::check))
         .route("/api/setup/hosts", get(setup::hosts))

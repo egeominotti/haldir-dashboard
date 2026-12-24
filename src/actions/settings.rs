@@ -1,0 +1,110 @@
+//! The few settings of `haldir.toml` that decide what an action means.
+
+use serde::Deserialize;
+
+use super::target::Target;
+use crate::source::file::Digest;
+
+pub struct Settings {
+    pub text: String,
+    pub shadow: bool,
+    pub sentinel: bool,
+    parsed: Parsed,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Parsed {
+    mode: Option<String>,
+    shadow_mode: Option<bool>,
+    trusted_proxies: Vec<String>,
+    sentinel: Sentinel,
+    enforce: Enforce,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Sentinel {
+    enabled: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Enforce {
+    webhook_url: Option<String>,
+    cloudflare_list_id: Option<String>,
+    crowdsec_lapi_url: Option<String>,
+    firewall_backend: Option<String>,
+    /// Haldir's default is to only print the rules.
+    firewall_dry_run: Option<bool>,
+    ebpf_enabled: bool,
+    peer_urls: Vec<String>,
+}
+
+impl Settings {
+    pub fn read(text: String) -> Result<Self, String> {
+        let parsed: Parsed = toml::from_str(&text).map_err(|err| {
+            // Only the line number: the message quotes the file.
+            let line = err.span().and_then(|s| text.get(..s.start)).map(|t| t.matches('\n').count() + 1);
+            line.map_or("This is not valid TOML.".to_owned(), |n| format!("Line {n} is not valid."))
+        })?;
+        let standalone = parsed.mode.as_deref().unwrap_or("standalone") == "standalone";
+        let shadow = parsed.shadow_mode.unwrap_or(!standalone);
+        Ok(Self { shadow, sentinel: parsed.sentinel.enabled, text, parsed })
+    }
+
+    pub fn digest(&self) -> Digest {
+        Digest::of(&self.text)
+    }
+
+    pub fn proxies(&self) -> Vec<Target> {
+        self.parsed.trusted_proxies.iter().filter_map(|p| Target::parse(p).ok()).collect()
+    }
+
+    /// Where a block goes besides Haldir itself.
+    pub fn destinations(&self) -> Vec<String> {
+        let e = &self.parsed.enforce;
+        let firewall =
+            e.firewall_backend.as_deref().filter(|b| *b != "none" && e.firewall_dry_run == Some(false));
+        let mut out = Vec::new();
+        out.extend(firewall.map(|name| format!("the {name} firewall")));
+        out.extend(e.ebpf_enabled.then(|| "the kernel filter (XDP)".to_owned()));
+        out.extend(e.cloudflare_list_id.as_ref().map(|_| "Cloudflare".to_owned()));
+        out.extend(e.crowdsec_lapi_url.as_ref().map(|_| "CrowdSec".to_owned()));
+        out.extend(e.webhook_url.as_ref().map(|_| "a webhook".to_owned()));
+        match e.peer_urls.len() {
+            0 => {}
+            1 => out.push("1 mesh peer".into()),
+            n => out.push(format!("{n} mesh peers")),
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(text: &str) -> Settings {
+        Settings::read(text.into()).unwrap()
+    }
+
+    #[test]
+    fn haldir_observes_by_default_unless_standalone() {
+        assert!(!read("").shadow && read("mode = \"inline\"").shadow);
+        assert!(!read("mode = \"inline\"\nshadow_mode = false").shadow);
+    }
+
+    #[test]
+    fn a_dry_firewall_is_not_a_destination() {
+        assert!(read("[enforce]\nfirewall_backend = \"nftables\"").destinations().is_empty());
+        let on = "[enforce]\nfirewall_backend = \"nftables\"\nfirewall_dry_run = false\npeer_urls = [\"https://a.example\"]";
+        assert_eq!(read(on).destinations(), ["the nftables firewall", "1 mesh peer"]);
+    }
+
+    #[test]
+    fn errors_do_not_quote_the_file() {
+        let why = Settings::read("a = 1\ntoken = \"hidden\n".into()).err().unwrap();
+        assert_eq!(why, "Line 2 is not valid.");
+    }
+}

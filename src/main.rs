@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use haldir_dashboard::actions::engine::Engine;
 use haldir_dashboard::api::{App, Sources, router};
 use haldir_dashboard::nodes::Nodes;
 use haldir_dashboard::session::Session;
@@ -88,11 +89,13 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         tokio::spawn(demo::run(fleet.clone()));
     }
     let sources = Arc::new(Sources::new(sources));
+    let mut record = None;
     let nodes = if options.demo {
         None
     } else {
         let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
         let home = home.ok_or("HOME is not set, so ~/.haldir/dashboard.toml cannot be found")?;
+        record = Some(home.join(".haldir/dashboard-actions.jsonl"));
         Some(Arc::new(Nodes::open(&home, fleet.clone(), Arc::clone(&sources)).await?))
     };
     tokio::spawn(publish(fleet.clone()));
@@ -101,7 +104,8 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     if options.open {
         open_browser(&link);
     }
-    let app = App { fleet, session, sources, nodes: nodes.clone() };
+    let engine = Arc::new(Engine::new(fleet.clone(), record));
+    let app = App { fleet, session, sources, engine, nodes: nodes.clone() };
     // Live streams never end on their own, so stopping does not wait for them.
     let ended = tokio::select! {
         served = axum::serve(listener, router(app)) => served,

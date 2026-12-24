@@ -12,7 +12,7 @@ use crate::config::NodeConfig;
 use crate::parse;
 
 pub(super) const LIMIT: Duration = Duration::from_secs(20);
-pub(super) const SERVICE: &str = "haldir";
+pub const SERVICE: &str = "haldir";
 const DEFAULT_ADMIN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090);
 /// Between the parts of the output. Long enough not to appear in a configuration by chance.
 const PART: &str = "#haldir-dashboard-part";
@@ -27,6 +27,8 @@ pub struct Facts {
     /// `None` when Haldir does not write an audit log.
     pub audit: Option<String>,
     pub peer_urls: Vec<String>,
+    /// Networks Haldir never stops.
+    pub allowlist: Vec<String>,
     pub service_since: Option<u64>,
     pub dead_letters: Option<u64>,
 }
@@ -72,6 +74,7 @@ pub async fn facts(shell: &Shell, at: &Installation, node: &NodeConfig) -> Resul
             if path.starts_with('/') { path } else { format!("{base}/{path}") }
         }),
         peer_urls: config.enforce.peer_urls,
+        allowlist: config.allowlist_cidrs.iter().map(|net| parse::clean(net, 64)).collect(),
         service_since: service_since(service),
         dead_letters: serde_json::from_str::<Status>(status).ok().map(|s| s.outbox_dead_letter),
     })
@@ -99,6 +102,7 @@ fn not_allowed(output: &Output, at: &Installation, host: &str) -> Failure {
 struct HaldirToml {
     mode: String,
     shadow_mode: Option<bool>,
+    allowlist_cidrs: Vec<String>,
     http: HttpPart,
     observability: ObservabilityPart,
     enforce: EnforcePart,
@@ -109,6 +113,7 @@ impl Default for HaldirToml {
         Self {
             mode: "standalone".into(),
             shadow_mode: None,
+            allowlist_cidrs: Vec::new(),
             http: HttpPart::default(),
             observability: ObservabilityPart::default(),
             enforce: EnforcePart::default(),

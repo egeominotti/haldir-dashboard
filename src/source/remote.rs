@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde::de::IgnoredAny;
 use tokio::sync::{Notify, Semaphore};
 
+use super::admin::Endpoint;
 use super::discover::Installation;
 use super::shell::{Shell, quote};
 use super::{ReadCommand, SourceError};
@@ -20,6 +21,8 @@ const PARALLEL: usize = 4;
 pub struct Ready {
     pub shell: Shell,
     pub at: Installation,
+    /// Haldir's admin interface, once it is reachable.
+    pub(super) endpoint: Option<Endpoint>,
 }
 
 pub struct Remote {
@@ -29,13 +32,15 @@ pub struct Remote {
     turns: Semaphore,
     /// Asks for a new attempt now instead of after the pause.
     pub(super) retry: Notify,
+    /// Asks to read the facts again now, because something was just changed.
+    pub(super) changed: Notify,
 }
 
 impl Remote {
     pub fn new(node: NodeConfig) -> Self {
         let why = format!("`{}` is still connecting.", node.host.as_str());
         let turns = Semaphore::new(PARALLEL);
-        Self { node, state: RwLock::new(Err(why)), turns, retry: Notify::new() }
+        Self { node, state: RwLock::new(Err(why)), turns, retry: Notify::new(), changed: Notify::new() }
     }
 
     pub fn id(&self) -> &str {
@@ -50,10 +55,14 @@ impl Remote {
         *self.state.write().unwrap_or_else(PoisonError::into_inner) = state;
     }
 
+    /// The open connection, or why there is none.
+    pub(crate) fn ready(&self) -> Result<Ready, String> {
+        self.state.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     pub async fn query(&self, command: &ReadCommand) -> Result<String, SourceError> {
         let _turn = self.turns.acquire().await;
-        let state = self.state.read().unwrap_or_else(PoisonError::into_inner).clone();
-        let Ready { shell, at } = state.map_err(SourceError::Unavailable)?;
+        let Ready { shell, at, .. } = self.ready().map_err(SourceError::Unavailable)?;
         let script = format!(
             "cd {} 2>/dev/null\n{} {} --config {}",
             quote(at.dir.as_str()),

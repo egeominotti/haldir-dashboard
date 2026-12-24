@@ -2,7 +2,7 @@
 //! Attackers keep the rhythms Haldir tells apart: scanners, AI agents and people.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
@@ -12,6 +12,7 @@ use super::{ReadCommand, SourceError};
 use crate::model::{Ban, Link, ThreatEvent, Verdict, now_ms};
 use crate::state::Fleet;
 
+mod act;
 mod traffic;
 
 const DAY_MS: u64 = 86_400_000;
@@ -79,16 +80,19 @@ fn bans(node: &str, events: &[ThreatEvent], now: u64) -> Vec<Ban> {
     out
 }
 
-pub struct DemoNode(&'static Spec);
+pub struct DemoNode {
+    spec: &'static Spec,
+    pub(super) config: Mutex<String>,
+}
 
 impl DemoNode {
     pub fn all() -> impl Iterator<Item = (&'static str, Self)> {
-        NODES.iter().map(|spec| (spec.id, Self(spec)))
+        NODES.iter().map(|spec| (spec.id, Self { spec, config: Mutex::new(act::config(spec)) }))
     }
 
     pub(super) fn query(&self, command: &ReadCommand) -> Result<String, SourceError> {
         let now = now_ms();
-        if self.0.id == SILENT {
+        if self.spec.id == SILENT {
             return Err(SourceError::Unavailable(format!("{SILENT} is not answering.")));
         }
         let value = match command {
@@ -99,17 +103,17 @@ impl DemoNode {
                 .map(|(id, kind, source, status)| json!({ "id_hex": id, "kind": kind, "source": source, "status": status, "created_at_ms": now - 9 * DAY_MS }))
                 .collect(),
             ReadCommand::Mesh => json!({
-                "healthy": true, "local_version": "0.3.6", "local_cert_days_remaining": (!self.0.peers.is_empty()).then_some(3_412),
-                "peers": self.0.peers.iter().map(|p| json!({
+                "healthy": true, "local_version": "0.3.6", "local_cert_days_remaining": (!self.spec.peers.is_empty()).then_some(3_412),
+                "peers": self.spec.peers.iter().map(|p| json!({
                     "peer_url": format!("https://{p}.example:9092/_haldir/ingest/peer-sync"), "reachable": *p != SILENT,
                     "latency_ms": (*p != SILENT).then_some(14), "peer_cert_days_remaining": (*p != SILENT).then_some(3_409),
                     "error": (*p == SILENT).then_some("connection timed out"),
                 })).collect::<Vec<_>>(),
             }),
-            ReadCommand::Doctor => json!({ "healthy": self.0.dead_letters == 0, "checks": [
+            ReadCommand::Doctor => json!({ "healthy": self.spec.dead_letters == 0, "checks": [
                 { "name": "config", "status": "ok", "detail": "valid" },
                 { "name": "files", "status": "ok", "detail": "sensitive files are private" },
-                { "name": "outbox", "status": if self.0.dead_letters > 0 { "warn" } else { "ok" }, "detail": format!("{} failed deliveries", self.0.dead_letters) },
+                { "name": "outbox", "status": if self.spec.dead_letters > 0 { "warn" } else { "ok" }, "detail": format!("{} failed deliveries", self.spec.dead_letters) },
             ] }),
             ReadCommand::Check { .. } => {
                 return Err(SourceError::Unavailable(
@@ -140,6 +144,7 @@ pub fn fill(fleet: &Fleet) {
             n.landlock = Some(true);
             n.dead_letters = Some(node.dead_letters);
             n.allowed_total = node.allowed;
+            n.allowlist = vec![act::OFFICE.into()];
             n.maze_pages = (!node.shadow).then_some(node.weight * 731);
             n.live_events = true;
             n.peers = node.peers.iter().map(ToString::to_string).collect();
@@ -170,15 +175,15 @@ pub async fn run(fleet: Fleet) {
                 n.maze_pages = n.maze_pages.map(|pages| pages + 1);
             });
         }
-        let event = visitor.event(&mut rng, now).filter(|e| &*e.node != SILENT);
+        let event = visitor.event(&mut rng, now).filter(|e| &*e.node != SILENT && act::reaches(&fleet, e));
         if let Some(event) = event {
             let node = Arc::clone(&event.node);
+            let mut now_banned = bans(&node, std::slice::from_ref(&event), now);
+            let old = fleet.lock().bans.get(&node).cloned().unwrap_or_default();
+            let kept = |b: &Ban| b.expires.is_none_or(|at| at > now) && b.target != *event.actor;
+            now_banned.extend(old.into_iter().filter(kept));
+            fleet.set_bans(&node, now_banned);
             fleet.push_events(vec![event]);
-            let recent: Vec<ThreatEvent> = {
-                let state = fleet.lock();
-                state.events.iter().filter(|e| e.node == node && e.ts + 3_600_000 > now).cloned().collect()
-            };
-            fleet.set_bans(&node, bans(&node, &recent, now));
         }
         left -= 1;
         if left == 0 {

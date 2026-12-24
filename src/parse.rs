@@ -187,6 +187,8 @@ pub struct Metrics {
     pub dead_letters: Option<u64>,
     /// Pages of the maze served to trapped visitors. Haldir counts them without saying to whom.
     pub maze_pages: Option<u64>,
+    pub reloads: Option<u64>,
+    pub reloads_refused: Option<u64>,
 }
 
 pub fn metrics(text: &str) -> Metrics {
@@ -206,6 +208,10 @@ pub fn metrics(text: &str) -> Metrics {
             *m.allowed_total.get_or_insert(0) += count;
         } else if name == "haldir_landlock_enforced" {
             m.landlock = Some(value > 0.0);
+        } else if name == "haldir_config_reloads_total" {
+            m.reloads = Some(count);
+        } else if name == "haldir_config_reload_failed_total" {
+            m.reloads_refused = Some(count);
         } else if name.starts_with("haldir_tarpit_sink_steps_total") {
             *m.maze_pages.get_or_insert(0) += count;
         } else if name.starts_with("haldir_outbox_dead_letter_total") {

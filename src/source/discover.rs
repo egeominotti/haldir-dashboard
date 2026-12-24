@@ -1,5 +1,6 @@
 //! Finds Haldir on a node.
 
+use std::net::IpAddr;
 use std::path::Path;
 
 use super::failure::Failure;
@@ -18,8 +19,14 @@ pub struct Installation {
     /// Relative paths in the configuration start here.
     pub dir: RemotePath,
     pub run_as: RunAs,
+    /// Who may replace its configuration and restart it.
+    pub manage_as: RunAs,
+    /// Whether systemd runs it.
+    pub service: bool,
     /// Who the connection is logged in as.
     pub login: String,
+    /// The address the node sees this dashboard coming from.
+    pub from: Option<IpAddr>,
 }
 
 /// Asks systemd where Haldir is. What the user wrote in `dashboard.toml` wins.
@@ -27,6 +34,7 @@ pub async fn discover(shell: &Shell, node: &NodeConfig) -> Result<Installation, 
     let host = node.host.as_str();
     let script = format!(
         "echo \"uid=$(id -u)\"\necho \"me=$(id -un)\"\necho \"found=$(command -v haldir)\"\n\
+         echo \"from=${{SSH_CONNECTION%% *}}\"\n\
          systemctl show {SERVICE} -p LoadState -p User -p ExecStart -p WorkingDirectory 2>/dev/null"
     );
     let output = shell.run(&RunAs::Myself, &script, LIMIT).await;
@@ -81,13 +89,20 @@ fn installation(said: &str, node: &NodeConfig) -> Result<Installation, Failure> 
         (None, true) => value("User").unwrap_or("root"),
         (None, false) => me,
     };
+    // Without a service, whoever runs Haldir also owns its files.
+    let manage_as = match (service, value("uid"), UserName::parse("root")) {
+        (true, uid, Ok(root)) if uid != Some("0") => RunAs::Sudo(root),
+        _ => RunAs::Myself,
+    };
     let run_as = if user == me {
         RunAs::Myself
     } else {
         let user = UserName::parse(user).map_err(|_| unusable("user"))?;
         if value("uid") == Some("0") { RunAs::Runuser(user) } else { RunAs::Sudo(user) }
     };
-    Ok(Installation { binary, config, dir, run_as, login: parse::clean(me, 32) })
+    let manage_as = if service { manage_as } else { run_as.clone() };
+    let from = value("from").and_then(|ip| ip.parse().ok());
+    Ok(Installation { binary, config, dir, run_as, manage_as, service, login: parse::clean(me, 32), from })
 }
 
 /// `{ path=/usr/bin/haldir ; argv[]=/usr/bin/haldir run --config /etc/haldir/haldir.toml ; ... }`

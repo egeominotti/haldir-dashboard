@@ -104,6 +104,8 @@ pub struct NodeView {
     /// Start of the event history read from this node.
     pub history_from: Option<u64>,
     pub peers: Vec<String>,
+    /// Networks it never stops.
+    pub allowlist: Vec<String>,
     pub hour: Counts,
 }
 
@@ -127,6 +129,7 @@ impl NodeView {
             live_events: false,
             history_from: None,
             peers: Vec::new(),
+            allowlist: Vec::new(),
             hour: Counts::default(),
         }
     }
