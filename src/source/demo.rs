@@ -105,19 +105,22 @@ struct Visitor {
     class: &'static str,
     nodes: Vec<&'static Spec>,
     hits: u32,
+    at: Option<&'static Spec>,
 }
 
 impl Visitor {
-    fn new(rng: &mut Rng) -> Self {
+    /// `turn` keeps addresses apart, so two visitors never look like one.
+    fn new(rng: &mut Rng, turn: u64) -> Self {
         let class = match rng.range(0, 10) {
             0..=4 => "scanner",
             5..=8 => "ai_agent",
             _ => "human_attacker",
         };
-        let ip = match rng.range(0, 8) {
+        let host = 1 + turn * 89 % 254;
+        let ip = match turn % 8 {
             0 => format!("2001:db8:{:x}::{:x}", rng.range(1, 0xffff), rng.range(1, 0xff)),
-            1..=4 => format!("203.0.113.{}", rng.range(1, 255)),
-            _ => format!("198.51.100.{}", rng.range(1, 255)),
+            1..=4 => format!("203.0.113.{host}"),
+            _ => format!("198.51.100.{host}"),
         };
         let mut nodes = vec![rng.node()];
         while rng.range(0, 10) < 3 {
@@ -126,7 +129,7 @@ impl Visitor {
                 nodes.push(other);
             }
         }
-        Self { ip: Arc::from(ip), class, nodes, hits: 0 }
+        Self { ip: Arc::from(ip), class, nodes, hits: 0, at: None }
     }
 
     /// Pause before the next request: steady for scanners, bursts and thinking time for
@@ -147,14 +150,23 @@ impl Visitor {
             "ai_agent" => &AGENT,
             _ => &HUMAN,
         };
-        let (layer, kind, path) = *rng.pick(attacks)?;
-        let node = *rng.pick(&self.nodes)?;
+        // The better of two draws, so some attacks are common and some rare.
+        let (first, second) = (rng.range(0, attacks.len() as u64), rng.range(0, attacks.len() as u64));
+        let (layer, kind, path) = *attacks.get(usize::try_from(first.min(second)).unwrap_or(0))?;
+        // Attackers stay on a node for a while before moving to the next.
+        let node = match self.at {
+            Some(node) if rng.range(0, 14) > 0 => node,
+            _ => *rng.pick(&self.nodes)?,
+        };
+        self.at = Some(node);
         let verdict = match () {
             () if node.shadow => Verdict::Seen,
             () if self.hits > 12 && rng.range(0, 4) == 0 => Verdict::Dropped,
             () => Verdict::Trapped,
         };
-        let canary = matches!(layer, Layer::Canary).then(|| Arc::from(format!("{:016x}", rng.next())));
+        let canary = matches!(layer, Layer::Canary).then(|| {
+            Arc::from(format!("{:016x}", (1 + rng.range(0, 5)).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+        });
         Some(ThreatEvent {
             id: 0,
             ts,
@@ -177,11 +189,11 @@ fn history(rng: &mut Rng, now: u64) -> Vec<ThreatEvent> {
     let start = now - DAY_MS;
     let mut events = Vec::new();
     for visit in 0..190 {
-        let mut visitor = Visitor::new(rng);
-        let mut ts = if visit % 4 == 0 {
-            start + DAY_MS * 62 / 100 + rng.range(0, DAY_MS * 9 / 100)
-        } else {
-            start + rng.range(0, DAY_MS)
+        let mut visitor = Visitor::new(rng, visit);
+        let mut ts = match visit % 8 {
+            0 | 1 => start + DAY_MS * 62 / 100 + rng.range(0, DAY_MS * 9 / 100),
+            2 => now - rng.range(0, 3_600_000),
+            _ => start + rng.range(0, DAY_MS),
         };
         for _ in 0..rng.range(6, 95) {
             ts += visitor.gap(rng);
@@ -296,7 +308,8 @@ pub fn fill(fleet: &Fleet) {
 /// Keeps new events coming until the process ends.
 pub async fn run(fleet: Fleet) {
     let mut rng = Rng(now_ms());
-    let mut visitor = Visitor::new(&mut rng);
+    let mut turn = 400;
+    let mut visitor = Visitor::new(&mut rng, turn);
     let mut left = 20;
     loop {
         // Real scanner speed would bury the reader, so the demo never goes below 0.4 s.
@@ -310,7 +323,8 @@ pub async fn run(fleet: Fleet) {
         fleet.push_events(event.into_iter().collect());
         left -= 1;
         if left == 0 {
-            visitor = Visitor::new(&mut rng);
+            turn += 1;
+            visitor = Visitor::new(&mut rng, turn);
             left = rng.range(8, 40);
         }
     }

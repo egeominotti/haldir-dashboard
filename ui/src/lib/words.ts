@@ -1,0 +1,55 @@
+/** Haldir's identifiers in plain words. An unknown identifier is shown as it is. */
+import type { Layer, Verdict } from './types';
+
+const KINDS: Record<string, string> = {
+  adaptive_rate_limit: 'Too many requests',
+  api_key: 'Used a decoy API key',
+  aws_access_key: 'Used a decoy AWS key',
+  bearer_token: 'Used a decoy token',
+  behaviour: 'Suspicious behaviour',
+  command_injection_gadget: 'Command injection',
+  hard_canary_tripped: 'Opened a decoy page',
+  internal_api_decoy: 'Fake internal API',
+  lateral_movement: 'Looked for other servers',
+  log4shell_jndi: 'Log4Shell',
+  mcp_bait_tool: 'Called a fake AI tool',
+  not_found_probe_flood: 'Guessed missing pages',
+  operator_ban_cidr: 'Banned by hand',
+  path_traversal_lfi: 'Path traversal',
+  php_wrapper: 'PHP wrapper',
+  protocol_anomaly: 'Malformed request',
+  redis: 'Fake Redis',
+  response_leak: 'Leaked secret stopped',
+  route: 'Opened a decoy page',
+  script_probe_flood: 'Guessed missing scripts',
+  semantic_nonce: 'Followed a hidden instruction',
+  shellshock: 'Shellshock',
+  ssh_pub_key: 'SSH with a decoy key',
+  ssrf_cloud_metadata: 'Cloud metadata request',
+  ssti_template: 'Template injection',
+  structural_sqli: 'SQL injection',
+  syntactic_nosqli: 'NoSQL injection',
+  syntactic_shell: 'Shell injection',
+  syntactic_sqli: 'SQL injection',
+  syntactic_ssti: 'Template injection',
+  syntactic_xss: 'Script injection (XSS)',
+  syntactic_xxe: 'XML entity attack',
+  webshell_probe: 'Looked for a web shell',
+  wp_users_decoy: 'Fake WordPress users',
+  xxe_entity: 'XML entity attack',
+};
+export const kindWord = (kind: string) => KINDS[kind] ?? kind.replaceAll('_', ' ');
+
+const CLASSES: Record<string, string> = {
+  scanner: 'scanner', ai_agent: 'AI agent', human_attacker: 'person', benign: 'benign', unknown: 'not classified',
+};
+export const classWord = (name: string) => CLASSES[name] ?? name.replaceAll('_', ' ');
+
+export const VERDICT_WORDS: Record<Verdict, string> = {
+  allowed: 'allowed', seen: 'seen only', trapped: 'trapped', dropped: 'dropped',
+};
+
+export const LAYER_WORDS: Record<Layer, string> = {
+  canary: 'decoy', exploit: 'exploit trap', waf: 'WAF', api_decoy: 'fake API', ssh: 'fake SSH', decoy_service: 'fake service',
+  kernel: 'kernel', sentinel: 'edge sentinel', peer: 'mesh peer', operator: 'operator',
+};

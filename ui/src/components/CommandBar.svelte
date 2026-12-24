@@ -1,0 +1,79 @@
+<script lang="ts">
+  import { fleet, SCREENS, view } from '../lib/store.svelte';
+  import { toggleTheme } from '../lib/theme.svelte';
+  import { classWord } from '../lib/words';
+
+  type Command = { name: string; hint: string; run: () => void };
+  let dialog: HTMLDialogElement;
+  let results: HTMLDivElement;
+  let query = $state('');
+  let chosen = $state(0);
+
+  const all = $derived.by((): Command[] => {
+    const seen = new Set<string>();
+    const actors = fleet.events.filter((e) => !seen.has(e.actor) && seen.add(e.actor)).slice(0, 60);
+    return [
+      ...fleet.nodes.map((n) => ({
+        name: `Open ${n.id}`,
+        hint: n.link !== 'live' ? 'not answering' : n.shadow ? 'observing' : 'enforcing',
+        run: () => { view.go('fleet'); view.selectNode(n.id); },
+      })),
+      ...SCREENS.map((s) => ({ name: `Go to ${s.name}`, hint: 'screen', run: () => view.go(s.id) })),
+      { name: 'Connect nodes', hint: 'setup', run: () => view.go('setup') },
+      { name: 'Switch light and dark', hint: 'appearance', run: toggleTheme },
+      ...actors.map((e) => ({ name: e.actor, hint: classWord(e.class), run: () => view.selectActor(e.actor, e) })),
+    ];
+  });
+  const found = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    return all.filter((c) => `${c.name} ${c.hint}`.toLowerCase().includes(q)).slice(0, 40);
+  });
+
+  $effect(() => {
+    if (view.palette && !dialog.open) {
+      query = '';
+      chosen = 0;
+      dialog.showModal();
+    } else if (!view.palette && dialog.open) dialog.close();
+  });
+  $effect(() => {
+    void [chosen, found];
+    results?.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest' });
+  });
+
+  function run(command: Command | undefined) {
+    if (!command) return;
+    view.palette = false;
+    command.run();
+  }
+  function onkeydown(e: KeyboardEvent) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (found.length) chosen = (chosen + (e.key === 'ArrowDown' ? 1 : -1) + found.length) % found.length;
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      run(found[chosen]);
+    }
+  }
+</script>
+
+<dialog bind:this={dialog} aria-label="Commands" onclose={() => (view.palette = false)} onclick={(e) => e.target === dialog && dialog.close()}>
+  <input bind:value={query} oninput={() => (chosen = 0)} {onkeydown} placeholder="Node, address or command" autocomplete="off" spellcheck="false"
+    role="combobox" aria-expanded="true" aria-controls="commands" aria-activedescendant="command-{chosen}" aria-label="Search" />
+  <div class="results" id="commands" role="listbox" aria-label="Results" bind:this={results}>
+    {#each found as c, i (c.name)}
+      <button role="option" id="command-{i}" tabindex="-1" aria-selected={i === chosen} onclick={() => run(c)}>{c.name}<span>{c.hint}</span></button>
+    {:else}<p>No match. Try a node or an address.</p>{/each}
+  </div>
+</dialog>
+
+<style>
+  dialog { border: 1px solid var(--line2); background: var(--panel); color: var(--body); width: min(620px, calc(100vw - 32px)); margin: 12vh auto auto; padding: 0; }
+  dialog::backdrop { background: rgb(0 0 0 / .6); }
+  input { width: 100%; padding: 16px 20px; font-size: 15px; color: var(--ink); border-bottom: 1px solid var(--line); outline: none; }
+  .results { max-height: 46vh; overflow: auto; padding: 6px 0; }
+  button { display: flex; justify-content: space-between; gap: 20px; width: 100%; padding: 7px 20px; }
+  button[aria-selected='true'] { background: var(--sel); color: var(--ink); box-shadow: inset 2px 0 var(--ok); }
+  span { color: var(--dim); }
+  p { padding: 8px 20px; }
+</style>
