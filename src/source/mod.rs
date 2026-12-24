@@ -1,9 +1,24 @@
 //! Where a node's data comes from.
 
+mod admin;
 pub mod demo;
+mod discover;
+mod failure;
+pub mod follow;
+pub mod peers;
+mod poll;
+mod probe;
+pub mod remote;
+pub mod run_dir;
+mod shell;
+pub mod ssh;
+pub mod watch;
 
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::Arc;
+
+use remote::Remote;
 
 /// A question a node answers with a Haldir command. None of them changes anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +83,9 @@ impl std::error::Error for SourceError {}
 /// One configured node.
 pub enum Source {
     Demo(demo::DemoNode),
+    Ssh(Arc<Remote>),
+    /// This computer.
+    Local(Arc<Remote>),
 }
 
 impl Source {
@@ -75,6 +93,7 @@ impl Source {
     pub async fn query(&self, command: &ReadCommand) -> Result<String, SourceError> {
         match self {
             Self::Demo(node) => node.query(command),
+            Self::Ssh(node) | Self::Local(node) => node.query(command).await,
         }
     }
 }

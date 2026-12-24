@@ -19,6 +19,9 @@ panic = "deny"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 rust-embed = "8"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -26,7 +29,6 @@ tokio = { version = "1.55", features = ["fs", "io-util", "macros", "net", "proce
 toml = "1"
 
 [dev-dependencies]
-http-body-util = "0.1"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 
