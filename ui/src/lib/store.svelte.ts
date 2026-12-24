@@ -5,9 +5,10 @@ import type { NodeView, Snapshot, ThreatEvent } from './types';
 
 const KEEP = 500;
 type Phase = 'opening' | 'locked' | 'ready';
-export type Screen = 'fleet' | 'threats' | 'analysis' | 'bans' | 'canaries' | 'mesh' | 'setup';
+export type Screen = 'fleet' | 'threats' | 'trapped' | 'analysis' | 'bans' | 'canaries' | 'mesh' | 'setup';
 export const SCREENS: { id: Screen; name: string }[] = [
-  { id: 'fleet', name: 'Fleet' }, { id: 'threats', name: 'Threats' }, { id: 'analysis', name: 'Analysis' },
+  { id: 'fleet', name: 'Fleet' }, { id: 'threats', name: 'Threats' }, 
+  { id: 'trapped', name: 'Trapped' }, { id: 'analysis', name: 'Analysis' },
   { id: 'bans', name: 'Bans' }, { id: 'canaries', name: 'Canaries' }, { id: 'mesh', name: 'Mesh' },
 ];
 

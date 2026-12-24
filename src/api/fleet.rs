@@ -11,9 +11,14 @@ use serde_json::Value;
 use super::{ApiError, App};
 use crate::query::{self, Bans};
 use crate::source::{ReadCommand, SafeUri, Source, SourceError};
+use crate::trapped::{self, Trapped};
 
 pub async fn bans(State(app): State<App>) -> Json<Bans> {
     Json(query::bans(&app.fleet))
+}
+
+pub async fn trapped(State(app): State<App>) -> Json<Trapped> {
+    Json(trapped::trapped(&app.fleet))
 }
 
 /// One node's answer. A node that fails does not hide the others.

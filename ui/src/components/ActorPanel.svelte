@@ -4,7 +4,8 @@
   import { list, pause, plural, span, stamp } from '../lib/format';
   import { live } from '../lib/load.svelte';
   import { fleet, view } from '../lib/store.svelte';
-  import type { Actor, ThreatEvent, Verdict } from '../lib/types';
+  import { Decoys, steps } from '../lib/story';
+  import type { Actor, Verdict } from '../lib/types';
   import { classWord, kindWord } from '../lib/words';
   import Mark from './Mark.svelte';
 
@@ -12,17 +13,9 @@
   const data = live((signal) => get<Actor>('/api/actors', { id }, signal));
   const actor = $derived(data.value?.actor === id ? data.value : null);
 
-  /** Same action in a row on the same node: one step with a count. */
-  type Step = { event: ThreatEvent; times: number };
-  const steps = $derived.by(() => {
-    const out: Step[] = [];
-    for (const event of actor?.events ?? []) {
-      const last = out.at(-1);
-      if (last && last.event.kind === event.kind && last.event.node === event.node && last.event.verdict === event.verdict && last.event.path === event.path) last.times += 1;
-      else out.push({ event, times: 1 });
-    }
-    return out;
-  });
+  let decoys = $state.raw<Decoys | null>(null);
+  Decoys.load().then((d) => (decoys = d), () => {});
+  const story = $derived(steps(actor?.events ?? []));
   const gaps = $derived.by(() => {
     const before: Record<string, number> = {};
     const out: [number, Verdict][] = [];
@@ -61,16 +54,16 @@
   <div class="sec">
     <h3>What it did</h3>
     <ol>
-      {#each all ? steps : steps.slice(0, 30) as { event, times } (event.id)}
+      {#each all ? story : story.slice(0, 30) as { event, times } (event.id)}
         <li class={{ on: event.id === view.event }}>
           <Mark verdict={event.verdict} word={false} />
           <div><b>{kindWord(event.kind)}{times > 1 ? `, ${times} times` : ''}</b>
-            {#if event.path}<small>{event.path}</small>{/if}
+            {const where = $derived(decoys?.of(event) ?? event.path)}{#if where}<small>{where}</small>{/if}
             <small>{stamp(event.ts, fleet.now)} on {event.node}</small></div>
         </li>
       {/each}
     </ol>
-    {#if steps.length > 30 && !all}<button class="btn" onclick={() => (all = true)}>Show {steps.length - 30} more</button>{/if}
+    {#if story.length > 30 && !all}<button class="btn" onclick={() => (all = true)}>Show {story.length - 30} more</button>{/if}
   </div>
 {/if}
 

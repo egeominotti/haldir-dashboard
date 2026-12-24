@@ -10,6 +10,7 @@
   import Fleet from './screens/Fleet.svelte';
   import Mesh from './screens/Mesh.svelte';
   import Setup from './screens/Setup.svelte';
+  import Trapped from './screens/Trapped.svelte';
 
   const empty = $derived(fleet.phase === 'ready' && !fleet.nodes.length);
   const screen = $derived(empty ? 'setup' : view.screen);
@@ -38,7 +39,7 @@
     <TopBar />
     <main class={{ alone: empty }}>
       <div class="view">
-        {#if screen === 'fleet'}<Fleet />{:else if screen === 'threats'}<Stream search />{:else if screen === 'analysis'}<Analysis />
+        {#if screen === 'fleet'}<Fleet />{:else if screen === 'threats'}<Stream search />{:else if screen === 'trapped'}<Trapped />{:else if screen === 'analysis'}<Analysis />
         {:else if screen === 'bans'}<Bans />{:else if screen === 'canaries'}<Canaries />{:else if screen === 'mesh'}<Mesh />{:else}<Setup />{/if}
       </div>
       {#if !empty}<Inspector />{/if}

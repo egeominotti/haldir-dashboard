@@ -7,11 +7,12 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use haldir_dashboard::api::{App, Sources, router};
-use haldir_dashboard::model::{Layer, ThreatEvent, Verdict, now_ms};
+use haldir_dashboard::model::{Ban, Layer, Link, ThreatEvent, Verdict, now_ms};
 use haldir_dashboard::query::{self, Rank};
 use haldir_dashboard::session::Session;
 use haldir_dashboard::source::{SafeUri, Source, demo};
 use haldir_dashboard::state::{Fleet, MAX_EVENTS};
+use haldir_dashboard::trapped;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -144,6 +145,47 @@ async fn attackers_are_ranked_and_timed_per_node() {
     let recent = query::attackers(&fleet, 0, 9_000, None, Rank::Recent, 1);
     assert_eq!((recent.total, &*recent.attackers[0].actor), (2, "203.0.113.2"));
     assert_eq!(query::attackers(&fleet, 0, 9_000, Some("delta"), Rank::Nodes, 10).total, 1);
+}
+
+#[test]
+fn the_trap_lists_only_who_is_inside_now() {
+    let fleet = Fleet::new(false);
+    for node in ["aurora", "delta"] {
+        fleet.add_node(node);
+        fleet.update_node(node, |n| n.link = Link::Live);
+    }
+    let soon = now_ms() + 60_000;
+    let ban = |node: &str, target: &str, verdict, expires| Ban {
+        node: Arc::from(node),
+        kind: "ip".into(),
+        target: target.into(),
+        verdict,
+        expires,
+    };
+    fleet.push_events(vec![
+        event(1, "203.0.113.1"),
+        ThreatEvent { verdict: Verdict::Dropped, layer: Layer::Canary, ..event(2, "203.0.113.1") },
+        event(3, "203.0.113.2"),
+    ]);
+    fleet.set_bans(
+        "aurora",
+        vec![
+            ban("aurora", "203.0.113.1", Verdict::Trapped, Some(soon)),
+            ban("aurora", "203.0.113.2", Verdict::Dropped, Some(soon)),
+            ban("aurora", "203.0.113.3", Verdict::Trapped, Some(1)),
+            ban("aurora", "203.0.113.4", Verdict::Trapped, None),
+        ],
+    );
+    fleet.set_bans("delta", vec![ban("delta", "203.0.113.1", Verdict::Trapped, Some(soon))]);
+    let got = trapped::trapped(&fleet);
+    let names: Vec<&str> = got.agents.iter().map(|a| a.actor.as_str()).collect();
+    assert_eq!(names, ["203.0.113.1", "203.0.113.4"], "dropped and expired bans are not in the trap");
+    assert_eq!(got.agents[0].places.len(), 2);
+    assert_eq!(got.agents[0].caught.as_ref().map(|e| e.ts), Some(1), "a drop is not what trapped it");
+    assert_eq!(got.agents[0].layers, [Layer::Canary, Layer::Waf]);
+    assert!(got.agents[1].caught.is_none(), "caught before our history starts");
+    fleet.update_node("delta", |n| n.link = Link::Stale);
+    assert_eq!(trapped::trapped(&fleet).missing, [Arc::from("delta")]);
 }
 
 #[tokio::test]

@@ -283,7 +283,7 @@ pub fn bans(fleet: &Fleet) -> Bans {
 }
 
 /// Latest definite classification: Haldir starts from "unknown" and refines it.
-fn class_of(events: &[&ThreatEvent]) -> Arc<str> {
+pub(crate) fn class_of(events: &[&ThreatEvent]) -> Arc<str> {
     let known = events.iter().rev().find(|e| &*e.class != "unknown");
     known.or(events.last()).map_or_else(|| Arc::from("unknown"), |e| Arc::clone(&e.class))
 }

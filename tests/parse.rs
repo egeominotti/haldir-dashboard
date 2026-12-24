@@ -53,8 +53,11 @@ fn other_event_shapes_are_read() {
     let read = |event: &str| parse::audit_line("n", &base.replace("EVENT", event)).unwrap();
     let ssh = read(r#"ssh_lateral_movement","signal":"ssh_pivot","actor":"203.0.113.9"#);
     assert_eq!((ssh.layer, &*ssh.kind, ssh.ip.as_deref()), (Layer::Ssh, "ssh_pivot", Some("203.0.113.9")));
-    let redis = read(r#"decoy_service_interaction","service":"redis","client_ip":"::ffff:203.0.113.9"#);
+    let redis = read(
+        r#"decoy_service_interaction","service":"redis","detail":"cmd:CONFIG","client_ip":"::ffff:203.0.113.9"#,
+    );
     assert_eq!((redis.layer, &*redis.kind, &*redis.actor), (Layer::DecoyService, "redis", "203.0.113.9"));
+    assert_eq!(redis.path.as_deref(), Some("cmd:CONFIG"));
     assert_eq!(read("response_dlp_triggered").verdict, Verdict::Dropped);
 }
 
@@ -93,6 +96,8 @@ fn missing_metrics_are_unknown_not_zero() {
         "haldir_check_decisions_total{decision=\"allow\"} 2622\nhaldir_check_decisions_total{decision=\"tarpit\"} 4\n",
     );
     assert_eq!(proxied.allowed_total, Some(2622));
+    let maze = "haldir_tarpit_sink_steps_total{mode=\"stealth\",stage=\"camo_echo\"} 7\nhaldir_tarpit_sink_steps_total{mode=\"stealth\",stage=\"progress\"} 1\n";
+    assert_eq!(parse::metrics(maze).maze_pages, Some(8));
 }
 
 #[test]

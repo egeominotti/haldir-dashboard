@@ -183,6 +183,7 @@ fn same_view(a: &NodeView, b: &NodeView) -> bool {
     let mut a = a.clone();
     a.last_seen = b.last_seen;
     a.allowed_total = b.allowed_total;
+    a.maze_pages = b.maze_pages;
     a == *b
 }
 

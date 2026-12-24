@@ -33,6 +33,7 @@ struct AuditLine<'a> {
     waf_kind: Option<String>,
     waf_mode: Option<String>,
     service: Option<String>,
+    detail: Option<String>,
     signal: Option<String>,
     #[serde(default)]
     shadow_mode: bool,
@@ -87,7 +88,12 @@ pub fn audit_line(node: &str, line: &str) -> Option<ThreatEvent> {
         class: Arc::from(clean(l.actor_class.as_deref().unwrap_or("unknown"), 32)),
         layer,
         kind: Arc::from(clean(kind, 64)),
-        path: l.path.as_deref().or(l.route.as_deref()).map(|p| Arc::from(clean(p, MAX_TEXT))),
+        path: l
+            .path
+            .as_deref()
+            .or(l.route.as_deref())
+            .or(l.detail.as_deref())
+            .map(|p| Arc::from(clean(p, MAX_TEXT))),
         offense: l.offense_count,
         canary: l.canary_id.as_deref().map(|c| Arc::from(clean(c, 32))),
     })
@@ -179,6 +185,8 @@ pub struct Metrics {
     pub allowed_total: Option<u64>,
     pub landlock: Option<bool>,
     pub dead_letters: Option<u64>,
+    /// Pages of the maze served to trapped visitors. Haldir counts them without saying to whom.
+    pub maze_pages: Option<u64>,
 }
 
 pub fn metrics(text: &str) -> Metrics {
@@ -198,6 +206,8 @@ pub fn metrics(text: &str) -> Metrics {
             *m.allowed_total.get_or_insert(0) += count;
         } else if name == "haldir_landlock_enforced" {
             m.landlock = Some(value > 0.0);
+        } else if name.starts_with("haldir_tarpit_sink_steps_total") {
+            *m.maze_pages.get_or_insert(0) += count;
         } else if name.starts_with("haldir_outbox_dead_letter_total") {
             *m.dead_letters.get_or_insert(0) += count;
         }

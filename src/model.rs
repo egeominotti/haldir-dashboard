@@ -50,6 +50,7 @@ pub struct ThreatEvent {
     pub class: Arc<str>,
     pub layer: Layer,
     pub kind: Arc<str>,
+    /// Requested path or, for a fake service, what was asked of it.
     pub path: Option<Arc<str>>,
     pub offense: Option<u32>,
     pub canary: Option<Arc<str>>,
@@ -98,6 +99,7 @@ pub struct NodeView {
     pub dead_letters: Option<u64>,
     pub bans: Option<usize>,
     pub allowed_total: Option<u64>,
+    pub maze_pages: Option<u64>,
     pub live_events: bool,
     /// Start of the event history read from this node.
     pub history_from: Option<u64>,
@@ -121,6 +123,7 @@ impl NodeView {
             dead_letters: None,
             bans: None,
             allowed_total: None,
+            maze_pages: None,
             live_events: false,
             history_from: None,
             peers: Vec::new(),

@@ -11,7 +11,7 @@ export interface Counts { trapped: number; dropped: number; seen: number }
 export interface NodeView {
   id: string; link: 'connecting' | 'live' | 'stale' | 'error'; error: string | null; last_seen: number | null;
   version: string | null; mode: string | null; shadow: boolean | null; supported: boolean; service_since: number | null;
-  landlock: boolean | null; dead_letters: number | null; bans: number | null; allowed_total: number | null;
+  landlock: boolean | null; dead_letters: number | null; bans: number | null; allowed_total: number | null; maze_pages: number | null;
   live_events: boolean; history_from: number | null; peers: string[]; hour: Counts;
 }
 export interface Snapshot { demo: boolean; version: string; now: number; nodes: NodeView[]; events: ThreatEvent[] }
@@ -28,6 +28,10 @@ export interface Actor {
   actor: string; class: string; nodes: string[]; first: number; last: number; count: number;
   median_gap_ms: number | null; canaries: string[]; events: ThreatEvent[]; bans: Ban[];
 }
+export interface TrappedAgent {
+  actor: string; class: string; places: { node: string; until: number | null }[]; caught: ThreatEvent | null; count: number; layers: Layer[];
+}
+export interface Trapped { total: number; agents: TrappedAgent[]; missing: string[] }
 export interface Answer<T> { node: string; ok: boolean; error: string | null; data: T | null }
 export interface Canary { id_hex: string; kind: string; source: string; status: string; created_at_ms: number }
 export interface Peer {

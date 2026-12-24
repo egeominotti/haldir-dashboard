@@ -96,6 +96,7 @@ The left side shows the fleet and the threats. The right panel shows whatever is
 |---|---|
 | **Fleet** | A sentence that says what is happening, the isometric map, the live stream |
 | **Threats** | Full-height stream, filters by node, verdict, kind and text. Pauses while scrolling and says how many new events wait |
+| **Trapped** | Who is in the trap now, when each gets out, what caught them, and the chosen attacker's recorded steps with their real pauses. Haldir 0.3.6 does not log maze pages or most fake shell commands; the screen says so and shows only the fleet's count of maze pages |
 | **Analysis** | Three linked charts: Skyline, Flow, Attackers (see the stage 1 plan) |
 | **Bans** | Every node together: target, effect, expiry, reason |
 | **Canaries** | List, mint, revoke, snippets for 13 stacks, host decoy files |

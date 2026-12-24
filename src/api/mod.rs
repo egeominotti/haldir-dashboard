@@ -67,6 +67,7 @@ pub fn router(app: App) -> Router {
         .route("/api/attackers", get(charts::attackers))
         .route("/api/actors", get(charts::actor))
         .route("/api/bans", get(fleet::bans))
+        .route("/api/trapped", get(fleet::trapped))
         .route("/api/canaries", get(fleet::canaries))
         .route("/api/mesh", get(fleet::mesh))
         .route("/api/campaigns", get(fleet::campaigns))

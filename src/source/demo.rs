@@ -1,14 +1,18 @@
 //! An invented fleet for `--demo`: deterministic, and labelled as a demo in the interface.
 //! Attackers keep the rhythms Haldir tells apart: scanners, AI agents and people.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
 
+use self::traffic::{Rng, Visitor, history};
 use super::{ReadCommand, SourceError};
-use crate::model::{Ban, Layer, Link, ThreatEvent, Verdict, now_ms};
+use crate::model::{Ban, Link, ThreatEvent, Verdict, now_ms};
 use crate::state::Fleet;
+
+mod traffic;
 
 const DAY_MS: u64 = 86_400_000;
 const SILENT: &str = "borea";
@@ -43,187 +47,32 @@ const NODES: [Spec; 7] = [
     spec("giada", true, &[], 2, 0, None),
 ];
 
-type Attack = (Layer, &'static str, Option<&'static str>);
-const SCANNER: [Attack; 7] = [
-    (Layer::Exploit, "webshell_probe", Some("/shell.php")),
-    (Layer::Waf, "script_probe_flood", Some("/wp-content/x.php")),
-    (Layer::Waf, "not_found_probe_flood", Some("/old/backup.zip")),
-    (Layer::Exploit, "path_traversal_lfi", Some("/../../etc/passwd")),
-    (Layer::Waf, "syntactic_sqli", Some("/search")),
-    (Layer::Exploit, "log4shell_jndi", None),
-    (Layer::Waf, "syntactic_xss", Some("/comments")),
-];
-const AGENT: [Attack; 6] = [
-    (Layer::Canary, "semantic_nonce", None),
-    (Layer::Canary, "route", None),
-    (Layer::ApiDecoy, "internal_api_decoy", Some("/internal/config")),
-    (Layer::Canary, "mcp_bait_tool", None),
-    (Layer::Canary, "aws_access_key", None),
-    (Layer::Waf, "syntactic_nosqli", Some("/api/v1/users")),
-];
-const HUMAN: [Attack; 4] = [
-    (Layer::Ssh, "ssh_pub_key", None),
-    (Layer::Ssh, "lateral_movement", None),
-    (Layer::Canary, "route", Some("/wp-admin/backup.sql")),
-    (Layer::DecoyService, "redis", None),
+/// Identifier, kind, where it is hidden and status.
+const CANARIES: [(&str, &str, &str, &str); 5] = [
+    ("bd12d31b102939d2", "route", "http:route (/.env)", "active"),
+    ("8a50b285a981cfc3", "route", "http:route (/wp-admin/backup.sql)", "active"),
+    ("5c1e90ab77d2f046", "route", "http:route (/.git/config)", "active"),
+    ("e5d35ab27e00bd05", "aws_access_key", "aws:iam", "active"),
+    ("41c09f7de2b8a613", "ssh_pub_key", "ssh:pubkey", "revoked"),
 ];
 
-/// SplitMix64: small, seedable, good enough to invent traffic.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn range(&mut self, low: u64, high: u64) -> u64 {
-        low + self.next() % (high - low).max(1)
-    }
-
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
-        let len = u64::try_from(items.len()).unwrap_or(1).max(1);
-        items.get(usize::try_from(self.next() % len).unwrap_or(0))
-    }
-
-    fn node(&mut self) -> &'static Spec {
-        let mut left = self.range(0, NODES.iter().map(|n| n.weight).sum());
-        for node in &NODES {
-            if left < node.weight {
-                return node;
-            }
-            left -= node.weight;
-        }
-        &NODES[0]
-    }
-}
-
-struct Visitor {
-    ip: Arc<str>,
-    class: &'static str,
-    nodes: Vec<&'static Spec>,
-    hits: u32,
-    at: Option<&'static Spec>,
-}
-
-impl Visitor {
-    /// `turn` keeps addresses apart, so two visitors never look like one.
-    fn new(rng: &mut Rng, turn: u64) -> Self {
-        let class = match rng.range(0, 10) {
-            0..=4 => "scanner",
-            5..=8 => "ai_agent",
-            _ => "human_attacker",
+/// Bans last as long as Haldir's defaults: half an hour in the trap, an hour when dropped.
+fn bans(node: &str, events: &[ThreatEvent], now: u64) -> Vec<Ban> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for e in events.iter().rev().filter(|e| &*e.node == node && e.verdict.is_threat()) {
+        let ttl = match e.verdict {
+            Verdict::Trapped => 1_800_000,
+            Verdict::Dropped => 3_600_000,
+            _ => continue,
         };
-        let host = 1 + turn * 89 % 254;
-        let ip = match turn % 8 {
-            0 => format!("2001:db8:{:x}::{:x}", rng.range(1, 0xffff), rng.range(1, 0xff)),
-            1..=4 => format!("203.0.113.{host}"),
-            _ => format!("198.51.100.{host}"),
-        };
-        let mut nodes = vec![rng.node()];
-        while rng.range(0, 10) < 3 {
-            let other = rng.node();
-            if !nodes.iter().any(|n| n.id == other.id) {
-                nodes.push(other);
-            }
-        }
-        Self { ip: Arc::from(ip), class, nodes, hits: 0, at: None }
-    }
-
-    /// Pause before the next request: steady for scanners, bursts and thinking time for
-    /// AI agents, irregular for people.
-    fn gap(&self, rng: &mut Rng) -> u64 {
-        match self.class {
-            "scanner" => rng.range(70, 190),
-            "ai_agent" if !self.hits.is_multiple_of(3) => rng.range(40, 200),
-            "ai_agent" => rng.range(1_800, 9_000),
-            _ => rng.range(8_000, 190_000),
-        }
-    }
-
-    fn event(&mut self, rng: &mut Rng, ts: u64) -> Option<ThreatEvent> {
-        self.hits += 1;
-        let attacks: &[Attack] = match self.class {
-            "scanner" => &SCANNER,
-            "ai_agent" => &AGENT,
-            _ => &HUMAN,
-        };
-        // The better of two draws, so some attacks are common and some rare.
-        let (first, second) = (rng.range(0, attacks.len() as u64), rng.range(0, attacks.len() as u64));
-        let (layer, kind, path) = *attacks.get(usize::try_from(first.min(second)).unwrap_or(0))?;
-        // Attackers stay on a node for a while before moving to the next.
-        let node = match self.at {
-            Some(node) if rng.range(0, 14) > 0 => node,
-            _ => *rng.pick(&self.nodes)?,
-        };
-        self.at = Some(node);
-        let verdict = match () {
-            () if node.shadow => Verdict::Seen,
-            () if self.hits > 12 && rng.range(0, 4) == 0 => Verdict::Dropped,
-            () => Verdict::Trapped,
-        };
-        let canary = matches!(layer, Layer::Canary).then(|| {
-            Arc::from(format!("{:016x}", (1 + rng.range(0, 5)).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
-        });
-        Some(ThreatEvent {
-            id: 0,
-            ts,
-            node: Arc::from(node.id),
-            verdict,
-            ip: Some(Arc::clone(&self.ip)),
-            actor: Arc::clone(&self.ip),
-            class: Arc::from(self.class),
-            layer,
-            kind: Arc::from(kind),
-            path: path.map(Arc::from),
-            offense: Some(self.hits),
-            canary,
-        })
-    }
-}
-
-/// A day of visits, with a busy spell so the charts have something to say.
-fn history(rng: &mut Rng, now: u64) -> Vec<ThreatEvent> {
-    let start = now - DAY_MS;
-    let mut events = Vec::new();
-    for visit in 0..190 {
-        let mut visitor = Visitor::new(rng, visit);
-        let mut ts = match visit % 8 {
-            0 | 1 => start + DAY_MS * 62 / 100 + rng.range(0, DAY_MS * 9 / 100),
-            2 => now - rng.range(0, 3_600_000),
-            _ => start + rng.range(0, DAY_MS),
-        };
-        for _ in 0..rng.range(6, 95) {
-            ts += visitor.gap(rng);
-            if ts >= now - 45_000 {
-                break;
-            }
-            events.extend(visitor.event(rng, ts));
-        }
-    }
-    events
-}
-
-fn bans(rng: &mut Rng, node: &Spec, events: &[ThreatEvent], now: u64) -> Vec<Ban> {
-    let mut out: Vec<Ban> = Vec::new();
-    for e in events.iter().rev().filter(|e| &*e.node == node.id && e.verdict != Verdict::Seen) {
-        if out.len() >= 48 {
-            break;
-        }
-        if out.iter().all(|b| b.target != *e.actor) {
-            let ttl = if e.verdict == Verdict::Dropped {
-                rng.range(3_600_000, DAY_MS)
-            } else {
-                rng.range(120_000, 1_800_000)
-            };
+        if seen.insert(&*e.actor) && e.ts + ttl > now {
             out.push(Ban {
-                node: Arc::from(node.id),
+                node: Arc::from(node),
                 kind: "ip".into(),
                 target: e.actor.to_string(),
                 verdict: e.verdict,
-                expires: Some(now + ttl),
+                expires: Some(e.ts + ttl),
             });
         }
     }
@@ -245,12 +94,10 @@ impl DemoNode {
         let value = match command {
             ReadCommand::Report => json!({ "coordinated_campaigns": [], "timelines": [] }),
             ReadCommand::DeadLetters => json!([]),
-            ReadCommand::Canaries => json!([
-                { "id_hex": "bd12d31b102939d2", "kind": "route", "source": "http:route (/.env)", "status": "active", "created_at_ms": now - 9 * DAY_MS },
-                { "id_hex": "8a50b285a981cfc3", "kind": "route", "source": "http:route (/wp-admin/backup.sql)", "status": "active", "created_at_ms": now - 9 * DAY_MS },
-                { "id_hex": "e5d35ab27e00bd05", "kind": "aws_access_key", "source": "aws:iam", "status": "active", "created_at_ms": now - 9 * DAY_MS },
-                { "id_hex": "41c09f7de2b8a613", "kind": "ssh_pub_key", "source": "ssh:pubkey", "status": "revoked", "created_at_ms": now - 30 * DAY_MS },
-            ]),
+            ReadCommand::Canaries => CANARIES
+                .iter()
+                .map(|(id, kind, source, status)| json!({ "id_hex": id, "kind": kind, "source": source, "status": status, "created_at_ms": now - 9 * DAY_MS }))
+                .collect(),
             ReadCommand::Mesh => json!({
                 "healthy": true, "local_version": "0.3.6", "local_cert_days_remaining": (!self.0.peers.is_empty()).then_some(3_412),
                 "peers": self.0.peers.iter().map(|p| json!({
@@ -293,10 +140,11 @@ pub fn fill(fleet: &Fleet) {
             n.landlock = Some(true);
             n.dead_letters = Some(node.dead_letters);
             n.allowed_total = node.allowed;
+            n.maze_pages = (!node.shadow).then_some(node.weight * 731);
             n.live_events = true;
             n.peers = node.peers.iter().map(ToString::to_string).collect();
         });
-        fleet.set_bans(node.id, bans(&mut rng, node, &events, now));
+        fleet.set_bans(node.id, bans(node.id, &events, now));
         fleet.load_history(
             node.id,
             Some(now - DAY_MS),
@@ -317,10 +165,21 @@ pub async fn run(fleet: Fleet) {
         tokio::time::sleep(Duration::from_millis(pause)).await;
         let now = now_ms();
         for node in NODES.iter().filter(|n| n.id != SILENT) {
-            fleet.update_node(node.id, |n| n.last_seen = Some(now));
+            fleet.update_node(node.id, |n| {
+                n.last_seen = Some(now);
+                n.maze_pages = n.maze_pages.map(|pages| pages + 1);
+            });
         }
         let event = visitor.event(&mut rng, now).filter(|e| &*e.node != SILENT);
-        fleet.push_events(event.into_iter().collect());
+        if let Some(event) = event {
+            let node = Arc::clone(&event.node);
+            fleet.push_events(vec![event]);
+            let recent: Vec<ThreatEvent> = {
+                let state = fleet.lock();
+                state.events.iter().filter(|e| e.node == node && e.ts + 3_600_000 > now).cloned().collect()
+            };
+            fleet.set_bans(&node, bans(&node, &recent, now));
+        }
         left -= 1;
         if left == 0 {
             turn += 1;
