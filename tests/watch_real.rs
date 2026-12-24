@@ -173,7 +173,12 @@ fn the_service_is_installed_replaced_and_removed_without_sudo() {
     append(&home, "[[nodes]]\nhost = \"aurora\"\n");
     assert!(said(&program(&home, &bin, &["--install"])).contains("nowhere to send"));
     append(&home, "[alerts]\ndesktop = true\n");
+    // The program runs without XDG_CONFIG_HOME, which this test may have.
     let file = Manager::here().file(&home);
+    let file = match cfg!(target_os = "macos") {
+        true => file,
+        false => home.join(".config/systemd/user").join(file.file_name().unwrap()),
+    };
     assert!(!file.exists() && !dir.path().join("calls").exists(), "nothing happens before it can work");
 
     for _ in 0..2 {

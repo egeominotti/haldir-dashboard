@@ -4,14 +4,11 @@ A local web interface to watch and control a fleet of [Haldir](https://github.co
 
 It is one program that runs on your own computer, macOS or Linux. It reaches your servers through the SSH access you already have, and nothing is installed on them.
 
-<!-- Screenshot: save it as docs/screenshot.png, then replace this comment with
-![The fleet screen, showing the demo fleet](docs/screenshot.png) -->
+![The fleet screen, showing the demo fleet](docs/screenshot.png)
 
 ## Status
 
-**No release has been published yet**, so the install command below does not work today. Until then, [build from source](#build-from-source).
-
-Everything on this page works when built from source. Still missing: exporting reports, bait snippets and the WordPress plugin, managing mesh certificates, and Tetragon policies.
+This is a first version, made for Haldir 0.3. The programs are not signed; the installer checks their checksums. Still missing: exporting reports, bait snippets and the WordPress plugin, managing mesh certificates, and Tetragon policies.
 
 ## Install
 
@@ -75,7 +72,7 @@ The page only helps while you look at it. `haldir-dashboard watch` stays in the 
 - a node changed from enforcing to observing;
 - its mesh certificate expires in less than 14 days.
 
-Each change is told once. If every node disappears at the same moment, the message says that your computer may be the one offline. Messages that cannot be sent wait, and say how old they are when they arrive.
+Each change is told once, and again only if it gets much worse. If every node disappears at the same moment, the message says that your computer may be the one offline. Messages that cannot be sent wait, and say how old they are when they arrive.
 
 Say where to send them in `~/.haldir/dashboard.toml`, with one or both lines:
 
@@ -124,6 +121,10 @@ curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/downl
 ```
 
 Uninstalling removes the program and keeps `~/.haldir/dashboard.toml`. If you use alerts in the background, run `haldir-dashboard watch --uninstall` first.
+
+## Third-party software
+
+The program contains open source libraries and fonts. Their licenses are in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt), also inside every archive of a release. After changing a dependency, run `python3 scripts/licenses.py`.
 
 ## Build from source
 

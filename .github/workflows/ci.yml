@@ -57,6 +57,10 @@ jobs:
         run: |
           npm install --global pnpm@12
           pnpm install --frozen-lockfile
+      - name: Licenses of the libraries inside
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          python3 scripts/licenses.py --check
       - name: Types
         working-directory: ui
         run: pnpm run check
