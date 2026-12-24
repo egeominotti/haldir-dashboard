@@ -25,7 +25,7 @@
   // Names decide the margins: 7.9 pixels a letter, plus the number beside them.
   const longest = $derived(Math.max(8, ...layoutFlow(data.value ?? [], 100, H).kinds.map((k) => k.label.length + String(k.count).length)));
   const left = $derived(narrow ? 128 : longest * 7.9 + 34);
-  const right = $derived(narrow ? 74 : 148);
+  const right = $derived(narrow ? 90 : 148);
   const flow = $derived(layoutFlow(data.value ?? [], Math.max(120, width - left - right), H));
   const COLOUR: Record<Verdict, string> = { allowed: 'var(--ok)', seen: 'var(--muted)', trapped: 'var(--warn)', dropped: 'var(--crit)' };
   const finding = $derived.by(() => {

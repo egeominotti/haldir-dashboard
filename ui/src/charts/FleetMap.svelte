@@ -78,13 +78,20 @@
   <svg bind:clientWidth={across} bind:clientHeight={down} viewBox="{frame.left} {frame.top} {frame.width} {frame.height}" role="group" aria-label="Fleet map">
     {#each links as l (l.key)}<path d={l.d} fill="none" stroke={l.hot ? 'var(--ink)' : 'var(--line2)'} stroke-width="1.4" />{/each}
     {#each painted as i (i.node.id)}
-      <Tower node={i.node} counts={i.counts} known={i.known} x={i.at[0]} y={i.at[1]} size={SIZE} {max} {grow} note={words(i)} fast={playing}
+      <Tower node={i.node} counts={i.counts} known={i.known} x={i.at[0]} y={i.at[1]} size={SIZE} {max} note={words(i)} fast={playing}
         selected={!view.actor && view.node === i.node.id} drops={drops.filter((d) => d.node === i.node.id)} onselect={() => view.selectNode(i.node.id)}
         onlanded={(key) => (drops = drops.filter((d) => d.key !== key))} />
+    {/each}
+    <!-- Names go last, so no platform covers them. -->
+    {#each items as i (i.node.id)}
+      {const [x, y] = $derived(iso(i.at[0] + SIZE, i.at[1] + SIZE))}
+      <text {x} y={y + 7 + 13 * grow} text-anchor="middle" style:font-size="{13 * grow}px" aria-hidden="true">{i.node.id}<tspan {x} dy={17 * grow} style:font-size="{12 * grow}px">{words(i)}</tspan></text>
     {/each}
   </svg>
 {/if}
 
 <style>
   svg { width: 100%; height: 100%; display: block; }
+  text { font-family: JB, monospace; fill: var(--ink); paint-order: stroke; stroke: var(--bg); stroke-width: 5px; stroke-linejoin: round; pointer-events: none; }
+  tspan { fill: var(--muted); }
 </style>
