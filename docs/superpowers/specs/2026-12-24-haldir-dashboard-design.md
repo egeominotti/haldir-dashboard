@@ -1,6 +1,6 @@
 # Haldir Dashboard: design
 
-Date: 2026-12-24. Status: awaiting approval. Checked against the Haldir v0.3.6 source.
+Date: 2026-12-24. Status: approved, with richer charts. Checked against the Haldir v0.3.6 source.
 
 Look and behaviour: open [`docs/design/mockup.html`](../../design/mockup.html) in a browser (throwaway draft, invented data).
 
@@ -96,6 +96,7 @@ The left side shows the fleet and the threats. The right panel shows whatever is
 |---|---|
 | **Fleet** | A sentence that says what is happening, the isometric map, the live stream |
 | **Threats** | Full-height stream, filters by node, verdict, kind and text. Pauses while scrolling and says how many new events wait |
+| **Analysis** | Four linked charts: Flow, Skyline, Rhythm, Spread (see the stage 1 plan) |
 | **Bans** | Every node together: target, effect, expiry, reason |
 | **Canaries** | List, mint, revoke, snippets for 13 stacks, host decoy files |
 | **Mesh** | Links, certificate expiry, enrollment, revocation |
@@ -108,7 +109,7 @@ Node and attacker details live in the right panel, reachable from every screen.
 
 **Four verdicts, never mixed up:** allowed, trapped, dropped, and **seen only**, for threats an observing node detected and let through. Calling those "trapped" would be false.
 
-**Keyboard:** `⌘K`/`Ctrl K` for everything (typing an address offers to ban it), `1` to `7` for screens, `j`/`k` to move, `b` to ban, `Esc` to go back.
+**Keyboard:** `⌘K`/`Ctrl K` for everything (typing an address offers to ban it), number keys for screens, `j`/`k` to move, `b` to ban, `Esc` to go back.
 
 ### Look
 
@@ -151,7 +152,7 @@ Every action has four steps: **prepare** (the dashboard works out what will happ
 - A manual ban goes through the node's queue, so it is not instant. The dashboard shows "being delivered" until the address appears in the active bans.
 - `ban-cidr` records a real ban even on an observing node, and it can reach a firewall, Cloudflare or other peers. The confirmation lists the configured destinations. The exact effect must be tested on a VM before the button is enabled for observing nodes.
 - Haldir refuses to ban networks covered by `allowlist_cidrs`. The dashboard also warns when a network contains the address it connects from.
-- Commands that write to the database run as the service user, so no files owned by `root` are left behind.
+- Commands that open the database run as the service user, even to read, so no files owned by `root` are left behind.
 - The mesh certificate authority key stays on the user's computer. It is never sent to a node or to the browser. Creating certificates therefore needs `haldir` installed locally; if it is missing, the screen says so.
 
 ### Configuration
@@ -176,7 +177,7 @@ The dashboard can act as an administrator on the servers, so it is protected lik
 - Each start creates a one-time code, exchanged for an `HttpOnly`, `SameSite=Strict` cookie. No data is served without a session. Quitting ends it.
 - `Host` and `Origin` are checked on every request, with a Content-Security-Policy that allows no inline scripts and no external resources.
 - Paths, user agents and every other string in an event are written by attackers. They are shown as text only, with control and text-direction characters removed. `{@html}` is banned and checked in CI.
-- Remote commands only receive values already parsed into exact types (address, network, duration, identifier). Never free text.
+- Remote commands only receive values already parsed into exact types (address, network, duration, identifier, percent-encoded request path). Never free text.
 - Node secrets and keys are not read or sent to the browser.
 - Actions are recorded in `~/.haldir/dashboard-actions.jsonl` (`0600`).
 - No telemetry. The only outgoing connections are SSH to the chosen nodes.

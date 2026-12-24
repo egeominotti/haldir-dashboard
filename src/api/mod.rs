@@ -1,0 +1,114 @@
+//! HTTP interface used by the browser.
+
+mod charts;
+mod fleet;
+mod stream;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
+use axum::http::header::{HeaderName, SET_COOKIE};
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::RwLock;
+
+use crate::assets;
+use crate::session::{self, Session};
+use crate::source::{Source, SourceError};
+use crate::state::Fleet;
+
+pub type Sources = RwLock<HashMap<String, Arc<Source>>>;
+
+#[derive(Clone)]
+pub struct App {
+    pub fleet: Fleet,
+    pub session: Arc<Session>,
+    pub sources: Arc<Sources>,
+}
+
+/// A status and a sentence the reader can act on.
+pub struct ApiError(pub StatusCode, pub String);
+
+impl ApiError {
+    pub fn invalid(text: &str) -> Self {
+        Self(StatusCode::BAD_REQUEST, text.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<SourceError> for ApiError {
+    fn from(err: SourceError) -> Self {
+        let status = match err {
+            SourceError::Invalid(_) => StatusCode::BAD_REQUEST,
+            SourceError::Unavailable(_) => StatusCode::BAD_GATEWAY,
+        };
+        Self(status, err.to_string())
+    }
+}
+
+pub fn router(app: App) -> Router {
+    Router::new()
+        .route("/api/session", post(open_session))
+        .route("/api/stream", get(stream::stream))
+        .route("/api/events", get(charts::events))
+        .route("/api/series", get(charts::series))
+        .route("/api/flow", get(charts::flow))
+        .route("/api/rhythm", get(charts::rhythm))
+        .route("/api/actors", get(charts::actor))
+        .route("/api/bans", get(fleet::bans))
+        .route("/api/canaries", get(fleet::canaries))
+        .route("/api/mesh", get(fleet::mesh))
+        .route("/api/campaigns", get(fleet::campaigns))
+        .route("/api/nodes/{id}/doctor", get(fleet::doctor))
+        .route("/api/nodes/{id}/check", post(fleet::check))
+        .fallback(assets::serve)
+        .layer(middleware::from_fn_with_state(app.clone(), session::guard))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(app)
+}
+
+#[derive(Deserialize)]
+struct Code {
+    code: String,
+}
+
+async fn open_session(State(app): State<App>, Json(body): Json<Code>) -> Result<Response, ApiError> {
+    let cookie = app.session.redeem(&body.code).ok_or_else(|| {
+        ApiError(
+            StatusCode::FORBIDDEN,
+            "This link was already used. Take the new one from the terminal.".into(),
+        )
+    })?;
+    println!("Connected. To open another browser use {}", app.session.link());
+    Ok((StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response())
+}
+
+async fn security_headers(request: Request, next: Next) -> Response {
+    const HEADERS: [(&str, &str); 5] = [
+        (
+            "content-security-policy",
+            "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; \
+             connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
+    ];
+    let mut response = next.run(request).await;
+    for (name, value) in HEADERS {
+        response.headers_mut().insert(HeaderName::from_static(name), HeaderValue::from_static(value));
+    }
+    response
+}

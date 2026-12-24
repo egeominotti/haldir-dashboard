@@ -1,0 +1,27 @@
+# TYPE haldir_waf_detections_total counter
+haldir_waf_detections_total{kind="syntactic_sqli",mode="tarpit"} 1
+haldir_waf_detections_total{kind="syntactic_xss",mode="tarpit"} 1
+
+# TYPE haldir_internal_api_decoys_total counter
+haldir_internal_api_decoys_total{route="internal_config"} 1
+
+# TYPE haldir_enforcer_deliveries_total counter
+haldir_enforcer_deliveries_total{enforcer="local_ban",status="ok"} 5
+haldir_enforcer_deliveries_total{enforcer="audit_only",status="ok"} 5
+
+# TYPE haldir_rehydrated_enforcements_total counter
+haldir_rehydrated_enforcements_total 0
+
+# TYPE haldir_exploit_traps_total counter
+haldir_exploit_traps_total{kind="log4shell_jndi"} 1
+haldir_exploit_traps_total{kind="webshell_probe"} 1
+
+# TYPE haldir_tarpit_sink_steps_total counter
+haldir_tarpit_sink_steps_total{mode="stealth",stage="camo_echo"} 3
+
+# TYPE haldir_landlock_enforced gauge
+haldir_landlock_enforced 0
+
+# TYPE haldir_runtime_up gauge
+haldir_runtime_up 1
+

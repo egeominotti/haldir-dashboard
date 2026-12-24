@@ -1,0 +1,193 @@
+#![allow(clippy::unwrap_used)]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use haldir_dashboard::api::{App, Sources, router};
+use haldir_dashboard::model::{Layer, ThreatEvent, Verdict, now_ms};
+use haldir_dashboard::session::Session;
+use haldir_dashboard::source::{SafeUri, Source, demo};
+use haldir_dashboard::state::{Fleet, MAX_EVENTS};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const HOST: &str = "127.0.0.1:7420";
+
+fn app() -> App {
+    let fleet = Fleet::new(true);
+    demo::fill(&fleet);
+    let sources: HashMap<_, _> =
+        demo::DemoNode::all().map(|(id, n)| (id.to_owned(), Arc::new(Source::Demo(n)))).collect();
+    App { fleet, session: Arc::new(Session::new(7420).unwrap()), sources: Arc::new(Sources::new(sources)) }
+}
+
+fn cookie(app: &App) -> String {
+    let link = app.session.link();
+    let cookie = app.session.redeem(link.split_once("#code=").unwrap().1).unwrap();
+    cookie.split(';').next().unwrap().to_owned()
+}
+
+async fn get(router: &Router, path: &str, cookie: &str) -> (StatusCode, Value) {
+    let request =
+        Request::get(path).header("host", HOST).header("cookie", cookie).body(Body::empty()).unwrap();
+    read(router, request).await
+}
+
+async fn read(router: &Router, request: Request<Body>) -> (StatusCode, Value) {
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+fn event(ts: u64, actor: &str) -> ThreatEvent {
+    let actor: Arc<str> = Arc::from(actor);
+    ThreatEvent {
+        id: 0,
+        ts,
+        node: Arc::from("aurora"),
+        verdict: Verdict::Trapped,
+        ip: Some(Arc::clone(&actor)),
+        actor,
+        class: Arc::from("scanner"),
+        layer: Layer::Waf,
+        kind: Arc::from("syntactic_sqli"),
+        path: None,
+        offense: None,
+        canary: None,
+    }
+}
+
+#[tokio::test]
+async fn only_the_printed_link_opens_the_dashboard() {
+    let app = app();
+    let router = router(app.clone());
+    assert_eq!(get(&router, "/api/bans", "").await.0, StatusCode::UNAUTHORIZED);
+    let code = app.session.link().split_once("#code=").unwrap().1.to_owned();
+    let open = || {
+        Request::post("/api/session")
+            .header("host", HOST)
+            .header("origin", format!("http://{HOST}"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "code": code }).to_string()))
+            .unwrap()
+    };
+    assert_eq!(read(&router, open()).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(read(&router, open()).await.0, StatusCode::FORBIDDEN, "a code works once");
+    assert_eq!(get(&router, "/api/bans", &cookie(&app)).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn other_sites_and_names_are_refused_even_with_the_cookie() {
+    let app = app();
+    let (router, cookie) = (router(app.clone()), cookie(&app));
+    let send = |method: &str, host: &str, origin: Option<&str>| {
+        let mut r =
+            Request::builder().method(method).uri("/api/bans").header("host", host).header("cookie", &cookie);
+        if let Some(origin) = origin {
+            r = r.header("origin", origin);
+        }
+        read(&router, r.body(Body::empty()).unwrap())
+    };
+    assert_eq!(send("GET", "evil.test", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send("GET", HOST, Some("https://evil.test")).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send("GET", HOST, Some("http://127.0.0.1:9999")).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send("POST", HOST, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send("GET", HOST, Some("http://127.0.0.1:7420")).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn charts_agree_with_each_other() {
+    let app = app();
+    let (router, cookie) = (router(app.clone()), cookie(&app));
+    let to = now_ms();
+    let from = to - 86_400_000;
+    let (_, series) = get(&router, &format!("/api/series?from={from}&to={to}&buckets=96"), &cookie).await;
+    let (_, flow) = get(&router, &format!("/api/flow?from={from}&to={to}"), &cookie).await;
+    let sum = |v: &Value| v.as_array().unwrap().iter().map(|n| n.as_u64().unwrap()).sum::<u64>();
+    let in_series: u64 = series["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|n| sum(&n["trapped"]) + sum(&n["dropped"]) + sum(&n["seen"]))
+        .sum();
+    let in_flow: u64 = flow.as_array().unwrap().iter().map(|l| l["count"].as_u64().unwrap()).sum();
+    assert!(in_flow > 1_000);
+    assert_eq!(in_series, in_flow);
+    assert_eq!(series["nodes"].as_object().unwrap().len(), 7);
+    let silent = series["nodes"]["borea"]["covered"][1].as_u64().unwrap();
+    assert!(silent < to, "a silent node is only covered until it was last seen");
+}
+
+#[tokio::test]
+async fn bad_questions_get_a_sentence() {
+    let app = app();
+    let (router, cookie) = (router(app.clone()), cookie(&app));
+    for path in [
+        "/api/series?from=0&to=10&buckets=0",
+        "/api/series?from=0&to=10&buckets=9999",
+        "/api/flow?from=10&to=10",
+    ] {
+        let (status, body) = get(&router, path, &cookie).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert!(body["error"].as_str().unwrap().ends_with('.'));
+    }
+    assert_eq!(get(&router, "/api/nodes/nope/doctor", &cookie).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&router, "/api/nodes/borea/doctor", &cookie).await.0, StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn paging_walks_every_event_once() {
+    let app = app();
+    let (router, cookie) = (router(app.clone()), cookie(&app));
+    let (mut seen, mut before) = (Vec::new(), String::new());
+    loop {
+        let (_, page) = get(&router, &format!("/api/events?limit=500{before}"), &cookie).await;
+        let ids: Vec<u64> =
+            page["events"].as_array().unwrap().iter().map(|e| e["id"].as_u64().unwrap()).collect();
+        before = format!("&before={}", ids.last().unwrap());
+        seen.extend(ids);
+        if page["more"] == json!(false) {
+            break;
+        }
+    }
+    let total = seen.len();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), total);
+    assert_eq!(total, app.fleet.event_count());
+}
+
+#[test]
+fn memory_is_bounded_and_keeps_the_newest() {
+    let fleet = Fleet::new(false);
+    fleet.add_node("aurora");
+    fleet.load_history("aurora", Some(0), (0..60_000).map(|i| event(i, "203.0.113.1")).collect());
+    assert_eq!(fleet.event_count(), MAX_EVENTS);
+    let snapshot = fleet.snapshot();
+    assert_eq!(snapshot.events[0].ts, 59_999);
+    assert_eq!(snapshot.nodes[0].history_from, Some(10_000), "dropped events are no longer covered");
+}
+
+#[test]
+fn late_events_are_put_in_order() {
+    let fleet = Fleet::new(false);
+    fleet.add_node("aurora");
+    for ts in [30, 10, 20] {
+        fleet.push_events(vec![event(ts, "203.0.113.1")]);
+    }
+    let times: Vec<u64> = fleet.snapshot().events.iter().map(|e| e.ts).collect();
+    assert_eq!(times, [30, 20, 10]);
+}
+
+#[test]
+fn request_paths_cannot_escape_into_a_command() {
+    let uri = SafeUri::parse("/a?q=1' OR 1=1;$(reboot)`x`\n|&\"\\").unwrap();
+    assert_eq!(uri.as_str(), "/a?q=1%27%20OR%201=1%3B%24%28reboot%29%60x%60%0A%7C&%22%5C");
+    assert!(SafeUri::parse("reboot").is_err());
+    assert!(SafeUri::parse(&format!("/{}", "a".repeat(2048))).is_err());
+}

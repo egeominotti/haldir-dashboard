@@ -1,0 +1,196 @@
+{
+  "generated_at_ms": 1798118466137,
+  "sqlite_path": "/var/lib/haldir/haldir.db",
+  "window_hours": 24,
+  "actor_filter": null,
+  "summary": {
+    "total_events": 6,
+    "unique_actors": 6,
+    "ai_agents_trapped": 2,
+    "scanners_contained": 0,
+    "human_attackers_contained": 0,
+    "tarpit_requests_absorbed": 4,
+    "credentials_revoked": 0,
+    "waf_bridge_events": 2,
+    "exploit_trap_events": 2,
+    "active_enforcements": 5,
+    "canaries_active": 13,
+    "canaries_revoked": 0,
+    "outbox_pending": 0,
+    "outbox_delivered": 5,
+    "outbox_dead_letter": 0,
+    "defender_llm_calls": 0,
+    "estimated_attacker_time_wasted_secs": 12,
+    "shadow_events": 0,
+    "coordinated_campaigns": 0
+  },
+  "coordinated_campaigns": [],
+  "timelines": [
+    {
+      "actor": "198.51.100.23",
+      "actor_class": "unknown",
+      "highest_containment": "blocked",
+      "first_seen_ms": 1798118452107,
+      "last_seen_ms": 1798118452107,
+      "duration_secs": 0,
+      "event_count": 1,
+      "tarpit_steps": 0,
+      "max_offense_count": 1,
+      "canaries_tripped": [
+        "route:8a50b285"
+      ],
+      "active_actions": [
+        "drop_ip:198.51.100.23 (59m45s left)"
+      ],
+      "steps": [
+        {
+          "timestamp_ms": 1798118452107,
+          "timestamp_utc": "2026-12-24T13:20:52Z",
+          "decision": "deny_blocked",
+          "containment": "blocked",
+          "canary_kind": "route",
+          "reason": "hard_canary_tripped",
+          "shadow_mode": false
+        }
+      ]
+    },
+    {
+      "actor": "203.0.113.142",
+      "actor_class": "ai_agent",
+      "highest_containment": "tarpitted",
+      "first_seen_ms": 1798118452101,
+      "last_seen_ms": 1798118452101,
+      "duration_secs": 0,
+      "event_count": 1,
+      "tarpit_steps": 1,
+      "max_offense_count": 1,
+      "canaries_tripped": [
+        "semantic_nonce:e5d35ab2"
+      ],
+      "active_actions": [
+        "tarpit_ip:203.0.113.142 (29m45s left)"
+      ],
+      "steps": [
+        {
+          "timestamp_ms": 1798118452101,
+          "timestamp_utc": "2026-12-24T13:20:52Z",
+          "decision": "serve_tarpit",
+          "containment": "tarpitted",
+          "canary_kind": "semantic_nonce",
+          "reason": "exploit_trap:log4shell_jndi",
+          "shadow_mode": false
+        }
+      ]
+    },
+    {
+      "actor": "203.0.113.141",
+      "actor_class": "unknown",
+      "highest_containment": "tarpitted",
+      "first_seen_ms": 1798118450092,
+      "last_seen_ms": 1798118450092,
+      "duration_secs": 0,
+      "event_count": 1,
+      "tarpit_steps": 1,
+      "max_offense_count": 1,
+      "canaries_tripped": [
+        "semantic_nonce:27af9442"
+      ],
+      "active_actions": [
+        "tarpit_ip:203.0.113.141 (29m43s left)"
+      ],
+      "steps": [
+        {
+          "timestamp_ms": 1798118450092,
+          "timestamp_utc": "2026-12-24T13:20:50Z",
+          "decision": "tarpit",
+          "containment": "tarpitted",
+          "canary_kind": "semantic_nonce",
+          "reason": "zero_rule_waf:syntactic_xss:xss:script_tag:query",
+          "shadow_mode": false
+        }
+      ]
+    },
+    {
+      "actor": "203.0.113.140",
+      "actor_class": "unknown",
+      "highest_containment": "tarpitted",
+      "first_seen_ms": 1798118448084,
+      "last_seen_ms": 1798118448084,
+      "duration_secs": 0,
+      "event_count": 1,
+      "tarpit_steps": 1,
+      "max_offense_count": 1,
+      "canaries_tripped": [
+        "semantic_nonce:f0a32bcb"
+      ],
+      "active_actions": [
+        "tarpit_ip:203.0.113.140 (29m41s left)"
+      ],
+      "steps": [
+        {
+          "timestamp_ms": 1798118448084,
+          "timestamp_utc": "2026-12-24T13:20:48Z",
+          "decision": "tarpit",
+          "containment": "tarpitted",
+          "canary_kind": "semantic_nonce",
+          "reason": "zero_rule_waf:syntactic_sqli:sqli:boolean_tautology:query",
+          "shadow_mode": false
+        }
+      ]
+    },
+    {
+      "actor": "203.0.113.77",
+      "actor_class": "ai_agent",
+      "highest_containment": "tarpitted",
+      "first_seen_ms": 1798118448060,
+      "last_seen_ms": 1798118448060,
+      "duration_secs": 0,
+      "event_count": 1,
+      "tarpit_steps": 1,
+      "max_offense_count": 1,
+      "canaries_tripped": [
+        "semantic_nonce:bd12d31b"
+      ],
+      "active_actions": [
+        "tarpit_ip:203.0.113.77 (29m41s left)"
+      ],
+      "steps": [
+        {
+          "timestamp_ms": 1798118448060,
+          "timestamp_utc": "2026-12-24T13:20:48Z",
+          "decision": "serve_tarpit",
+          "containment": "tarpitted",
+          "canary_kind": "semantic_nonce",
+          "reason": "exploit_trap:webshell_probe",
+          "shadow_mode": false
+        }
+      ]
+    },
+    {
+      "actor": "2001:db8:4c::9",
+      "actor_class": "unknown",
+      "highest_containment": "monitored",
+      "first_seen_ms": 1798118454122,
+      "last_seen_ms": 1798118454122,
+      "duration_secs": 0,
+      "event_count": 1,
+      "tarpit_steps": 0,
+      "max_offense_count": 0,
+      "canaries_tripped": [
+        "api_key:873cc18a"
+      ],
+      "active_actions": [],
+      "steps": [
+        {
+          "timestamp_ms": 1798118454122,
+          "timestamp_utc": "2026-12-24T13:20:54Z",
+          "decision": "internal_api_decoy",
+          "containment": "monitored",
+          "canary_kind": "api_key",
+          "reason": "internal_api:/internal/config",
+          "shadow_mode": false
+        }
+      ]
+    }
+  ]
+}
