@@ -118,7 +118,7 @@ serve() {
     base=file://$www
     command -v python3 >/dev/null && python3 -c '' 2>/dev/null || return 0
     command cat >"$work/server.py" <<'PY'
-import http.server, os, sys
+import http.server, os, socketserver, sys
 
 LATEST = "/releases/latest/download/"
 
@@ -133,7 +133,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             super().do_GET()
 
 os.chdir(sys.argv[1])
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+class Server(http.server.ThreadingHTTPServer):
+    # The original also asks the network for the name of this computer, which can take a minute.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+server = Server(("127.0.0.1", 0), Handler)
 with open(sys.argv[2] + ".new", "w") as f:
     f.write(str(server.server_port))
 os.rename(sys.argv[2] + ".new", sys.argv[2])
