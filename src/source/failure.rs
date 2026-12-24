@@ -46,7 +46,8 @@ pub fn from_ssh(said: &str, host: &str, ssh: &str) -> Failure {
     }
     if has("Permission denied") || has("Too many authentication failures") {
         // The server knows this key, yet the login failed: the private half could not be used.
-        if let Some(key) = find("Server accepts key: ").and_then(key_path) {
+        // A key that only the agent holds has a comment instead of a path.
+        if let Some(key) = find("Server accepts key: ").and_then(key_path).filter(|k| k.starts_with('/')) {
             let key = clean(key, 256);
             return Failure::login(format!(
                 "The key for `{host}` is locked by a passphrase. Run `ssh-add {}`.",
@@ -136,6 +137,8 @@ mod tests {
             "debug1: Server accepts key: /home/me/.ssh/id_ed25519 ED25519 SHA256:abc explicit\n{denied}"
         );
         assert!(read(&locked).text.ends_with("Run `ssh-add /home/me/.ssh/id_ed25519`."));
+        let agent = locked.replace("/home/me/.ssh/id_ed25519", "me@laptop");
+        assert!(read(&agent).text.contains("refused the login"));
         assert!(read(denied).text.contains("refused the login"));
         assert!(read(denied).person.is_some_and(|wait| wait >= LOGIN_RETRY));
     }

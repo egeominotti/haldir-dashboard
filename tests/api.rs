@@ -8,7 +8,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use haldir_dashboard::actions::engine::Engine;
 use haldir_dashboard::api::{App, Sources, router};
+use haldir_dashboard::config;
 use haldir_dashboard::model::{Ban, Layer, Link, ThreatEvent, Verdict, now_ms};
+use haldir_dashboard::nodes::Nodes;
 use haldir_dashboard::query::{self, Rank};
 use haldir_dashboard::session::Session;
 use haldir_dashboard::source::{SafeUri, Source, demo};
@@ -47,6 +49,17 @@ async fn read(router: &Router, request: Request<Body>) -> (StatusCode, Value) {
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+async fn post(router: &Router, path: &str, cookie: &str, body: Value) -> (StatusCode, Value) {
+    let request = Request::post(path)
+        .header("host", HOST)
+        .header("origin", format!("http://{HOST}"))
+        .header("cookie", cookie)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    read(router, request).await
 }
 
 fn event(ts: u64, actor: &str) -> ThreatEvent {
@@ -258,4 +271,38 @@ fn request_paths_cannot_escape_into_a_command() {
     assert_eq!(uri.as_str(), "/a?q=1%27%20OR%201=1%3B%24%28reboot%29%60x%60%0A%7C&%22%5C");
     assert!(SafeUri::parse("reboot").is_err());
     assert!(SafeUri::parse(&format!("/{}", "a".repeat(2048))).is_err());
+}
+
+#[tokio::test]
+async fn a_demo_has_nothing_to_set_up() {
+    let app = app();
+    let (router, cookie) = (router(app.clone()), cookie(&app));
+    let (_, hosts) = get(&router, "/api/setup/hosts", &cookie).await;
+    assert_eq!((&hosts["hosts"], hosts["configured"].as_array().unwrap().len()), (&json!([]), 7));
+    let (status, body) = post(&router, "/api/setup/probe", &cookie, json!({ "host": "aurora" })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["error"].as_str().unwrap().contains("--demo"));
+}
+
+#[tokio::test]
+async fn setup_refuses_bad_hosts_and_never_touches_a_file_it_cannot_read() {
+    let home = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(home.path().join(".haldir")).unwrap();
+    let mut app = app();
+    let nodes = Nodes::open(home.path(), app.fleet.clone(), Arc::clone(&app.sources)).await.unwrap();
+    app.nodes = Some(Arc::new(nodes));
+    let (router, cookie) = (router(app.clone()), cookie(&app));
+    let add = |host: &str| post(&router, "/api/setup/nodes", &cookie, json!({ "hosts": [host] }));
+    let toml = home.path().join(".haldir/dashboard.toml");
+    for bad in ["-oProxyCommand=reboot", "a b", "$(reboot)", ""] {
+        assert_eq!(add(bad).await.0, StatusCode::BAD_REQUEST);
+        let probe = post(&router, "/api/setup/probe", &cookie, json!({ "host": bad })).await;
+        assert_eq!(probe.0, StatusCode::BAD_REQUEST);
+    }
+    assert!(!toml.exists());
+    std::fs::write(&toml, "[[nodes]\n").unwrap();
+    let (status, body) = add("later").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], json!(config::load(&toml).unwrap_err()));
+    assert_eq!(std::fs::read_to_string(&toml).unwrap(), "[[nodes]\n");
 }

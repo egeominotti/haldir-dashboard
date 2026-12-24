@@ -23,7 +23,9 @@ Usage: haldir-dashboard [options]
   --port <n>     Port on 127.0.0.1 (default 7420, 0 picks a free one)
   --no-open      Print the link without opening the browser
   --version      Print the version
-  --help         Print this help";
+  --help         Print this help
+
+The nodes to watch are in ~/.haldir/dashboard.toml.";
 
 struct Options {
     demo: bool,

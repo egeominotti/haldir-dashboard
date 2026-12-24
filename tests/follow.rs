@@ -1,9 +1,9 @@
 //! Runs the real script in every shell found here, against a log written and rotated like Haldir's.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
@@ -12,72 +12,12 @@ use haldir_dashboard::model::now_ms;
 use haldir_dashboard::source::follow::{BUDGET, Step, Tail};
 use tempfile::TempDir;
 
+#[path = "support/log.rs"]
+mod log;
+
+use log::Log;
+
 const SHELLS: [&[&str]; 4] = [&["/bin/sh"], &["dash"], &["bash", "--posix"], &["busybox", "sh"]];
-
-/// Rotates before a line that would not fit, exactly as Haldir's writer does.
-struct Log {
-    path: PathBuf,
-    max: u64,
-    backups: usize,
-    next: u64,
-}
-
-impl Log {
-    fn new(dir: &Path, max: u64, backups: usize) -> Self {
-        Self { path: dir.join("it's audit.jsonl"), max, backups, next: 0 }
-    }
-
-    fn backup(&self, n: usize) -> PathBuf {
-        PathBuf::from(format!("{}.{n}", self.path.display()))
-    }
-
-    /// Each line is one event whose offense count is its position in the log.
-    fn line(&mut self, age_ms: u64) -> String {
-        self.next += 1;
-        let ts = haldir_time(now_ms() - age_ms, self.next);
-        format!(
-            "{{\"timestamp\":\"{ts}\",\"event\":\"waf_detection\",\"client_ip\":\"203.0.113.9\",\"offense_count\":{}}}\n",
-            self.next
-        )
-    }
-
-    fn append(&mut self, lines: usize, age_ms: u64) {
-        for _ in 0..lines {
-            let line = self.line(age_ms);
-            let len = fs::metadata(&self.path).map_or(0, |m| m.len());
-            if len > 0 && len + line.len() as u64 > self.max {
-                self.rotate();
-            }
-            self.raw(line.as_bytes());
-        }
-    }
-
-    fn rotate(&self) {
-        if self.backups == 0 {
-            return File::options().write(true).open(&self.path).unwrap().set_len(0).unwrap();
-        }
-        for n in (1..self.backups).rev() {
-            let _ = fs::rename(self.backup(n), self.backup(n + 1));
-        }
-        fs::rename(&self.path, self.backup(1)).unwrap();
-        File::create(&self.path).unwrap();
-    }
-
-    fn raw(&self, bytes: &[u8]) {
-        OpenOptions::new().create(true).append(true).open(&self.path).unwrap().write_all(bytes).unwrap();
-    }
-}
-
-/// Unique microseconds, since a file is known by its first timestamp.
-fn haldir_time(ms: u64, seq: u64) -> String {
-    let out =
-        Command::new("date").args(["-u", "-r", &(ms / 1000).to_string(), "+%Y-%m-%dT%H:%M:%S"]).output();
-    let out = out.ok().filter(|o| o.status.success()).unwrap_or_else(|| {
-        let at = format!("@{}", ms / 1000);
-        Command::new("date").args(["-u", "-d", &at, "+%Y-%m-%dT%H:%M:%S"]).output().unwrap()
-    });
-    format!("{}.{:06}Z", String::from_utf8(out.stdout).unwrap().trim(), seq % 1_000_000)
-}
 
 struct Session {
     child: Child,
