@@ -53,8 +53,11 @@
     const xs = items.flatMap(({ at: [x, y] }) => [iso(x, y + SIZE)[0], iso(x + SIZE, y)[0]]);
     const ys = items.flatMap(({ at: [x, y] }) => [iso(x, y)[1], iso(x + SIZE, y + SIZE)[1]]);
     const [left, right, top, bottom] = [Math.min(...xs) - 60, Math.max(...xs) + 60, Math.min(...ys) - 98, Math.max(...ys) + 46];
-    return `${left} ${top} ${right - left} ${bottom - top}`;
+    return { left, top, width: right - left, height: bottom - top };
   });
+  // The drawing shrinks on small screens; its words do not.
+  let [across, down] = $state([0, 0]);
+  const grow = $derived(Math.min(1.7, Math.max(1, 1 / (Math.min(across / frame.width, down / frame.height) || 1))));
   function words(i: (typeof items)[number]): string {
     const { node, counts } = i;
     if (view.moment === null && node.link === 'connecting') return 'connecting';
@@ -72,10 +75,10 @@
 </script>
 
 {#if items.length}
-  <svg viewBox={frame} role="group" aria-label="Fleet map">
+  <svg bind:clientWidth={across} bind:clientHeight={down} viewBox="{frame.left} {frame.top} {frame.width} {frame.height}" role="group" aria-label="Fleet map">
     {#each links as l (l.key)}<path d={l.d} fill="none" stroke={l.hot ? 'var(--ink)' : 'var(--line2)'} stroke-width="1.4" />{/each}
     {#each painted as i (i.node.id)}
-      <Tower node={i.node} counts={i.counts} known={i.known} x={i.at[0]} y={i.at[1]} size={SIZE} {max} note={words(i)} fast={playing}
+      <Tower node={i.node} counts={i.counts} known={i.known} x={i.at[0]} y={i.at[1]} size={SIZE} {max} {grow} note={words(i)} fast={playing}
         selected={!view.actor && view.node === i.node.id} drops={drops.filter((d) => d.node === i.node.id)} onselect={() => view.selectNode(i.node.id)}
         onlanded={(key) => (drops = drops.filter((d) => d.key !== key))} />
     {/each}

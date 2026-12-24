@@ -69,7 +69,7 @@
   .fleet { display: flex; flex-direction: column; min-height: 0; flex: 1; }
   .lead { padding: 18px 24px 0; font-size: 15px; line-height: 1.65; max-width: 96ch; }
   .scene { flex: 0 1 44%; min-height: 230px; padding: 0 12px; }
-  .key { display: flex; gap: 22px; padding: 0 24px 12px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
+  .key { display: flex; gap: 4px 22px; padding: 0 24px 12px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
   .key i { display: inline-block; width: 20px; border-top: 1.5px solid var(--muted); vertical-align: middle; margin-right: 7px; }
   .key i.dashed { border-top-style: dashed; }
   .list { display: none; }

@@ -79,7 +79,7 @@
       <rect x={side === 'left' ? -left : b.x - 40} y={b.y - 5} width={side === 'middle' ? 130 : left} height={Math.max(b.h, 8) + 10} fill="transparent" />
       <rect x={b.x} y={b.y} width="8" height={Math.max(b.h, 1)} fill={side === 'right' ? COLOUR[b.key as Verdict] : 'var(--ink)'} />
       <text class={{ quiet: hot !== null && hot !== b.key }} x={side === 'left' ? -12 : b.x + 18} y={b.y + b.h / 2} text-anchor={side === 'left' ? 'end' : 'start'} dominant-baseline="central">
-        {narrow && b.label.length > 15 ? `${b.label.slice(0, 14)}…` : b.label}{#if !narrow || side !== 'left'}<tspan class="n" dx="8">{count(b.count)}</tspan>{/if}
+        {narrow && b.label.length > 15 ? `${b.label.slice(0, 14)}…` : b.label}{#if !narrow}<tspan class="n" dx="8">{count(b.count)}</tspan>{/if}
       </text>
     </g>
   {/each}

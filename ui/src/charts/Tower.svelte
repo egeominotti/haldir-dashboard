@@ -6,8 +6,8 @@
   import type { Counts, NodeView, Verdict } from '../lib/types';
 
   type Drop = { key: number; verdict: Verdict };
-  let { node, counts, known, x, y, size, max, note, selected, fast, drops, onselect, onlanded }: {
-    node: NodeView; counts: Counts; known: boolean; x: number; y: number; size: number; max: number; note: string;
+  let { node, counts, known, x, y, size, max, grow, note, selected, fast, drops, onselect, onlanded }: {
+    node: NodeView; counts: Counts; known: boolean; x: number; y: number; size: number; max: number; grow: number; note: string;
     selected: boolean; fast: boolean; drops: Drop[]; onselect: () => void; onlanded: (key: number) => void;
   } = $props();
   const TALL = 2.7;
@@ -48,14 +48,14 @@
       <g class="drop {d.verdict}" onanimationend={() => onlanded(d.key)}><polygon points={small.left} /><polygon points={small.right} /><polygon points={small.top} /></g>
     </g>
   {/each}
-  <text x={label[0]} y={label[1] + 20} text-anchor="middle">{node.id}<tspan class="sub" x={label[0]} dy="17">{note}</tspan></text>
+  <text x={label[0]} y={label[1] + 7 + 13 * grow} text-anchor="middle" style:font-size="{13 * grow}px">{node.id}<tspan class="sub" x={label[0]} dy={17 * grow} style:font-size="{12 * grow}px">{note}</tspan></text>
 </g>
 
 <style>
   .node { cursor: pointer; outline: none; }
   .faces { stroke-width: 1.4; stroke-linejoin: round; }
-  text { font: 13px JB, monospace; fill: var(--ink); }
-  .sub { fill: var(--muted); font-size: 12px; }
+  text { font-family: JB, monospace; fill: var(--ink); }
+  .sub { fill: var(--muted); }
   .node:hover :global(.plate), .node:focus-visible :global(.plate) { fill: var(--panel2); }
   .node[aria-pressed='true'] :global(.plate) { fill: var(--sel); }
   .drop { stroke: var(--bg); stroke-width: .8; fill: var(--ink); animation: fall 620ms cubic-bezier(.5, 0, .9, .6) forwards; }
