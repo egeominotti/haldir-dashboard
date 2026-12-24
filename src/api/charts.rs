@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use super::{ApiError, App};
 use crate::model::Verdict;
-use crate::query::{self, Actor, EventFilter, EventPage, FlowLink, Lane, Series};
+use crate::query::{self, Actor, Attackers, EventFilter, EventPage, FlowLink, Rank, Series};
 
 type Reply<T> = Result<Json<T>, ApiError>;
 
@@ -42,6 +42,7 @@ pub struct WindowQuery {
     buckets: Option<usize>,
     node: Option<String>,
     limit: Option<usize>,
+    sort: Option<Rank>,
 }
 
 impl WindowQuery {
@@ -68,9 +69,10 @@ pub async fn flow(State(app): State<App>, Query(q): Query<WindowQuery>) -> Reply
     Ok(Json(query::flow(&app.fleet, q.from, q.to, q.node.as_deref())))
 }
 
-pub async fn rhythm(State(app): State<App>, Query(q): Query<WindowQuery>) -> Reply<Vec<Lane>> {
+pub async fn attackers(State(app): State<App>, Query(q): Query<WindowQuery>) -> Reply<Attackers> {
     q.check()?;
-    Ok(Json(query::rhythm(&app.fleet, q.from, q.to, q.limit.unwrap_or(24).clamp(1, 60))))
+    let limit = q.limit.unwrap_or(24).clamp(1, 60);
+    Ok(Json(query::attackers(&app.fleet, q.from, q.to, q.node.as_deref(), q.sort.unwrap_or_default(), limit)))
 }
 
 #[derive(Deserialize)]

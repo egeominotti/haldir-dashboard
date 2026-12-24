@@ -8,6 +8,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use haldir_dashboard::api::{App, Sources, router};
 use haldir_dashboard::model::{Layer, ThreatEvent, Verdict, now_ms};
+use haldir_dashboard::query::{self, Rank};
 use haldir_dashboard::session::Session;
 use haldir_dashboard::source::{SafeUri, Source, demo};
 use haldir_dashboard::state::{Fleet, MAX_EVENTS};
@@ -121,6 +122,28 @@ async fn charts_agree_with_each_other() {
     assert_eq!(series["nodes"].as_object().unwrap().len(), 7);
     let silent = series["nodes"]["borea"]["covered"][1].as_u64().unwrap();
     assert!(silent < to, "a silent node is only covered until it was last seen");
+}
+
+#[tokio::test]
+async fn attackers_are_ranked_and_timed_per_node() {
+    let fleet = Fleet::new(false);
+    let on = |ts: u64, actor: &str, node: &str| ThreatEvent { node: Arc::from(node), ..event(ts, actor) };
+    fleet.push_events(vec![
+        on(1_000, "203.0.113.1", "aurora"),
+        on(1_050, "203.0.113.1", "delta"),
+        on(1_100, "203.0.113.1", "aurora"),
+        on(1_300, "203.0.113.1", "aurora"),
+        on(2_000, "203.0.113.2", "aurora"),
+    ]);
+    let all = query::attackers(&fleet, 0, 9_000, None, Rank::Events, 10);
+    assert_eq!((all.total, &*all.attackers[0].actor), (2, "203.0.113.1"));
+    let gaps: Vec<u64> = all.attackers[0].gaps.iter().map(|g| g.0).collect();
+    assert_eq!(gaps, [100, 200], "a visit to another node is not a pause");
+    assert_eq!(all.attackers[0].median_gap_ms, Some(150));
+    assert_eq!(all.attackers[0].nodes.get("aurora"), Some(&3));
+    let recent = query::attackers(&fleet, 0, 9_000, None, Rank::Recent, 1);
+    assert_eq!((recent.total, &*recent.attackers[0].actor), (2, "203.0.113.2"));
+    assert_eq!(query::attackers(&fleet, 0, 9_000, Some("delta"), Rank::Nodes, 10).total, 1);
 }
 
 #[tokio::test]

@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{Ban, Layer, Link, ThreatEvent, Verdict, now_ms};
 use crate::state::Fleet;
 
-const MAX_POINTS: usize = 400;
+const MAX_GAPS: usize = 240;
 const ACTOR_EVENTS: usize = 500;
 
 #[derive(Debug, Default)]
@@ -140,42 +140,87 @@ pub fn flow(fleet: &Fleet, from: u64, to: u64, node: Option<&str>) -> Vec<FlowLi
 }
 
 #[derive(Debug, Serialize)]
-pub struct Lane {
+pub struct Attacker {
     pub actor: Arc<str>,
     pub class: Arc<str>,
-    pub nodes: Vec<Arc<str>>,
+    /// Events per node reached.
+    pub nodes: BTreeMap<Arc<str>, u32>,
     pub count: usize,
+    pub last: u64,
     pub median_gap_ms: Option<u64>,
-    pub points: Vec<(u64, Verdict)>,
-    /// True when `points` is a sample of a busier lane.
+    /// Pause before an event on the same node, and how that event ended.
+    pub gaps: Vec<(u64, Verdict)>,
+    /// True when `gaps` is a sample of a longer list.
     pub sampled: bool,
 }
 
-/// The busiest attackers with the time of each event, so their rhythm can be compared.
-pub fn rhythm(fleet: &Fleet, from: u64, to: u64, limit: usize) -> Vec<Lane> {
+/// Which attackers come first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rank {
+    #[default]
+    Events,
+    Nodes,
+    Recent,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Attackers {
+    pub total: usize,
+    pub attackers: Vec<Attacker>,
+}
+
+/// Attackers with the nodes they reached and the pauses between their events.
+pub fn attackers(
+    fleet: &Fleet,
+    from: u64,
+    to: u64,
+    node: Option<&str>,
+    rank: Rank,
+    limit: usize,
+) -> Attackers {
     let s = fleet.lock();
-    let mut actors: HashMap<&Arc<str>, Vec<&ThreatEvent>> = HashMap::new();
+    let mut found: HashMap<&Arc<str>, Vec<&ThreatEvent>> = HashMap::new();
     for e in s.between(from, to).filter(|e| e.verdict.is_threat()) {
-        actors.entry(&e.actor).or_default().push(e);
+        if node.is_none_or(|n| *e.node == *n) {
+            found.entry(&e.actor).or_default().push(e);
+        }
     }
-    let mut ranked: Vec<_> = actors.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
+    let total = found.len();
+    let mut ranked: Vec<_> =
+        found.into_iter().map(|(actor, events)| (nodes_of(&events).len(), actor, events)).collect();
+    ranked.sort_by(|a, b| {
+        let last = |events: &[&ThreatEvent]| events.last().map_or(0, |e| e.ts);
+        let first = match rank {
+            Rank::Events => std::cmp::Ordering::Equal,
+            Rank::Nodes => b.0.cmp(&a.0),
+            Rank::Recent => last(&b.2).cmp(&last(&a.2)),
+        };
+        first.then_with(|| b.2.len().cmp(&a.2.len())).then_with(|| a.1.cmp(b.1))
+    });
     ranked.truncate(limit);
-    ranked
+    let attackers = ranked
         .into_iter()
-        .map(|(actor, events)| {
-            let step = events.len().div_ceil(MAX_POINTS).max(1);
-            Lane {
+        .map(|(_, actor, events)| {
+            let mut nodes = BTreeMap::new();
+            for e in &events {
+                *nodes.entry(Arc::clone(&e.node)).or_insert(0) += 1;
+            }
+            let gaps = gaps(&events);
+            let step = gaps.len().div_ceil(MAX_GAPS).max(1);
+            Attacker {
                 actor: Arc::clone(actor),
                 class: class_of(&events),
-                nodes: nodes_of(&events),
+                nodes,
                 count: events.len(),
-                median_gap_ms: median_gap(&events),
-                points: events.iter().step_by(step).map(|e| (e.ts, e.verdict)).collect(),
+                last: events.last().map_or(0, |e| e.ts),
+                median_gap_ms: median(&gaps),
                 sampled: step > 1,
+                gaps: gaps.into_iter().step_by(step).collect(),
             }
         })
-        .collect()
+        .collect();
+    Attackers { total, attackers }
 }
 
 #[derive(Debug, Serialize)]
@@ -208,7 +253,7 @@ pub fn actor(fleet: &Fleet, id: &str) -> Option<Actor> {
         first: first.ts,
         last: last.ts,
         count: events.len(),
-        median_gap_ms: median_gap(&events),
+        median_gap_ms: median(&gaps(&events)),
         canaries,
         events: events.iter().rev().take(ACTOR_EVENTS).map(|e| (*e).clone()).collect(),
         bans: bans.filter(|b| b.target == id).cloned().collect(),
@@ -250,8 +295,19 @@ fn nodes_of(events: &[&ThreatEvent]) -> Vec<Arc<str>> {
     nodes
 }
 
-fn median_gap(events: &[&ThreatEvent]) -> Option<u64> {
-    let mut gaps: Vec<u64> = events.windows(2).filter_map(|w| Some(w.get(1)?.ts - w.first()?.ts)).collect();
-    gaps.sort_unstable();
-    gaps.get(gaps.len() / 2).copied()
+/// Pauses are measured per node, as Haldir does when it classifies an attacker.
+fn gaps(events: &[&ThreatEvent]) -> Vec<(u64, Verdict)> {
+    let mut last: HashMap<&Arc<str>, u64> = HashMap::new();
+    events
+        .iter()
+        .filter_map(|e| last.insert(&e.node, e.ts).map(|before| (e.ts.saturating_sub(before), e.verdict)))
+        .collect()
+}
+
+fn median(gaps: &[(u64, Verdict)]) -> Option<u64> {
+    let mut sorted: Vec<u64> = gaps.iter().map(|(gap, _)| *gap).collect();
+    sorted.sort_unstable();
+    let high = *sorted.get(sorted.len() / 2)?;
+    let low = *sorted.get(sorted.len().saturating_sub(1) / 2)?;
+    Some(low + (high - low) / 2)
 }

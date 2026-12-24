@@ -96,7 +96,7 @@ The left side shows the fleet and the threats. The right panel shows whatever is
 |---|---|
 | **Fleet** | A sentence that says what is happening, the isometric map, the live stream |
 | **Threats** | Full-height stream, filters by node, verdict, kind and text. Pauses while scrolling and says how many new events wait |
-| **Analysis** | Four linked charts: Flow, Skyline, Rhythm, Spread (see the stage 1 plan) |
+| **Analysis** | Three linked charts: Skyline, Flow, Attackers (see the stage 1 plan) |
 | **Bans** | Every node together: target, effect, expiry, reason |
 | **Canaries** | List, mint, revoke, snippets for 13 stacks, host decoy files |
 | **Mesh** | Links, certificate expiry, enrollment, revocation |
