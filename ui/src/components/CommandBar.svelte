@@ -1,6 +1,6 @@
 <script lang="ts">
   import { fleet, SCREENS, view } from '../lib/store.svelte';
-  import { toggleTheme } from '../lib/theme.svelte';
+  import { changeTheme } from '../lib/theme.svelte';
   import { doing } from '../lib/doing.svelte';
   import { addressIn, classWord, stance } from '../lib/words';
 
@@ -26,7 +26,9 @@
       ]),
       { name: 'Block an address', hint: 'type it after the word block', run: () => view.go('bans') },
       { name: 'Unblock an address', hint: 'type it after the word unblock', run: () => view.go('bans') },
-      { name: 'Switch light and dark', hint: 'appearance', run: toggleTheme },
+      { name: 'Use dark colours', hint: 'appearance', run: () => changeTheme('dark') },
+      { name: 'Use light colours', hint: 'appearance', run: () => changeTheme('light') },
+      { name: 'Use the colours of the system', hint: 'appearance', run: () => changeTheme('auto') },
       ...actors.map((e) => ({ name: e.actor, hint: classWord(e.class), run: () => view.selectActor(e.actor, e) })),
     ];
   });

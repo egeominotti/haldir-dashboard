@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::watch::webhook::Webhook;
 pub(crate) use edit::replace;
-pub use edit::{add, remove, set_alerts, update};
+pub use edit::{AlertChanges, add, remove, set_alerts, update};
 
 /// The name of this computer in the list of nodes. It is reached without ssh.
 pub const THIS_COMPUTER: &str = "localhost";
@@ -36,11 +36,13 @@ pub struct Alerts {
     pub desktop: bool,
     /// Also about intruders and bursts of attacks, not only about the nodes.
     pub attacks: bool,
+    /// Also about new versions of Haldir, which a node looks for once a day.
+    pub versions: bool,
 }
 
 impl Default for Alerts {
     fn default() -> Self {
-        Self { webhook: None, desktop: false, attacks: true }
+        Self { webhook: None, desktop: false, attacks: true, versions: false }
     }
 }
 

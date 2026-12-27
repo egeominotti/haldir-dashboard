@@ -17,7 +17,7 @@ Haldir is now at 0.3.8. The dashboard supports every 0.3 release from 0.3.6 on, 
 | **Kernel policies** | Load the Tetragon policy made for a node, to report or to stop, and take it away; or read, copy and download it | `tetragon emit-rce-policy`, `tetra tracingpolicy`, `haldir.toml` |
 | **Mesh** | Create a mesh, add a node, revoke one | `peer init-tls`, `issue-cert`, `pack`, `apply`, `revoke` |
 | **Nodes** | Remove a node, or say where Haldir lives on it | `dashboard.toml` |
-| **Alerts** | Set the destination, try it, turn the background watch on or off | The same code as `haldir-dashboard watch` |
+| **Alerts** | Set the destination, try it, choose what is told, turn the background watch on or off | The same code as `haldir-dashboard watch` |
 | **Requests** | Try a request with method, headers, body and address | `haldir check` |
 | **More truth** | Campaigns, failed deliveries one by one, the counters an operator needs, every kind of event in words | `report`, `bans dead-letters`, `/metrics` |
 | **Addresses** | Each screen and selection has its own address: reload, back and bookmarks work | The part after `#` |
@@ -73,7 +73,15 @@ Haldir is now at 0.3.8. The dashboard supports every 0.3 release from 0.3.6 on, 
   rotation is still read after it. A log that was copied and emptied, compressed at once, or that a power cut filled with
   zeros is recognized. What cannot be read is told as a gap, with the time it began; the database fills in what it knows, and
   when the log tells the same later, it takes that place. Of a day with more than 35,000 events the database tells the newest.
-- **A node with a wrong clock** is measured by its own clock: its last hour, its usual hour and the news about it.
+- **A node with a wrong clock** is measured by its own clock: its last hour, its usual hour and the news about it. An alert says
+  so after three minutes; when most nodes, and at least two, are away by the same time, it blames this computer instead.
+- **New versions of Haldir** are told only to who asks for it, because a server then connects to GitHub by itself, once a day or
+  every hour until one can tell. The dashboard still asks nobody but the nodes.
+- **One Haldir under two names** is recognized by the start of its server, its name, its process and when that began. The page says so and takes
+  nothing away: which name stays is for the user to choose.
+- **Dark is the default.** The button at the top goes on to light and then to the colours of the system.
+- **Tetragon is not installed from here.** It is a program of others with full power over the kernel, and how to install it
+  depends on the system. The dashboard finds it, checks its version and handles the policy.
 - **One order at a time on a node.** The lock next to `haldir.toml` is a link to the number of the process that holds it, as in
   0.1.0. One left by a crash or from before the last start of the server is taken over. An order that arrives after the node
   has said that it knows nothing of it does nothing.

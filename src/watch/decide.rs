@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::alert::{Alert, Problem};
+use super::clocks::{Clocks, Here};
 use super::intruder::Sign;
+use super::versions::is_newer;
 
 const MINUTE_MS: u64 = 60_000;
 /// Nodes lost within this time of each other were lost together.
@@ -27,6 +29,8 @@ const RESTARTS: u32 = 3;
 /// A burst is this many threats in an hour, and this many times the usual.
 const BURST: u32 = 200;
 const BURST_TIMES: u32 = 10;
+/// A clock that is wrong by more seconds is told again. The mesh refuses what such a node sends.
+pub(super) const FAR_CLOCK: u64 = 300;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -60,6 +64,15 @@ pub struct Seen {
     /// Bytes left, when they are few.
     pub disk_low: Option<u64>,
     pub log_refused: bool,
+    /// Seconds its clock is ahead of this computer, and the same only when it is enough to matter.
+    pub clock: Option<i64>,
+    pub clock_ahead: Option<i64>,
+    /// Two nodes with the same one are the same Haldir.
+    pub same: Option<String>,
+    /// It shares its blocks with other nodes.
+    pub mesh: bool,
+    /// A version of Haldir that is newer than the one there.
+    pub newer: Option<String>,
     /// Where the configuration of a Haldir that still runs has a mistake.
     pub broken: Option<String>,
     /// Threats in the last hour, and in a usual one.
@@ -95,7 +108,7 @@ struct Track {
     told_expired: bool,
     told_observing: bool,
     shadow: Option<bool>,
-    faults: BTreeMap<String, Fault>,
+    faults: Faults,
     /// Signs of intruders not told yet, and when the last were.
     signs: Vec<(String, String)>,
     /// What the kernel saw and was not told yet.
@@ -128,7 +141,15 @@ pub struct Decider {
     forgotten: u64,
     /// Who used what where, and when they last did.
     known: BTreeMap<String, u64>,
+    /// What is wrong with this computer.
+    faults: Faults,
+    clocks: Clocks,
+    told_version: Option<String>,
+    #[serde(skip)]
+    version_since: Option<u64>,
 }
+
+type Faults = BTreeMap<String, Fault>;
 
 impl Decider {
     pub fn tick(&mut self, now: u64, seen: &[Seen]) -> Vec<Alert> {
@@ -146,6 +167,13 @@ impl Decider {
         let mut out = Vec::new();
         self.end_offline(now, &mut out);
         self.start_offline(now, seen, &mut out);
+        let here = self.clocks.look(seen);
+        if here != Here::Unknown
+            && news(&mut self.faults, "clock", now, here != Here::Right, self.limits.grace)
+            && let Here::Wrong(ahead) = here
+        {
+            out.push(Alert::OwnClock { ahead: -ahead });
+        }
         let only = seen.len() == 1;
         for s in seen {
             let waits = self.offline.as_ref().is_some_and(|o| o.nodes.contains(&s.node));
@@ -156,11 +184,31 @@ impl Decider {
                 if s.problem.is_none() {
                     track.condition(s, &mut out);
                     track.health(now, s, self.limits, &mut out);
+                    track.clock(now, s, here, self.limits, &mut out);
                 }
                 track.intruders(now, s, &mut out);
             }
         }
+        self.versions(now, seen, &mut out);
         out
+    }
+
+    /// Each version is told once, for all nodes together. For those that do not answer yet it waits.
+    fn versions(&mut self, now: u64, seen: &[Seen], out: &mut Vec<Alert>) {
+        let newer = seen.iter().find_map(|s| s.newer.clone());
+        let is_news =
+            |version: &String| self.told_version.as_ref().is_none_or(|told| is_newer(version, told));
+        let Some(version) = newer.filter(is_news) else {
+            self.version_since = None;
+            return;
+        };
+        let since = *self.version_since.get_or_insert(now);
+        if seen.iter().any(|s| s.problem.is_some()) && now.saturating_sub(since) < self.limits.grace {
+            return;
+        }
+        let nodes = seen.iter().filter(|s| s.newer.is_some()).map(|s| s.node.clone()).collect();
+        self.told_version = Some(version.clone());
+        out.push(Alert::NewVersion { version, nodes });
     }
 
     fn forget(&mut self, now: u64) {
@@ -175,6 +223,11 @@ impl Decider {
 
     /// The computer slept or the program was stopped: problems have to last again from here.
     fn after_a_gap(&mut self, now: u64) {
+        self.version_since = None;
+        let faults = self.nodes.values_mut().flat_map(|track| track.faults.values_mut());
+        for fault in faults.chain(self.faults.values_mut()).filter(|fault| !fault.told) {
+            (fault.since, fault.last) = (now, now);
+        }
         for track in self.nodes.values_mut() {
             track.live_since = track.live_since.map(|_| now);
             track.problem_since = now;
@@ -257,6 +310,25 @@ impl Decider {
         }
         out.push(Alert::FoundAgain { back, missing, away, blind });
     }
+}
+
+/// True once, when something has been wrong for long enough.
+fn news(faults: &mut Faults, what: &str, now: u64, wrong: bool, grace: u64) -> bool {
+    if !wrong {
+        if faults.get(what).is_some_and(|f| !f.told || now.saturating_sub(f.last) > HOUR_MS) {
+            faults.remove(what);
+        }
+        return false;
+    }
+    let fresh = || Fault { since: now, last: now, told: false };
+    let fault = faults.entry(what.to_owned()).or_insert_with(fresh);
+    // Everything here is saved when it changes: once a minute is enough.
+    if now.abs_diff(fault.last) >= MINUTE_MS {
+        fault.last = now;
+    }
+    let tell = !fault.told && now.saturating_sub(fault.since) >= grace;
+    fault.told |= tell;
+    tell
 }
 
 impl Track {
@@ -364,23 +436,18 @@ impl Track {
         }
     }
 
-    /// True once, when something has been wrong for long enough.
+    fn clock(&mut self, now: u64, seen: &Seen, here: Here, limits: Limits, out: &mut Vec<Alert>) {
+        let wrong = seen.clock_ahead.filter(|_| !matches!(here, Here::Wrong(_)));
+        let is_far = wrong.is_some_and(|ahead| ahead.unsigned_abs() > FAR_CLOCK);
+        let far = self.news("clock far", now, is_far, limits.grace);
+        if self.news("clock", now, wrong.is_some(), limits.grace) || far {
+            let ahead = wrong.unwrap_or_default();
+            out.push(Alert::Clock { node: seen.node.clone(), ahead, mesh: seen.mesh });
+        }
+    }
+
     fn news(&mut self, what: &str, now: u64, wrong: bool, grace: u64) -> bool {
-        if !wrong {
-            if self.faults.get(what).is_some_and(|f| !f.told || now.saturating_sub(f.last) > HOUR_MS) {
-                self.faults.remove(what);
-            }
-            return false;
-        }
-        let fresh = || Fault { since: now, last: now, told: false };
-        let fault = self.faults.entry(what.to_owned()).or_insert_with(fresh);
-        // Everything here is saved when it changes: once a minute is enough.
-        if now.abs_diff(fault.last) >= MINUTE_MS {
-            fault.last = now;
-        }
-        let tell = !fault.told && now.saturating_sub(fault.since) >= grace;
-        fault.told |= tell;
-        tell
+        news(&mut self.faults, what, now, wrong, grace)
     }
 
     /// What a node that answers says about itself.

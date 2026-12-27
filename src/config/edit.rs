@@ -5,6 +5,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use serde::Deserialize;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
 use super::{Config, Host, NodeConfig, RemotePath, UnitName, UserName, parse, read};
@@ -128,22 +129,30 @@ pub fn update(path: &Path, node: &NodeConfig) -> Result<Config, String> {
     })
 }
 
-/// Where alerts go. `None` keeps the address as it is, because the page never learns it; an empty
-/// text takes it out.
-pub fn set_alerts(
-    path: &Path,
-    webhook: Option<&str>,
-    desktop: bool,
-    attacks: Option<bool>,
-) -> Result<Config, String> {
+/// What to change about the alerts. What is `None` stays as it is in the file, which may be newer than
+/// the page.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AlertChanges {
+    /// The page never learns the address. An empty text takes it out.
+    pub webhook: Option<String>,
+    pub desktop: Option<bool>,
+    pub attacks: Option<bool>,
+    pub versions: Option<bool>,
+}
+
+pub fn set_alerts(path: &Path, changes: &AlertChanges) -> Result<Config, String> {
     edit(path, |doc| {
         let table = doc.entry("alerts").or_insert_with(|| Item::Table(Table::new()));
         let table = table.as_table_like_mut().ok_or("`alerts` is not a table.")?;
-        set(table, "desktop", desktop);
-        if let Some(attacks) = attacks {
-            set(table, "attacks", attacks);
+        let boxes =
+            [("desktop", changes.desktop), ("attacks", changes.attacks), ("versions", changes.versions)];
+        for (name, on) in boxes {
+            if let Some(on) = on {
+                set(table, name, on);
+            }
         }
-        match webhook.map(str::trim) {
+        match changes.webhook.as_deref().map(str::trim) {
             None => {}
             Some("") => drop(table.remove("webhook")),
             Some(address) => set(table, "webhook", address),

@@ -122,6 +122,11 @@ pub struct NodeView {
     pub history_from: Option<u64>,
     /// Seconds its clock is ahead of this computer, when it is enough to matter. Negative when behind.
     pub clock_ahead: Option<i64>,
+    /// The same, however little it is.
+    #[serde(skip)]
+    pub clock: Option<i64>,
+    /// Two nodes with the same one are the same Haldir, under two names.
+    pub same: Option<String>,
     pub peers: Vec<String>,
     /// Networks it never stops.
     pub allowlist: Vec<String>,
@@ -168,6 +173,8 @@ impl NodeView {
             blind_since: None,
             history_from: None,
             clock_ahead: None,
+            clock: None,
+            same: None,
             peers: Vec::new(),
             allowlist: Vec::new(),
             hour: Counts::default(),

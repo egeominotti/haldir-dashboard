@@ -1,5 +1,6 @@
 //! Reads what rarely changes about Haldir on a node: version, mode, addresses, service.
 
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -36,8 +37,11 @@ pub struct Facts {
     pub service_since: Option<u64>,
     /// Another number for each time Haldir started: when that was, or its process.
     pub run: Option<u64>,
+    /// The same only for the same process on the same server.
+    pub same: Option<String>,
     pub dead_letters: Option<u64>,
-    /// Seconds between its clock and the one here, when they are far apart.
+    /// Seconds between its clock and the one here, and the same only when they are far apart.
+    pub clock: Option<i64>,
     pub clock_ahead: Option<i64>,
     /// Where the file has a mistake: Haldir goes on with what it had, and could not start again.
     pub broken: Option<String>,
@@ -61,7 +65,11 @@ pub async fn facts(shell: &Shell, at: &Installation, node: &NodeConfig) -> Resul
     let script = format!(
         "cd {} 2>/dev/null\n\
          TZ=UTC LC_ALL=C systemctl show {} -p ActiveState -p ActiveEnterTimestamp -p NRestarts 2>/dev/null\n\
-         echo \"pid=$(pgrep -o -f -- {} 2>/dev/null)\"\n\
+         pid=$(pgrep -o -f -- {} 2>/dev/null)\n\
+         echo \"pid=$pid\"\n\
+         echo \"began=$(sed 's/.*) //' \"/proc/$pid/stat\" 2>/dev/null | cut -d ' ' -f 20)\"\n\
+         echo \"boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)\"\n\
+         echo \"name=$(uname -n)\"\n\
          echo; echo '{PART}'\ncat {config} || exit\n\
          echo; echo '{PART}'\n{binary} --version\n\
          echo; echo '{PART}'\n{binary} status --json --config {config}\n\
@@ -108,6 +116,7 @@ pub async fn facts(shell: &Shell, at: &Installation, node: &NodeConfig) -> Resul
     let version = version.trim().strip_prefix("haldir ").map(|v| parse::clean(v.trim(), 32));
     let shadow = config.shadow_mode.unwrap_or(config.mode != "standalone");
     let service_since = service_since(service);
+    let clock = clock(rest, now_ms());
     let pid = service.lines().find_map(|l| l.strip_prefix("pid=")?.parse().ok());
     Ok(Facts {
         supported: version.as_deref().is_some_and(|v| v.starts_with("0.3.")),
@@ -123,7 +132,9 @@ pub async fn facts(shell: &Shell, at: &Installation, node: &NodeConfig) -> Resul
         allowlist: config.allowlist_cidrs.iter().map(|net| parse::clean(net, 64)).collect(),
         service_since,
         run: service_since.or(pid),
-        clock_ahead: clock_ahead(rest, now_ms()),
+        same: identity(service),
+        clock,
+        clock_ahead: clock.filter(|ahead| ahead.abs() > SAME_CLOCK),
         dead_letters: status.map(|s| s.outbox_dead_letter),
         broken,
         unread: false,
@@ -288,10 +299,20 @@ fn service_since(text: &str) -> Option<u64> {
     parse::rfc3339_ms(&format!("{}T{}Z", words.next()?, words.next()?))
 }
 
-fn clock_ahead(text: &str, here: u64) -> Option<i64> {
+/// Containers of one server share its `boot_id` and can have the same name and the same numbers. When a
+/// process began is told in hundredths of a second.
+fn identity(text: &str) -> Option<String> {
+    let of = |name: &str| {
+        text.lines().find_map(|l| l.strip_prefix(name)).map(str::trim).filter(|value| !value.is_empty())
+    };
+    let mut hash = DefaultHasher::new();
+    (of("boot=")?, of("name=")?, of("pid=")?, of("began=")?).hash(&mut hash);
+    Some(format!("{:016x}", hash.finish()))
+}
+
+fn clock(text: &str, here: u64) -> Option<i64> {
     let there: i64 = text.lines().find_map(|l| l.strip_prefix("now="))?.trim().parse().ok()?;
-    let ahead = there - i64::try_from(here / 1000).ok()?;
-    (ahead.abs() > SAME_CLOCK).then_some(ahead)
+    Some(there - i64::try_from(here / 1000).ok()?)
 }
 
 #[cfg(test)]
@@ -334,6 +355,19 @@ mod tests {
         let two =
             read_config("allowlist_cidrs = [\"10.0.0.0/8\"\nmode = \"inline\nshadow_mode = tru\n").left_out;
         assert!(two.contains(&2) && two.contains(&3), "{two:?}");
+    }
+
+    #[test]
+    fn one_haldir_under_two_names_is_recognized() {
+        let one = "ActiveState=active\npid=812\nbegan=5520\nboot=6f1c\nname=aurora\n";
+        assert!(identity(one).is_some() && identity(one) == identity(&one.replace("active", "inactive")));
+        for (was, is) in [("812", "813"), ("5520", "5521"), ("6f1c", "7a2d"), ("aurora", "borea")] {
+            let other = one.replace(was, is);
+            assert!(identity(&other).is_some() && identity(&other) != identity(one), "{other}");
+        }
+        // Not Linux, or no Haldir that runs.
+        assert_eq!(identity(&one.replace("6f1c", "")), None);
+        assert_eq!(identity(&one.replace("812", "")), None);
     }
 
     #[test]
@@ -403,8 +437,8 @@ mod tests {
 
     #[test]
     fn a_wrong_clock_is_noticed() {
-        let at = |now: &str| clock_ahead(&format!("ActiveState=active\nnow={now}\n"), 1_000_000_000);
-        assert_eq!((at("1000030"), at("1010800"), at("996400")), (None, Some(10_800), Some(-3_600)));
-        assert_eq!((at("soon"), clock_ahead("", 5)), (None, None));
+        let at = |now: &str| clock(&format!("ActiveState=active\nnow={now}\n"), 1_000_000_000);
+        assert_eq!((at("1000030"), at("1010800"), at("996400")), (Some(30), Some(10_800), Some(-3_600)));
+        assert_eq!((at("soon"), clock("", 5)), (None, None));
     }
 }

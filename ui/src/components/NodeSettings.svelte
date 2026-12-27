@@ -2,7 +2,7 @@
   import { explain, put, remove } from '../lib/api';
   import { fleet } from '../lib/store.svelte';
   import type { NodeConfig } from '../lib/types';
-  import { stance } from '../lib/words';
+  import { stance, twins } from '../lib/words';
 
   let { node, changed }: { node: NodeConfig; changed: () => Promise<void> } = $props();
   const FIELDS = [
@@ -12,6 +12,7 @@
     ['service', 'Name of its service', 'haldir.service'],
   ] as const;
   const seen = $derived(fleet.node(node.host));
+  const others = $derived(seen ? twins(seen, fleet.nodes) : []);
   let open = $state(false);
   let leaving = $state(false);
   let busy = $state(false);
@@ -46,7 +47,7 @@
 <div class="line">
   <b>{node.host}</b>
   <span class={{ note: seen?.link === 'live', bad: seen && seen.link !== 'live' && seen.link !== 'connecting' }}>
-    {#if !seen || seen.link === 'connecting'}connecting{:else if seen.link === 'live'}Haldir {seen.version}, {stance(seen.shadow)}{:else}{seen.error}{/if}
+    {#if !seen || seen.link === 'connecting'}connecting{:else if seen.link === 'live'}Haldir {seen.version}, {stance(seen.shadow)}{others.length ? `, the same as ${others.join(' and ')}` : ''}{:else}{seen.error}{/if}
   </span>
   <button class="word" aria-expanded={open} onclick={toggle}>{open ? 'Close' : 'Change'}</button>
 </div>

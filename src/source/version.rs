@@ -16,19 +16,35 @@ const UPDATE_LIMIT: Duration = Duration::from_secs(60);
 
 /// The version of a program that cannot say it.
 pub const UNKNOWN: &str = "unknown";
+const STRANGE: &str = "the version has an unexpected form";
+
+#[derive(Deserialize)]
+struct Check {
+    current_version: String,
+    target_version: String,
+    update_available: bool,
+}
+
+impl Check {
+    fn read(ran: &Ran) -> Result<Self, Trouble> {
+        serde_json::from_str(&ran.text).map_err(|_| offline(ran.reason()).into())
+    }
+}
 
 impl Remote {
+    /// The latest release. Haldir on the node looks for it, and changes nothing, so its own user is
+    /// enough: not every login may become root.
+    pub async fn newest_version(&self) -> Result<String, Trouble> {
+        let at = self.ready()?.at;
+        let (run_as, script) = at.as_service(at.haldir("update --check --json"));
+        let newest = plain(&Check::read(&self.script(&run_as, &script, UPDATE_LIMIT).await?)?.target_version);
+        if is_version(&newest) { Ok(newest) } else { Err(STRANGE.into()) }
+    }
+
     /// The running version and the one an update or a rollback leads to.
     pub async fn other_version(&self, up: bool) -> Result<(String, String), Trouble> {
-        #[derive(Deserialize)]
-        struct Check {
-            current_version: String,
-            target_version: String,
-            update_available: bool,
-        }
         let (from, to) = if up {
-            let ran = self.update("--check").await?;
-            let check: Check = serde_json::from_str(&ran.text).map_err(|_| offline(ran.reason()))?;
+            let check = Check::read(&self.update("--check").await?)?;
             if !check.update_available {
                 return Err(format!("{} is already the latest version", plain(&check.current_version)).into());
             }
@@ -60,13 +76,7 @@ impl Remote {
             }
             (from, to)
         };
-        let valid =
-            |v: &String| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b));
-        if valid(&from) && valid(&to) {
-            Ok((from, to))
-        } else {
-            Err("the version has an unexpected form".into())
-        }
+        if is_version(&from) && is_version(&to) { Ok((from, to)) } else { Err(STRANGE.into()) }
     }
 
     /// Moves to the version in the plan. The node goes back by itself when it does not run.
@@ -106,6 +116,10 @@ impl Remote {
         let binary = self.ready()?.at.binary;
         self.manage(&format!("{} update {arguments} --json", quote(binary.as_str())), UPDATE_LIMIT).await
     }
+}
+
+fn is_version(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
 }
 
 fn plain(version: &str) -> String {

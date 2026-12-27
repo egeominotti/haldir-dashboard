@@ -99,8 +99,10 @@ The page only helps while you look at it. `haldir-dashboard watch` stays in the 
 - a node gave up on delivering a ban;
 - a node changed from enforcing to observing;
 - its configuration has a mistake, its event log cannot be read, or its disk is almost full;
+- its clock, or yours, is wrong by more than a minute;
 - its mesh certificate expires in less than 14 days;
-- somebody used a decoy key, the kernel saw an intruder, or attacks grow far above the usual.
+- somebody used a decoy key, the kernel saw an intruder, or attacks grow far above the usual;
+- a new version of Haldir is out, if you ask for it.
 
 Each change is told once, and again only if it gets much worse. News about intruders comes at most every 10 minutes for each node, and names each program once. If every node disappears at the same moment, the message says that your computer may be the one offline. Messages that cannot be sent wait, and say how old they are when they arrive.
 
@@ -111,7 +113,10 @@ Set it up in the page, under **Setup**, or in `~/.haldir/dashboard.toml`:
 webhook = "https://hooks.slack.com/services/..."
 desktop = true
 attacks = false    # only the health of the nodes, nothing about attackers
+versions = true    # also new versions of Haldir
 ```
+
+With `versions`, one of your nodes runs `haldir update --check` once a day, and again after an hour if it could not tell. It asks GitHub and changes nothing.
 
 Slack and Discord addresses are recognised; any other address receives JSON with `kind`, `node`, `text` and `at_ms`. Then try it, and keep it running:
 
@@ -139,7 +144,7 @@ SSH never stops to ask for a password or a passphrase: load your key in the agen
 - **One link per start.** The link printed in the terminal holds a code that works once. Without it, no data is served. After a restart, open the new one in any tab: a page that was open goes on, with what you had typed.
 - **Other sites are kept out.** `Host` and `Origin` are checked on every request, and the page loads nothing from other sites.
 - **Attackers write the logs.** Paths and names in events are shown as plain text, without control characters.
-- **No telemetry.** The only outgoing connections are SSH to the nodes you picked and, if you set one, the webhook for alerts.
+- **No telemetry.** The only outgoing connections are SSH to the nodes you picked and, if you set one, the webhook for alerts. A node asks GitHub for new versions only when you update it, or turned on `versions` for the alerts.
 
 Anyone who can use your account on this computer can already use your SSH keys. The dashboard does not protect against that.
 

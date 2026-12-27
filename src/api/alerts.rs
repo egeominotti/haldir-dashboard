@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{ApiError, App, setup::nodes};
 use crate::actions::plan::sentence;
+use crate::config::AlertChanges;
 use crate::watch::{self, Settings};
 
 type Reply<T> = Result<Json<T>, ApiError>;
@@ -19,18 +20,9 @@ pub async fn show(State(app): State<App>) -> Reply<Settings> {
     watch::settings(nodes(app)?.home()).map(Json).map_err(refused)
 }
 
-#[derive(Deserialize)]
-pub struct ChangeBody {
-    /// Missing: keep the present one. Empty: none.
-    webhook: Option<String>,
-    desktop: bool,
-    /// Missing: as it is.
-    attacks: Option<bool>,
-}
-
-pub async fn change(State(app): State<App>, Json(body): Json<ChangeBody>) -> Reply<Settings> {
+pub async fn change(State(app): State<App>, Json(changes): Json<AlertChanges>) -> Reply<Settings> {
     let nodes = nodes(app)?;
-    nodes.set_alerts(body.webhook.as_deref(), body.desktop, body.attacks).await.map_err(refused)?;
+    nodes.set_alerts(&changes).await.map_err(refused)?;
     watch::settings(nodes.home()).map(Json).map_err(refused)
 }
 

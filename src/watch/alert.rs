@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::decide::FAR_CLOCK;
 use crate::parse::clean;
 
 /// Longest text of one message. Discord refuses more than 2000 characters.
@@ -83,6 +84,20 @@ pub enum Alert {
         node: String,
         free: u64,
     },
+    /// Seconds ahead of this computer, or behind it when negative.
+    Clock {
+        node: String,
+        ahead: i64,
+        mesh: bool,
+    },
+    /// Most nodes say the same, so it is this computer.
+    OwnClock {
+        ahead: i64,
+    },
+    NewVersion {
+        version: String,
+        nodes: Vec<String>,
+    },
     /// The event log is there and may not be read.
     Blind {
         node: String,
@@ -117,6 +132,9 @@ impl Alert {
             Self::Burst { .. } => "attack_burst",
             Self::Restarting { .. } => "haldir_restarting",
             Self::DiskLow { .. } => "disk_low",
+            Self::Clock { .. } => "clock_wrong",
+            Self::OwnClock { .. } => "own_clock_wrong",
+            Self::NewVersion { .. } => "new_version",
             Self::Blind { .. } => "log_unreadable",
             Self::BrokenConfig { .. } => "configuration_broken",
             Self::BrokenSettings { .. } => "settings_broken",
@@ -126,7 +144,11 @@ impl Alert {
     /// `None` when it is about more than one.
     pub fn node(&self) -> Option<&str> {
         match self {
-            Self::AllLost { .. } | Self::FoundAgain { .. } | Self::BrokenSettings { .. } => None,
+            Self::AllLost { .. }
+            | Self::FoundAgain { .. }
+            | Self::OwnClock { .. }
+            | Self::NewVersion { .. }
+            | Self::BrokenSettings { .. } => None,
             Self::Lost { node, .. }
             | Self::Back { node, .. }
             | Self::Undelivered { node, .. }
@@ -138,6 +160,7 @@ impl Alert {
             | Self::Burst { node, .. }
             | Self::Restarting { node, .. }
             | Self::DiskLow { node, .. }
+            | Self::Clock { node, .. }
             | Self::Blind { node }
             | Self::BrokenConfig { node, .. } => Some(node),
         }
@@ -251,6 +274,26 @@ impl Alert {
                 "The disk of {node} is nearly full: {} MB left. Without room Haldir records nothing.",
                 free >> 20
             ),
+            Self::Clock { node, ahead, mesh } => format!(
+                "The clock of {node} is {} compared to this computer. Its threats show up at the wrong time.{} `timedatectl` on the node \
+                 says whether something keeps it right.",
+                apart(*ahead),
+                if *mesh && ahead.unsigned_abs() > FAR_CLOCK {
+                    " In the mesh, the others refuse its blocks."
+                } else {
+                    ""
+                }
+            ),
+            Self::OwnClock { ahead } => format!(
+                "The clock of this computer is {} compared to your nodes, so it is most likely the one that is \
+                 wrong. Until it is right, threats show up at the wrong time.",
+                apart(*ahead)
+            ),
+            Self::NewVersion { version, nodes } => format!(
+                "Haldir {version} is out. {} {} an older one. You can update from the dashboard.",
+                list(nodes),
+                if nodes.len() == 1 { "has" } else { "have" }
+            ),
             Self::Blind { node } => format!(
                 "The event log of {node} cannot be read any more. Threats there are stopped as before, but you \
                  do not see them."
@@ -269,6 +312,12 @@ impl Alert {
         };
         clean(text.trim_end(), MAX_TEXT)
     }
+}
+
+/// `2 hours ahead`, `5 minutes behind`.
+fn apart(ahead: i64) -> String {
+    let way = if ahead > 0 { "ahead" } else { "behind" };
+    format!("{} {way}", spell(ahead.unsigned_abs().saturating_mul(1000)))
 }
 
 /// `a, b and c`, shortened when long.

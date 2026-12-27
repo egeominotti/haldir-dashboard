@@ -6,7 +6,7 @@
   import { doing } from '../lib/doing.svelte';
   import { fleet, view } from '../lib/store.svelte';
   import type { Doctor, NodeView } from '../lib/types';
-  import { troubleWord } from '../lib/words';
+  import { troubleWord, twins } from '../lib/words';
   import Deliveries from './Deliveries.svelte';
   import Mark from './Mark.svelte';
   import Report from './Report.svelte';
@@ -24,6 +24,7 @@
   });
   const known = $derived(covers(node, fleet.now));
   const clock = $derived(node.clock_ahead === null ? null : `Its clock is ${span(Math.abs(node.clock_ahead) * 1000)} ${node.clock_ahead > 0 ? 'ahead' : 'behind'}, so its threats show up at the wrong time.`);
+  const others = $derived(twins(node, fleet.nodes));
   // A check says how things were: it goes away when Haldir stops or starts, and after an action.
   const stopped = $derived(node.stopped);
   $effect(() => {
@@ -78,6 +79,7 @@
   {#if node.crashes >= 3}<p class="bad">Haldir ended by itself and was started again {node.crashes} times in the last hour.</p>{/if}
   {#if !node.supported}<p class="bad">This dashboard was made for Haldir 0.3. Some data from {node.version} may be missing.</p>{/if}
   {#if clock}<p class="bad">{clock}</p>{/if}
+  {#if others.length}<p class="bad">It is the same Haldir as {others.join(' and ')}, so its threats count more than once. <button class="word" onclick={() => view.go('setup')}>Keep only one</button></p>{/if}
   {#if node.link === 'live' && !node.live_events}<p class="bad">{node.log_refused ? 'Its event log cannot be read' : 'It keeps no event log'}, so new threats do not appear here.</p>{/if}
 </div>
 <div class="sec">

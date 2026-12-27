@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::alert::{Alert, spell};
 use super::decide::Decider;
+use super::versions::Known;
 use super::webhook::{Outcome, Webhook};
 use crate::config;
 
@@ -68,6 +69,7 @@ pub struct Failed {
 #[serde(default)]
 pub struct Memory {
     pub decider: Decider,
+    pub(super) versions: Known,
     waiting: VecDeque<Message>,
     /// Messages that had to go, which nobody was told yet.
     dropped: u64,

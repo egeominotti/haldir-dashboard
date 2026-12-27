@@ -10,7 +10,7 @@ use serde::Serialize;
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::api::Sources;
-use crate::config::{self, Config, Host, NodeConfig};
+use crate::config::{self, AlertChanges, Config, Host, NodeConfig};
 use crate::setup;
 use crate::source::Source;
 use crate::source::failure::Failure;
@@ -151,14 +151,9 @@ impl Nodes {
     }
 
     /// Changes where alerts go. The background watch notices by itself.
-    pub async fn set_alerts(
-        &self,
-        webhook: Option<&str>,
-        desktop: bool,
-        attacks: Option<bool>,
-    ) -> Result<(), String> {
+    pub async fn set_alerts(&self, changes: &AlertChanges) -> Result<(), String> {
         let _turn = self.writing.lock().await;
-        config::set_alerts(&self.file, webhook, desktop, attacks).map(|_| ())
+        config::set_alerts(&self.file, changes).map(|_| ())
     }
 
     /// What `dashboard.toml` says about each node.

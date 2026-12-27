@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use haldir_dashboard::config::{self, Host, NodeConfig, RemotePath, UnitName, UserName};
+use haldir_dashboard::config::{self, AlertChanges, Host, NodeConfig, RemotePath, UnitName, UserName};
 use haldir_dashboard::setup;
 use tempfile::TempDir;
 
@@ -153,7 +153,7 @@ fn comments_and_line_ends_outlive_every_change() {
         let mut node = NodeConfig::new(host("aurora"));
         node.service = Some(UnitName::parse("other").unwrap());
         config::update(&path, &node).unwrap();
-        config::set_alerts(&path, None, false, None).unwrap();
+        config::set_alerts(&path, &AlertChanges { desktop: Some(false), ..Default::default() }).unwrap();
         let changed = before.replace("\"haldir\"", "\"other\"").replace("= true", "= false");
         assert_eq!(fs::read_to_string(&path).unwrap(), on_disk(&changed));
         config::remove(&path, &host("aurora")).unwrap();
@@ -174,13 +174,21 @@ fn alerts_are_set_without_showing_the_address() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join(".haldir/dashboard.toml");
     let secret = "https://hooks.slack.com/services/T0/B0/hidden";
-    let set = |webhook: Option<&str>, desktop: bool| config::set_alerts(&path, webhook, desktop, None);
+    let set = |webhook: Option<&str>, desktop: bool| {
+        let (webhook, desktop) = (webhook.map(str::to_owned), Some(desktop));
+        config::set_alerts(&path, &AlertChanges { webhook, desktop, ..Default::default() })
+    };
     assert!(set(Some(secret), false).unwrap().alerts.webhook.is_some());
     let kept = set(None, true).unwrap().alerts;
     assert!(kept.webhook.is_some() && kept.desktop);
     let wrong = set(Some("http://example.org/hidden"), true).unwrap_err();
     assert!(wrong.contains("https://") && !wrong.contains("hidden"), "{wrong}");
     assert!(fs::read_to_string(&path).unwrap().contains(secret), "a refused address changes nothing");
+    let versions =
+        |on| config::set_alerts(&path, &AlertChanges { versions: on, ..Default::default() }).unwrap().alerts;
+    assert!(!versions(None).versions && versions(Some(true)).versions, "only for who asks for it");
+    let kept = versions(None);
+    assert!(kept.versions && kept.attacks && kept.desktop && kept.webhook.is_some(), "the rest stays");
     assert!(!set(Some(" "), false).unwrap().alerts.any());
     assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
 }

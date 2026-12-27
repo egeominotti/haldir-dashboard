@@ -572,6 +572,14 @@ impl Source {
         }
     }
 
+    /// The latest release of Haldir.
+    pub async fn newest_version(&self) -> Result<String, String> {
+        match self {
+            Self::Demo(_) => Err("a demo has no other version".into()),
+            Self::Ssh(node) | Self::Local(node) => node.newest_version().await.map_err(Trouble::text),
+        }
+    }
+
     /// The running version and the one an update or a rollback leads to.
     pub(super) async fn other_version(&self, up: bool) -> Result<(String, String), String> {
         match self {

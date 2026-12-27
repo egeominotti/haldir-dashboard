@@ -309,7 +309,9 @@ impl Watcher {
             n.shadow = facts.shadow;
             n.allowlist.clone_from(&facts.allowlist);
             n.service_since = facts.service_since;
+            n.same.clone_from(&facts.same);
             n.dead_letters = facts.dead_letters;
+            n.clock = facts.clock;
             set_clock(n, facts.clock_ahead, now_ms());
             n.broken.clone_from(&facts.broken);
             n.unread = facts.unread;

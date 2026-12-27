@@ -1,5 +1,5 @@
 /** Haldir's identifiers in plain words. An unknown identifier is shown as it is. */
-import type { Layer, Status, Verdict } from './types';
+import type { Layer, NodeView, Status, Verdict } from './types';
 
 const KINDS: Record<string, string> = {
   adaptive_rate_limit: 'Too many requests',
@@ -97,7 +97,7 @@ const TROUBLE: Record<string, string> = {
   haldir_ssh_sessions_shed_total: 'visitors of the fake SSH turned away because it was full',
   haldir_persist_dropped_total: 'events not saved in its database',
   haldir_sentinel_events_dropped_total: 'events the edge sentinel did not take',
-  haldir_ingest_auth_failed_total: 'reports refused because of a wrong secret',
+  haldir_ingest_auth_failed_total: 'reports refused: a wrong secret, or a clock that is wrong by minutes',
   haldir_peer_sync_revoked_rejected_total: 'messages refused from revoked peers',
   haldir_enforcer_deliveries_total: 'attempts to pass on a block that failed',
   haldir_enforcer_releases_total: 'attempts to lift a block elsewhere that failed',
@@ -136,3 +136,6 @@ export function addressIn(text: string): string | null {
   if (/^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(t)) return t.split(/[./]/).slice(0, 4).every((n) => Number(n) < 256) ? t : null;
   return /^[0-9a-f:]+(\/\d{1,3})?$/.test(t) && t.split(':').length > 2 ? t : null;
 }
+
+/** The other names of the same Haldir. Everything it sees is counted once for each. */
+export const twins = (node: NodeView, nodes: NodeView[]) => (node.same ? nodes.filter((n) => n.same === node.same && n.id !== node.id).map((n) => n.id) : []);

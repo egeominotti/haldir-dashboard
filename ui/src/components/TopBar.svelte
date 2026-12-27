@@ -1,6 +1,6 @@
 <script lang="ts">
   import { SCREENS, view, type Screen } from '../lib/store.svelte';
-  import { theme, toggleTheme } from '../lib/theme.svelte';
+  import { changeTheme, nextTheme } from '../lib/theme.svelte';
   let { screen }: { screen: Screen } = $props();
   let nav = $state<HTMLElement>();
   $effect(() => {
@@ -23,7 +23,7 @@
   </nav>
   <div class="end">
     <button aria-label="Search or run" onclick={() => (view.palette = true)}><span>Search or run</span><kbd>{command}</kbd></button>
-    <button onclick={toggleTheme}>{theme.name === 'dark' ? 'Light' : 'Dark'}</button>
+    <button title="Change the colours: dark, light, or as the system" onclick={() => changeTheme(nextTheme())}>{{ dark: 'Dark', light: 'Light', auto: 'Auto' }[nextTheme()]}</button>
   </div>
 </header>
 

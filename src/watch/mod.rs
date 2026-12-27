@@ -2,11 +2,13 @@
 //! It reads nodes the same way the dashboard does and never changes them.
 
 pub mod alert;
+mod clocks;
 pub mod decide;
 mod desktop;
 pub mod intruder;
 pub mod outbox;
 pub mod service;
+mod versions;
 pub mod webhook;
 
 use std::collections::HashMap;
@@ -158,6 +160,7 @@ async fn watch(
         names(&config.alerts)
     ));
     let certificates = Certificates::default();
+    let versions = Mutex::new(memory.versions.clone());
     let ended = Notify::new();
     let mut tick = interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -182,7 +185,9 @@ async fn watch(
             }
             let now = now_ms();
             let days = certificates.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            let mut seen: Vec<Seen> = fleet.watched(now).iter().map(|n| seen(n, &days)).collect();
+            memory.versions.clone_from(&versions.lock().unwrap_or_else(PoisonError::into_inner));
+            let newest = memory.versions.version.as_deref().filter(|_| config.alerts.versions);
+            let mut seen: Vec<Seen> = fleet.watched(now).iter().map(|n| seen(n, &days, newest)).collect();
             if let Some(attacks) = &mut attacks {
                 attacks.look(&fleet, now, &mut seen);
             }
@@ -216,6 +221,7 @@ async fn watch(
         () = ending => {}
         () = look => {}
         () = ask_certificates(&fleet, &sources, &certificates) => {}
+        () = versions::ask(&fleet, &sources, &versions), if config.alerts.versions => {}
     }
     nodes.close().await;
     Ok(())
@@ -227,7 +233,8 @@ fn complain(why: Option<String>) {
     }
 }
 
-fn seen(node: &NodeView, days: &HashMap<String, i64>) -> Seen {
+fn seen(node: &NodeView, days: &HashMap<String, i64>, newest: Option<&str>) -> Seen {
+    let newer = |version: &&str| node.version.as_ref().is_some_and(|now| versions::is_newer(version, now));
     let problem = match node.link {
         Link::Live => None,
         _ if node.stopped => Some(Problem::Stopped),
@@ -245,6 +252,11 @@ fn seen(node: &NodeView, days: &HashMap<String, i64>) -> Seen {
         crashes: node.crashes,
         disk_low: node.disk.filter(|d| d.low).map(|d| d.free),
         log_refused: node.log_refused,
+        clock: node.clock,
+        clock_ahead: node.clock_ahead,
+        same: node.same.clone(),
+        mesh: !node.peers.is_empty(),
+        newer: newest.filter(newer).map(str::to_owned),
         broken: node.broken.clone(),
         ..Seen::default()
     }
@@ -376,6 +388,8 @@ pub struct Settings {
     pub desktop: bool,
     /// Intruders and bursts of attacks are told too.
     pub attacks: bool,
+    /// New versions of Haldir are told too.
+    pub versions: bool,
     /// Why the last message did not arrive, and since when.
     pub failed: Option<outbox::Failed>,
     pub waiting: usize,
@@ -395,6 +409,7 @@ pub fn settings(home: &Path) -> Result<Settings, String> {
     let memory = Memory::load(&home.join(".haldir/alerts.json"));
     Ok(Settings {
         attacks: alerts.attacks,
+        versions: alerts.versions,
         waiting: memory.waiting(),
         failed: memory.failed,
         webhook: alerts.webhook.as_ref().map(|w| service_name(w.service())),

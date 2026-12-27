@@ -35,6 +35,15 @@ impl Watch {
         self.nodes.iter_mut().filter(|n| n.node == name || name == "*").for_each(|n| n.problem = problem);
     }
 
+    fn clock(&mut self, node: usize, ahead: i64) {
+        let node = &mut self.nodes[node];
+        (node.clock, node.clock_ahead) = (Some(ahead), Some(ahead).filter(|ahead| ahead.abs() > 60));
+    }
+
+    fn restart(&mut self) {
+        self.decider = serde_json::from_str(&serde_json::to_string(&self.decider).unwrap()).unwrap();
+    }
+
     fn pass(&mut self, seconds: u64) -> Vec<Alert> {
         let mut out = Vec::new();
         for _ in 0..seconds / 2 {
@@ -451,4 +460,157 @@ fn a_burst_is_measured_against_what_is_usual() {
     (w.nodes[0].hour, w.nodes[0].usual) = (5_000, Some(120));
     let texts = w.texts(MIN);
     assert_eq!(texts, ["a recorded 5000 threats in the last hour. Usually it is about 120."]);
+}
+
+#[test]
+fn a_wrong_clock_is_told_once_it_lasts() {
+    let mut w = Watch::new(&["a", "b"]);
+    w.clock(0, -7200);
+    assert_eq!(w.kinds(2 * MIN), [""; 0], "one odd answer is no news");
+    let texts = w.texts(5 * MIN);
+    assert!(texts.len() == 1 && texts[0].contains("clock of a is 2 hours behind"), "{texts:?}");
+    assert!(!texts[0].contains("mesh"), "{texts:?}");
+    assert_eq!(w.kinds(30 * MIN), [""; 0]);
+    w.clock(0, 0);
+    assert_eq!(w.kinds(61 * MIN), [""; 0]);
+    w.clock(0, 3600);
+    w.nodes[0].mesh = true;
+    let texts = w.texts(5 * MIN);
+    assert!(
+        texts.len() == 1 && texts[0].contains("1 hour ahead") && texts[0].contains("refuse"),
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn when_every_clock_is_wrong_it_is_the_one_here() {
+    let mut w = Watch::new(&["a", "b", "c"]);
+    [3600, 3598, 3601].iter().enumerate().for_each(|(n, ahead)| w.clock(n, *ahead));
+    let texts = w.texts(10 * MIN);
+    assert!(texts.len() == 1 && texts[0].contains("this computer is 1 hour behind"), "{texts:?}");
+    // Two are right again: the third one is wrong by itself.
+    w.clock(0, 0);
+    w.clock(1, 2);
+    assert_eq!(w.kinds(10 * MIN), ["clock_wrong"]);
+
+    // Wrong by different times, each is wrong by itself.
+    let mut w = Watch::new(&["a", "b"]);
+    w.clock(0, 3600);
+    w.clock(1, -3600);
+    assert_eq!(w.kinds(10 * MIN), ["clock_wrong", "clock_wrong"]);
+}
+
+#[test]
+fn a_new_version_is_told_once_for_all_nodes() {
+    let mut w = Watch::new(&["a", "b", "c"]);
+    w.nodes[0].newer = Some("0.3.9".into());
+    w.nodes[2].newer = Some("0.3.9".into());
+    let texts = w.texts(MIN);
+    assert!(texts.len() == 1 && texts[0].starts_with("Haldir 0.3.9 is out. a and c have"), "{texts:?}");
+    // Also after a restart of the program, and while the nodes are updated one by one.
+    w.restart();
+    w.nodes[0].newer = None;
+    assert_eq!(w.kinds(30 * MIN), [""; 0]);
+    w.nodes[2].newer = Some("0.4.0".into());
+    let texts = w.texts(MIN);
+    assert!(texts.len() == 1 && texts[0].contains("0.4.0 is out. c has"), "{texts:?}");
+    // A release that was taken back.
+    w.nodes[2].newer = Some("0.3.9".into());
+    assert_eq!(w.kinds(30 * MIN), [""; 0]);
+}
+
+#[test]
+fn a_new_version_waits_a_little_for_nodes_that_do_not_answer_yet() {
+    let mut w = Watch::new(&["a", "b", "c"]);
+    w.nodes[0].newer = Some("0.3.9".into());
+    w.set("b", Some(Problem::Unreachable));
+    assert_eq!(w.kinds(MIN), [""; 0]);
+    w.set("b", None);
+    w.nodes[1].newer = Some("0.3.9".into());
+    let texts = w.texts(MIN);
+    assert!(texts.len() == 1 && texts[0].contains("a and b have"), "{texts:?}");
+    w.nodes[0].newer = Some("0.4.0".into());
+    w.set("c", Some(Problem::Unreachable));
+    assert_eq!(w.kinds(10 * MIN), ["node_unreachable", "new_version"], "and not for ever");
+}
+
+#[test]
+fn a_clock_put_right_here_is_no_fault_of_a_node() {
+    for names in [&["a"][..], &["a", "b"]] {
+        // It was an hour behind for some seconds, and the nodes were not asked again yet.
+        let mut w = Watch::new(names);
+        (0..names.len()).for_each(|n| w.clock(n, 3600));
+        assert_eq!(w.kinds(20), [""; 0]);
+        w.now += 3_600_000;
+        assert_eq!(w.kinds(MIN), [""; 0]);
+        (0..names.len()).for_each(|n| w.clock(n, 0));
+        assert_eq!(w.kinds(10 * MIN), [""; 0]);
+        // The same before a night asleep.
+        (0..names.len()).for_each(|n| w.clock(n, 3600));
+        w.pass(10);
+        w.now += 8 * 3_600_000;
+        assert_eq!(w.kinds(2), [""; 0]);
+    }
+}
+
+#[test]
+fn a_wrong_clock_here_is_not_blamed_on_who_is_left() {
+    let mut w = Watch::new(&["a", "b", "c"]);
+    // `c` runs on this computer under another name, or on the same hardware.
+    for (n, ahead) in [(0, 3600), (1, 3598), (2, 0)] {
+        w.clock(n, ahead);
+    }
+    assert_eq!(w.kinds(10 * MIN), ["own_clock_wrong"]);
+    w.set("b", Some(Problem::Unreachable));
+    w.set("c", Some(Problem::Unreachable));
+    assert_eq!(w.kinds(10 * MIN).len(), 2, "both are lost, and nothing about clocks");
+    // Nobody answers for hours: that does not say that the clock is right.
+    w.set("*", Some(Problem::Unreachable));
+    w.pass(120 * MIN);
+    w.restart();
+    w.set("*", None);
+    let kinds = w.kinds(30 * MIN);
+    assert!(kinds.iter().all(|kind| !kind.contains("clock")), "{kinds:?}");
+}
+
+#[test]
+fn clocks_are_compared_to_the_second() {
+    // This one is a minute off: only some of the nodes are beyond the limit.
+    let mut w = Watch::new(&["a", "b"]);
+    w.clock(0, 59);
+    w.clock(1, 62);
+    assert_eq!(w.kinds(10 * MIN), ["own_clock_wrong"]);
+    // One of two is a minute off, and the other is right.
+    let mut w = Watch::new(&["a", "b"]);
+    w.clock(1, 62);
+    w.clock(0, 1);
+    assert_eq!(w.kinds(10 * MIN), ["clock_wrong"]);
+}
+
+#[test]
+fn one_server_under_two_names_is_one_witness() {
+    let mut w = Watch::new(&["a", "a2"]);
+    for n in 0..2 {
+        w.clock(n, 3600);
+        w.nodes[n].same = Some("5f".into());
+    }
+    assert_eq!(w.kinds(10 * MIN), ["clock_wrong", "clock_wrong"]);
+}
+
+#[test]
+fn a_clock_that_goes_further_away_is_told_again() {
+    let mut w = Watch::new(&["a"]);
+    w.nodes[0].mesh = true;
+    w.clock(0, 61);
+    assert_eq!(w.kinds(10 * MIN), ["clock_wrong"]);
+    w.clock(0, 290);
+    assert_eq!(w.kinds(10 * MIN), [""; 0]);
+    w.clock(0, 1980);
+    let texts = w.texts(10 * MIN);
+    assert!(
+        texts.len() == 1 && texts[0].contains("33 minutes ahead") && texts[0].contains("refuse"),
+        "{texts:?}"
+    );
+    w.clock(0, 90_000);
+    assert_eq!(w.kinds(10 * MIN), [""; 0]);
 }
