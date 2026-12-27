@@ -5,7 +5,7 @@ import { steps, walk } from '../src/lib/story';
 import type { ThreatEvent } from '../src/lib/types';
 
 const event = (id: number, ts: number, kind = 'route', node = 'aurora'): ThreatEvent => ({
-  id, ts, node, kind, verdict: 'trapped', ip: '203.0.113.1', actor: '203.0.113.1', class: 'ai_agent', layer: 'canary', path: null, offense: 1, canary: null,
+  id, ts, node, kind, verdict: 'trapped', ip: '203.0.113.1', actor: '203.0.113.1', class: 'ai_agent', layer: 'canary', path: null, offense: 1, canary: null, count: 1, method: null, clue: null,
 });
 
 describe('spiral', () => {

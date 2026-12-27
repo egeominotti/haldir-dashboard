@@ -1,9 +1,9 @@
 //! An address or a network, in the one form Haldir uses for it.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -16,9 +16,11 @@ impl Target {
         let net = match text.parse::<IpAddr>() {
             // `::ffff:192.0.2.1` is the same visitor as `192.0.2.1`.
             Ok(ip) => IpNet::from(ip.to_canonical()),
-            Err(_) => text
-                .parse::<IpNet>()
-                .map_err(|_| "Write an address like 192.0.2.1 or a network like 192.0.2.0/24.".to_owned())?,
+            Err(_) => {
+                let net = text.parse::<IpNet>();
+                net.map_err(|_| "Write an address like 192.0.2.1 or a network like 192.0.2.0/24.".to_owned())
+                    .and_then(unmapped)?
+            }
         };
         Ok(Self(net.trunc()))
     }
@@ -60,6 +62,22 @@ impl Target {
     }
 }
 
+/// `::ffff:192.0.2.0/120` is `192.0.2.0/24` in other clothes. Haldir takes it for that, so every
+/// check has to look at it that way too.
+fn unmapped(net: IpNet) -> Result<IpNet, String> {
+    let IpNet::V6(six) = net else { return Ok(net) };
+    let whole = Ipv6Net::new_assert(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96);
+    match six.trunc().addr().to_ipv4_mapped() {
+        Some(ip) if six.prefix_len() >= 96 => {
+            Ipv4Net::new(ip, six.prefix_len() - 96).map(IpNet::V4).map_err(|err| err.to_string())
+        }
+        _ if six.contains(&whole) => {
+            Err("This network holds every IPv4 address too. Choose a smaller one.".into())
+        }
+        _ => Ok(net),
+    }
+}
+
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.single() {
@@ -95,6 +113,12 @@ mod tests {
         assert_eq!(text("::ffff:192.0.2.1").as_deref(), Ok("192.0.2.1"));
         assert_eq!(text("192.0.2.77/24").as_deref(), Ok("192.0.2.0/24"));
         assert_eq!(text("2001:DB8::1").as_deref(), Ok("2001:db8::1"));
+        // The same network in IPv6 clothes, and one that would hide all of IPv4.
+        assert_eq!(text("::ffff:192.0.2.0/120").as_deref(), Ok("192.0.2.0/24"));
+        assert_eq!(text("::ffff:192.0.2.1/128").as_deref(), Ok("192.0.2.1"));
+        assert_eq!(text("::ffff:0:0/96").as_deref(), Ok("0.0.0.0/0"));
+        assert!(text("::/0").is_err() && text("::ffff:0:0/90").is_err());
+        assert_eq!(text("2001:db8::/32").as_deref(), Ok("2001:db8::/32"));
         for bad in ["", "example.com", "192.0.2.1; reboot", "192.0.2.1/33", "--config", "1.2.3"] {
             assert!(text(bad).is_err(), "{bad}");
         }

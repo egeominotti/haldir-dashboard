@@ -8,7 +8,7 @@
   import { clock, count, HOUR, list, plural, spell } from '../lib/format';
   import type { Point } from '../lib/iso';
   import { live } from '../lib/load.svelte';
-  import { aligned, isCovered, sum } from '../lib/series';
+  import { aligned, blind, isCovered, sum } from '../lib/series';
   import { ground, inside, outline } from '../lib/skyline';
   import { fleet, view } from '../lib/store.svelte';
   import { calm, inks } from '../lib/theme.svelte';
@@ -17,7 +17,7 @@
   const BUCKETS = { 1: 60, 6: 36, 24: 48 } as const;
   const TICKS = { 1: 10, 6: 6, 24: 6 } as const;
   // Towers need width: a phone starts from the flat grid.
-  let shown = $state<'towers' | 'flat' | 'table'>(matchMedia('(max-width: 700px)').matches ? 'flat' : 'towers');
+  let shown = $state<'towers' | 'flat' | 'table'>(matchMedia('(max-width: 700px)').matches || fleet.nodes.length > 16 ? 'flat' : 'towers');
   let canvas = $state<HTMLCanvasElement>();
   let width = $state(0);
   let cell = $state<[number, number] | null>(null);
@@ -48,10 +48,12 @@
   const finding = $derived.by(() => {
     if (!series) return 'Loading';
     const total = rows.reduce((s, r) => s + r.total, 0);
-    if (!total) return `Nothing happened in the last ${spell(view.hours * HOUR)}.`;
-    const blind = rows.filter((r) => Array.from({ length: width_ }, (_, t) => t).some((t) => !isCovered(r.n, series, t))).map((r) => r.id);
+    const { none, part } = blind(series, series.from, series.to);
+    if (none.length === rows.length) return 'Nothing is known about this time: no node has a log that goes back to it.';
+    const holes = [...none, ...part];
+    if (!total) return `Nothing suspicious in what is known of the last ${spell(view.hours * HOUR)}.${holes.length ? ` Hatched cells have no data (${list(holes)}).` : ''}`;
     return `${plural(total, 'threat')} in the last ${spell(view.hours * HOUR)}. The peak was on ${rows[peak.r]?.id}: ${count(peak.v)} in ${spell(series.bucket_ms)} from ${clock(start(peak.t), false)}.`
-      + (blind.length ? ` Hatched cells have no data (${list(blind)}).` : '');
+      + (holes.length ? ` Hatched cells have no data (${list(holes)}).` : '');
   });
 
   const fold = new Tween(untrack(() => (shown === 'towers' ? 1 : 0)), { easing: cubicInOut });

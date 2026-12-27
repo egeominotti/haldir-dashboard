@@ -1,5 +1,6 @@
 //! Types shared with the browser. `ui/src/lib/types.ts` mirrors this file.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,11 @@ pub struct ThreatEvent {
     pub path: Option<Arc<str>>,
     pub offense: Option<u32>,
     pub canary: Option<Arc<str>>,
+    /// Requests behind it: Haldir writes one line for a burst it only watches.
+    pub count: u32,
+    pub method: Option<Arc<str>>,
+    /// What gave it away: the pattern found, or the kind of secret that leaked.
+    pub clue: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -73,13 +79,14 @@ pub struct Counts {
 }
 
 impl Counts {
-    pub const fn add(&mut self, verdict: Verdict) {
-        match verdict {
-            Verdict::Allowed => {}
-            Verdict::Seen => self.seen += 1,
-            Verdict::Trapped => self.trapped += 1,
-            Verdict::Dropped => self.dropped += 1,
-        }
+    pub const fn add(&mut self, verdict: Verdict, count: u32) {
+        let total = match verdict {
+            Verdict::Allowed => return,
+            Verdict::Seen => &mut self.seen,
+            Verdict::Trapped => &mut self.trapped,
+            Verdict::Dropped => &mut self.dropped,
+        };
+        *total = total.saturating_add(count);
     }
 }
 
@@ -101,14 +108,44 @@ pub struct NodeView {
     pub dead_letters: Option<u64>,
     pub bans: Option<usize>,
     pub allowed_total: Option<u64>,
+    pub refused_total: Option<u64>,
+    /// Counters of Haldir that should be zero and are not.
+    pub trouble: BTreeMap<&'static str, u64>,
     pub maze_pages: Option<u64>,
     pub live_events: bool,
+    /// Its event log is there and may not be read.
+    pub log_refused: bool,
+    /// Since when, if it could be read before.
+    #[serde(skip)]
+    pub blind_since: Option<u64>,
     /// Start of the event history read from this node.
     pub history_from: Option<u64>,
+    /// Seconds its clock is ahead of this computer, when it is enough to matter. Negative when behind.
+    pub clock_ahead: Option<i64>,
+    /// The same, however little it is.
+    #[serde(skip)]
+    pub clock: Option<i64>,
+    /// Two nodes with the same one are the same Haldir, under two names.
+    pub same: Option<String>,
     pub peers: Vec<String>,
     /// Networks it never stops.
     pub allowlist: Vec<String>,
     pub hour: Counts,
+    /// Where its configuration has a mistake, such as `line 12`. Haldir goes on with the previous one.
+    pub broken: Option<String>,
+    /// Its configuration changed, and it still works with the previous one.
+    pub unread: bool,
+    /// Room left where its audit log is.
+    pub disk: Option<Disk>,
+    /// Times Haldir ended by itself and was started again, in the last hour.
+    pub crashes: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Disk {
+    /// In bytes.
+    pub free: u64,
+    pub low: bool,
 }
 
 impl NodeView {
@@ -128,12 +165,23 @@ impl NodeView {
             dead_letters: None,
             bans: None,
             allowed_total: None,
+            refused_total: None,
+            trouble: BTreeMap::new(),
             maze_pages: None,
             live_events: false,
+            log_refused: false,
+            blind_since: None,
             history_from: None,
+            clock_ahead: None,
+            clock: None,
+            same: None,
             peers: Vec::new(),
             allowlist: Vec::new(),
             hour: Counts::default(),
+            broken: None,
+            unread: false,
+            disk: None,
+            crashes: 0,
         }
     }
 }

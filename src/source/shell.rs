@@ -20,6 +20,10 @@ pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// `limited <seconds> <command>`: a program that hangs ends too, where the server has `timeout`.
+pub const LIMITED: &str =
+    "limited() { if command -v timeout >/dev/null; then timeout \"$@\"; else shift; \"$@\"; fi; }\n";
+
 /// How to become the user that runs Haldir. Opening its database as another user could leave
 /// files that Haldir cannot open.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,14 +55,26 @@ pub enum Shell {
 pub struct Output {
     /// False when not even the script could start.
     pub started: bool,
+    /// It did not start, and nobody on the node said so: `ssh` itself ended.
+    pub lost: bool,
+    /// Printed by the login itself, before the script.
+    before: String,
     pub text: String,
     pub error: String,
 }
 
 impl Output {
-    /// The last line of what went wrong, which is where programs say why.
+    /// The last line of what went wrong, which is where programs say why. `sudo` says it first, and
+    /// a login that is not for people says it as if nothing were wrong.
     pub fn reason(&self) -> &str {
-        self.error.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("it printed nothing")
+        fn last(text: &str) -> Option<&str> {
+            text.lines().rev().map(str::trim).find(|l| !l.is_empty())
+        }
+        // It says this about its own server at every command, and goes on.
+        let noise = |l: &&str| l.contains("unable to resolve host");
+        let sudo = self.error.lines().map(str::trim).find(|l| l.starts_with("sudo: ") && !noise(l));
+        let before = || if self.started { None } else { last(&self.before) };
+        sudo.or_else(|| last(&self.error)).or_else(before).unwrap_or("it printed nothing")
     }
 }
 
@@ -93,12 +109,27 @@ impl Shell {
                 let _ = stdin.write_all(script.as_bytes()).await;
             }
         };
-        let work = async { tokio::join!(feed, collect(stdout, MAX_OUTPUT), collect(stderr, MAX_ERROR)) };
-        let ((), out, error) =
+        let work = async {
+            let ((), out, error) =
+                tokio::join!(feed, collect(stdout, MAX_OUTPUT), collect(stderr, MAX_ERROR));
+            let start = out.find(START).map(|at| at + START.len() + 1);
+            // The words of a refusal differ from server to server. The number does not: `ssh` keeps
+            // 255 for itself, and what a command said always comes before its number.
+            let lost = start.is_none() && matches!(self, Self::Ssh(_)) && {
+                let code = child.wait().await.ok().and_then(|status| status.code());
+                code.is_none_or(|code| code == 255)
+            };
+            (out, error, start, lost)
+        };
+        let (out, error, start, lost) =
             tokio::time::timeout(limit, work).await.map_err(|_| "a command took too long".to_owned())?;
-        let start = out.find(START).map(|at| at + START.len() + 1);
         Ok(Output {
             started: start.is_some(),
+            lost,
+            before: out
+                .get(..start.map_or(out.len(), |at| at - START.len() - 1))
+                .unwrap_or_default()
+                .to_owned(),
             text: start.and_then(|at| out.get(at..)).unwrap_or_default().to_owned(),
             error,
         })

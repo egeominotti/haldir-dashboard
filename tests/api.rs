@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -81,6 +82,9 @@ fn event(ts: u64, actor: &str) -> ThreatEvent {
         path: None,
         offense: None,
         canary: None,
+        count: 1,
+        method: None,
+        clue: None,
     }
 }
 
@@ -258,10 +262,12 @@ fn memory_is_bounded_and_keeps_the_newest() {
     let fleet = Fleet::new(false);
     fleet.add_node("aurora");
     fleet.load_history("aurora", Some(0), (0..60_000).map(|i| event(i, "203.0.113.1")).collect());
-    assert_eq!(fleet.event_count(), MAX_EVENTS);
+    let kept = fleet.event_count();
+    assert!((MAX_EVENTS - MAX_EVENTS / 20..=MAX_EVENTS).contains(&kept), "{kept}");
     let snapshot = fleet.snapshot();
     assert_eq!(snapshot.events[0].ts, 59_999);
-    assert_eq!(snapshot.nodes[0].history_from, Some(10_000), "dropped events are no longer covered");
+    let from = Some(60_000 - kept as u64);
+    assert_eq!(snapshot.nodes[0].history_from, from, "dropped events are no longer covered");
 }
 
 #[test]
@@ -315,6 +321,32 @@ async fn setup_refuses_bad_hosts_and_never_touches_a_file_it_cannot_read() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], json!(config::load(&toml).unwrap_err()));
     assert_eq!(std::fs::read_to_string(&toml).unwrap(), "[[nodes]\n");
+    // The page must not take it for an empty list.
+    let (_, setup) = get(&router, "/api/setup/hosts", &cookie).await;
+    assert_eq!((&setup["problem"], &setup["nodes"]), (&body["error"], &json!([])));
+    std::fs::write(&toml, "[[nodes]]\nhost = \"aurora\"\n").unwrap();
+    let (_, setup) = get(&router, "/api/setup/hosts", &cookie).await;
+    assert_eq!((&setup["problem"], &setup["nodes"][0]["host"]), (&Value::Null, &json!("aurora")));
+}
+
+/// Without it a page could not tell a fleet where nothing happens from a program that hangs.
+#[tokio::test]
+async fn a_quiet_stream_still_gives_signs_of_life() {
+    let app = app();
+    let (router, cookie) = (router(app.clone()), cookie(&app));
+    let (cookie, token) = cookie.split_once('|').unwrap();
+    let request = Request::get("/api/stream").header("host", HOST).header("cookie", cookie);
+    let request = request.header("x-haldir-token", token).body(Body::empty()).unwrap();
+    let mut body = router.oneshot(request).await.unwrap().into_body();
+    let mut next = async || {
+        let frame = tokio::time::timeout(Duration::from_secs(8), body.frame()).await.expect("silence");
+        String::from_utf8(frame.unwrap().unwrap().into_data().unwrap().to_vec()).unwrap()
+    };
+    assert!(next().await.starts_with("event: snapshot\n"));
+    assert!(next().await.starts_with("event: beat\n"));
+    app.fleet.update_node("delta", |n| n.crashes = 1);
+    app.fleet.publish_nodes();
+    assert!(next().await.starts_with("event: nodes\n"));
 }
 
 #[tokio::test]
@@ -331,4 +363,73 @@ async fn a_cookie_seen_on_another_port_opens_nothing() {
     assert_eq!(status(&format!("/api/stream?token={token}"), "").await, StatusCode::UNAUTHORIZED);
     assert_eq!(status(&format!("/api/bans?token={token}"), cookie).await, StatusCode::UNAUTHORIZED);
     assert_eq!(status(&format!("/api/stream?token={token}"), cookie).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_form_changes_the_text_and_leaves_the_rest() {
+    let app = app();
+    let cookie = cookie(&app);
+    let router = router(app);
+    let (_, all) = get(&router, "/api/settings", &cookie).await;
+    assert!(all.as_array().unwrap().iter().any(|s| s["name"] == "waf.rate_limit_rpm"));
+    let (_, file) = get(&router, "/api/nodes/delta/config", &cookie).await;
+    assert!(file["base"].is_string() && file["values"].is_object());
+
+    let text = "# mine\n[waf]\nrate_limit_rpm = 60 # slow\n";
+    let changes = json!({"waf.rate_limit_rpm": 90});
+    let body = json!({"text": text, "changes": changes});
+    let (status, new) = post(&router, "/api/config/edit", &cookie, body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(new["text"], text.replace("60", "90"));
+    assert_eq!(new["values"]["waf.rate_limit_rpm"], 90);
+    // A file with a mistake comes back as it is, with the reason.
+    let (_, broken) = post(&router, "/api/config/edit", &cookie, json!({"text": "[waf\n"})).await;
+    assert!(broken["values"].is_null() && broken["problem"].is_string());
+}
+
+#[tokio::test]
+async fn threats_are_exported_as_a_sheet_and_as_json() {
+    let app = app();
+    let cookie = cookie(&app);
+    let router = router(app);
+    let from = now_ms() - 3_600_000;
+    let (pass, token) = cookie.split_once('|').unwrap();
+    let ask = |format: &str| {
+        Request::get(format!("/api/events/export?format={format}&from={from}&verdict=trapped"))
+            .header("host", HOST)
+            .header("cookie", pass)
+            .header("x-haldir-token", token)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = router.clone().oneshot(ask("csv")).await.unwrap();
+    assert!(response.headers()["content-type"].to_str().unwrap().starts_with("text/csv"));
+    let text = String::from_utf8(response.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let (status, list) = read(&router, ask("json")).await;
+    assert_eq!(status, StatusCode::OK);
+    let list = list.as_array().unwrap();
+    assert!(!list.is_empty() && list.iter().all(|e| e["verdict"] == "trapped"));
+    assert_eq!(text.lines().count(), list.len() + 1);
+}
+
+#[tokio::test]
+async fn texts_and_questions_about_a_node_need_that_node() {
+    let app = app();
+    let cookie = cookie(&app);
+    let router = router(app);
+    for path in ["report?hours=24", "bait?site=nginx", "kernel-policy", "deliveries", "config", "doctor"] {
+        let (status, body) = get(&router, &format!("/api/nodes/nobody/{path}"), &cookie).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(body["error"].is_string());
+    }
+    let (status, _) = get(&router, "/api/nodes/delta/bait?site=nginx", &cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    for wrong in ["bait?site=x;id", "report?hours=999999999"] {
+        let (status, _) = get(&router, &format!("/api/nodes/delta/{wrong}"), &cookie).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong}");
+    }
+    // A demo has no file of nodes: nothing to connect again, no mesh to start.
+    let (status, _) = post(&router, "/api/nodes/delta/connect", &cookie, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(get(&router, "/api/mesh/start", &cookie).await.0, StatusCode::OK);
 }

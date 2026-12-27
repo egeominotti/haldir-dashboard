@@ -43,6 +43,8 @@ pub enum Outcome {
     Refused(String),
 }
 
+const LOCAL: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
+
 impl Webhook {
     /// Why the address cannot be used, without repeating it.
     pub fn check(&self) -> Result<(), String> {
@@ -58,10 +60,9 @@ impl Webhook {
             return wrong("has no host");
         }
         // Without encryption only a program on this computer may receive it.
-        let local = ["127.0.0.1", "localhost", "[::1]"];
         match scheme {
             "https" => Ok(()),
-            "http" if !self.authority().contains('@') && local.contains(&self.host()) => Ok(()),
+            "http" if !self.authority().contains('@') && LOCAL.contains(&self.host()) => Ok(()),
             _ => wrong("must start with https://"),
         }
     }
@@ -165,6 +166,10 @@ impl Webhook {
         }
         if let Some((user, _)) = self.authority().rsplit_once('@') {
             out = out.replace(user, "(hidden)");
+        }
+        // The name of a well known service says nothing. Another one can be somebody's own server.
+        if self.service() == Service::Other && !LOCAL.contains(&self.host()) {
+            out = out.replace(self.host(), "(its host)");
         }
         clean(&out, 200)
     }

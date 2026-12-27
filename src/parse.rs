@@ -1,17 +1,19 @@
 //! Turns what a Haldir node prints into model types. Everything here is attacker-influenced text.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
 use serde::Deserialize;
 
+use crate::kernel::{place, trip};
 use crate::model::{Ban, Layer, ThreatEvent, Verdict};
 
 const MAX_TEXT: usize = 512;
 
 /// Fields of an `audit.jsonl` line used here. Unknown fields are ignored on purpose:
 /// later Haldir versions add some.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct AuditLine<'a> {
     #[serde(borrow)]
     timestamp: std::borrow::Cow<'a, str>,
@@ -32,6 +34,11 @@ struct AuditLine<'a> {
     route: Option<String>,
     waf_kind: Option<String>,
     waf_mode: Option<String>,
+    waf_count: Option<u32>,
+    waf_fingerprint: Option<String>,
+    dlp_mode: Option<String>,
+    leak_kind: Option<String>,
+    method: Option<String>,
     service: Option<String>,
     detail: Option<String>,
     signal: Option<String>,
@@ -47,12 +54,7 @@ pub fn audit_line(node: &str, line: &str) -> Option<ThreatEvent> {
     let (verdict, layer, kind) = match (l.event_kind.as_deref(), l.event.as_deref()) {
         (Some("security_audit"), _) => security_audit(&l)?,
         (_, Some("waf_detection")) => {
-            let verdict = match l.waf_mode.as_deref() {
-                Some("block") => Verdict::Dropped,
-                Some("detect") => Verdict::Seen,
-                _ => Verdict::Trapped,
-            };
-            (verdict, Layer::Waf, l.waf_kind.as_deref().unwrap_or("waf_detection"))
+            (by_mode(l.waf_mode.as_deref()), Layer::Waf, l.waf_kind.as_deref().unwrap_or("waf_detection"))
         }
         (_, Some("internal_api_decoy" | "wp_users_decoy")) => {
             (Verdict::Trapped, Layer::ApiDecoy, l.event.as_deref()?)
@@ -63,7 +65,10 @@ pub fn audit_line(node: &str, line: &str) -> Option<ThreatEvent> {
         (_, Some("decoy_service_interaction")) => {
             (Verdict::Trapped, Layer::DecoyService, l.service.as_deref().unwrap_or("decoy_service"))
         }
-        (_, Some("response_dlp_triggered")) => (Verdict::Dropped, Layer::Waf, "response_leak"),
+        // Without a mode it is an older Haldir, which only knew how to stop the answer.
+        (_, Some("response_dlp_triggered")) => {
+            (by_mode(l.dlp_mode.as_deref().or(Some("block"))), Layer::Waf, "response_leak")
+        }
         _ => return None,
     };
     let verdict = if l.shadow_mode && verdict.is_threat() { Verdict::Seen } else { verdict };
@@ -96,7 +101,110 @@ pub fn audit_line(node: &str, line: &str) -> Option<ThreatEvent> {
             .map(|p| Arc::from(clean(p, MAX_TEXT))),
         offense: l.offense_count,
         canary: l.canary_id.as_deref().map(|c| Arc::from(clean(c, 32))),
+        count: l.waf_count.unwrap_or(1).max(1),
+        method: l.method.as_deref().map(|m| Arc::from(clean(m, 16))),
+        clue: l.leak_kind.as_deref().or(l.waf_fingerprint.as_deref()).map(|c| Arc::from(clean(c, 64))),
     })
+}
+
+/// What `haldir report --format json` tells of single events.
+pub fn report(node: &str, text: &str) -> Vec<ThreatEvent> {
+    told(node, text).events
+}
+
+/// A report has the newest rows, up to a number that who asks for it chooses.
+#[derive(Default)]
+pub struct Report {
+    pub events: Vec<ThreatEvent>,
+    /// All of them, also those that are no threat.
+    pub rows: usize,
+    /// Time of the oldest row.
+    pub start: Option<u64>,
+}
+
+pub fn told(node: &str, text: &str) -> Report {
+    #[derive(Deserialize)]
+    struct Whole {
+        timelines: Vec<Timeline>,
+    }
+    #[derive(Deserialize)]
+    struct Timeline {
+        actor: String,
+        actor_class: Option<String>,
+        steps: Vec<Told>,
+    }
+    #[derive(Deserialize)]
+    struct Told {
+        timestamp_ms: u64,
+        decision: String,
+        containment: String,
+        canary_kind: Option<String>,
+        reason: String,
+        #[serde(default)]
+        shadow_mode: bool,
+    }
+    let node: Arc<str> = Arc::from(node);
+    let Ok(whole) = serde_json::from_str::<Whole>(text) else { return Report::default() };
+    let mut report = Report::default();
+    for Timeline { actor, actor_class, steps } in whole.timelines {
+        let ip = actor.parse::<IpAddr>().ok().map(|ip| Arc::<str>::from(ip.to_canonical().to_string()));
+        let actor =
+            ip.clone().unwrap_or_else(|| Arc::from(place(&actor).unwrap_or_else(|| clean(&actor, 128))));
+        let class: Arc<str> = Arc::from(clean(actor_class.as_deref().unwrap_or("unknown"), 32));
+        for told in steps {
+            report.rows += 1;
+            report.start = Some(report.start.map_or(told.timestamp_ms, |start| start.min(told.timestamp_ms)));
+            let line = AuditLine {
+                decision: Some(told.decision),
+                canary_kind: told.canary_kind,
+                reason: Some(told.reason),
+                ..AuditLine::default()
+            };
+            let Some((verdict, layer, kind)) = security_audit(&line) else { continue };
+            let verdict = match (verdict, told.containment.as_str()) {
+                (Verdict::Allowed, _) => continue,
+                _ if told.shadow_mode => Verdict::Seen,
+                (_, "blocked") => Verdict::Dropped,
+                (_, "monitored" | "pass_through") => Verdict::Seen,
+                _ => Verdict::Trapped,
+            };
+            let trip = (layer == Layer::Kernel).then(|| trip(line.reason.as_deref().unwrap_or_default()));
+            let verdict = match trip.as_ref().and_then(|t| t.ended) {
+                Some(true) => Verdict::Dropped,
+                Some(false) => Verdict::Seen,
+                None => verdict,
+            };
+            let (what, rule, times) = trip.map_or((None, None, 1), |t| (t.what, t.rule, t.times));
+            report.events.push(ThreatEvent {
+                id: 0,
+                ts: told.timestamp_ms,
+                node: Arc::clone(&node),
+                verdict,
+                ip: ip.clone(),
+                actor: Arc::clone(&actor),
+                class: Arc::clone(&class),
+                layer,
+                kind: Arc::from(clean(kind, 64)),
+                path: what.map(Arc::from),
+                offense: None,
+                canary: None,
+                // A person decided it: nobody was attacking at that moment.
+                count: if layer == Layer::Operator { 0 } else { times },
+                method: None,
+                clue: rule.map(Arc::from),
+            });
+        }
+    }
+    report
+}
+
+/// How a part of Haldir with a mode of its own ends a request.
+fn by_mode(mode: Option<&str>) -> Verdict {
+    match mode {
+        Some("block") => Verdict::Dropped,
+        Some("detect") => Verdict::Seen,
+        _ => Verdict::Trapped,
+    }
 }
 
 fn security_audit<'a>(l: &'a AuditLine<'_>) -> Option<(Verdict, Layer, &'a str)> {
@@ -121,7 +229,7 @@ fn security_audit<'a>(l: &'a AuditLine<'_>) -> Option<(Verdict, Layer, &'a str)>
     let has = |needle: &str| reason.contains(needle);
     // Same precedence as Haldir's own correlator.
     let (layer, kind) = if has("tetragon") || has("kernel") || has("kprobe") {
-        (Layer::Kernel, named)
+        (Layer::Kernel, trip(reason).kind)
     } else if prefix.starts_with("peer_") || decision.starts_with("peer_") {
         (Layer::Peer, prefix)
     } else if prefix == "operator_ban_cidr" {
@@ -132,7 +240,9 @@ fn security_audit<'a>(l: &'a AuditLine<'_>) -> Option<(Verdict, Layer, &'a str)>
             "internal_api" => (Layer::ApiDecoy, named),
             "edge_sentinel" => (Layer::Sentinel, "behaviour"),
             "exploit_trap" => (Layer::Exploit, named),
-            "zero_rule_waf" | "waf_detection" | "waf_alert" => {
+            // `waf_alert:<product>:<category>:...`: the product is not what happened.
+            "waf_alert" => (Layer::Waf, rest.split(':').nth(1).filter(|k| !k.is_empty()).unwrap_or(prefix)),
+            "zero_rule_waf" | "waf_detection" => {
                 (Layer::Waf, rest.split(':').next().filter(|k| !k.is_empty()).unwrap_or(prefix))
             }
             "response_dlp" => (Layer::Waf, "response_leak"),
@@ -150,6 +260,8 @@ pub fn clean(text: &str, max: usize) -> String {
     let hidden = |c: char| {
         c.is_control()
             || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+            // Soft hyphen, Arabic letter mark and tags.
+            || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{E0000}'..='\u{E007F}')
     };
     let mut out: String = text.chars().filter(|c| !hidden(*c)).take(max).collect();
     if text.chars().count() > max {
@@ -179,17 +291,70 @@ pub fn rfc3339_ms(text: &str) -> Option<u64> {
     u64::try_from(((days * 24 + h) * 60 + min) * 60_000 + s * 1000 + ms).ok()
 }
 
+/// The way back, in whole milliseconds.
+pub fn rfc3339(ms: u64) -> String {
+    let (days, rest) = ((ms / 86_400_000).cast_signed(), ms % 86_400_000);
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (h, min, s) = (rest / 3_600_000, rest / 60_000 % 60, rest / 1000 % 60);
+    format!("{y:04}-{m:02}-{day:02}T{h:02}:{min:02}:{s:02}.{:03}Z", rest % 1000)
+}
+
+/// Web addresses can hold a password or be one: whoever has a webhook can write to it.
+pub fn without_addresses(text: &str) -> String {
+    let hide = |word: &str| match word.find("://") {
+        Some(at) => {
+            let start = word[..at].trim_end_matches(|c: char| c.is_ascii_alphanumeric()).len();
+            let end =
+                word[at + 3..].find(['/', '?', '#', ')', '`', '"', '\'']).map_or(word.len(), |i| at + 3 + i);
+            let host = word[at + 3..end].rsplit('@').next().unwrap_or_default();
+            format!("{}{host}", &word[..start])
+        }
+        None => word.to_owned(),
+    };
+    text.split(' ').map(hide).collect::<Vec<_>>().join(" ")
+}
+
 /// The few metrics the interface needs. Absent counters stay `None`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Metrics {
     pub allowed_total: Option<u64>,
+    /// Answers of `no` to a proxy, sent to the tarpit or turned away.
+    pub refused_total: Option<u64>,
+    /// Counters that should stay at zero, by the name Haldir gives them.
+    pub trouble: BTreeMap<&'static str, u64>,
     pub landlock: Option<bool>,
     pub dead_letters: Option<u64>,
     /// Pages of the maze served to trapped visitors. Haldir counts them without saying to whom.
     pub maze_pages: Option<u64>,
     pub reloads: Option<u64>,
     pub reloads_refused: Option<u64>,
+    /// What Haldir heard from Tetragon.
+    pub kernel: Option<u64>,
+    pub trips: Option<u64>,
 }
+
+/// Work that Haldir gave up on: requests let through without a look, or things it could not do.
+const TROUBLE: [&str; 13] = [
+    "haldir_inline_fail_open_total",
+    "haldir_inline_shed_total",
+    "haldir_inline_shed_per_ip_total",
+    "haldir_http_connections_shed_total",
+    "haldir_http_connections_shed_per_ip_total",
+    "haldir_tarpit_shed_total",
+    "haldir_ssh_sessions_shed_total",
+    "haldir_persist_dropped_total",
+    "haldir_sentinel_events_dropped_total",
+    "haldir_ingest_auth_failed_total",
+    "haldir_peer_sync_revoked_rejected_total",
+    "haldir_enforcer_deliveries_total",
+    "haldir_enforcer_releases_total",
+];
 
 pub fn metrics(text: &str) -> Metrics {
     let mut m = Metrics::default();
@@ -204,14 +369,26 @@ pub fn metrics(text: &str) -> Metrics {
             continue;
         }
         let count = value as u64;
+        let base = name.split('{').next().unwrap_or(name);
+        // Deliveries count what went well too.
+        let failed = !base.starts_with("haldir_enforcer_") || name.contains("status=\"error\"");
+        if let Some(known) = TROUBLE.iter().find(|n| **n == base).filter(|_| count > 0 && failed) {
+            *m.trouble.entry(known).or_insert(0) += count;
+        }
         if name.starts_with("haldir_check_decisions_total{") && name.contains("decision=\"allow\"") {
             *m.allowed_total.get_or_insert(0) += count;
+        } else if base == "haldir_check_decisions_total" {
+            *m.refused_total.get_or_insert(0) += count;
         } else if name == "haldir_landlock_enforced" {
             m.landlock = Some(value > 0.0);
         } else if name == "haldir_config_reloads_total" {
             m.reloads = Some(count);
         } else if name == "haldir_config_reload_failed_total" {
             m.reloads_refused = Some(count);
+        } else if name == "haldir_tetragon_trips_total" {
+            m.trips = Some(count);
+        } else if base == "haldir_tetragon_events_total" {
+            *m.kernel.get_or_insert(0) += count;
         } else if name.starts_with("haldir_tarpit_sink_steps_total") {
             *m.maze_pages.get_or_insert(0) += count;
         } else if name.starts_with("haldir_outbox_dead_letter_total") {
@@ -245,7 +422,7 @@ pub fn bans(node: &str, text: &str) -> Result<Vec<Ban>, serde_json::Error> {
         Ban {
             node: Arc::clone(&node),
             kind: clean(&e.kind, 32),
-            target: clean(target, 256),
+            target: place(target).filter(|_| e.kind == "workload").unwrap_or_else(|| clean(target, 256)),
             session,
             verdict: if e.verdict == "tarpit" { Verdict::Trapped } else { Verdict::Dropped },
             expires: (e.expires_at_ms > 0).then_some(e.expires_at_ms),

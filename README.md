@@ -8,7 +8,7 @@ It is one program that runs on your own computer, macOS or Linux. It reaches you
 
 ## Status
 
-This is a first version, made for Haldir 0.3. The programs are not signed; the installer checks their checksums. Still missing: exporting reports, bait snippets and the WordPress plugin, managing mesh certificates, and Tetragon policies.
+Made for Haldir 0.3, and tested with 0.3.6 and 0.3.8. The programs are not signed; the installer checks their checksums.
 
 ## Install
 
@@ -26,7 +26,9 @@ The download is compared with the release's `SHA256SUMS`. If the checksum is mis
 haldir-dashboard
 ```
 
-Your browser opens on a list of the hosts in `~/.ssh/config`. Pick the ones that run Haldir. Only those are contacted, and each one shows its version and mode, or the reason it could not be reached. The choice is saved in `~/.haldir/dashboard.toml`.
+Your browser opens on a list of the hosts in `~/.ssh/config`. Pick the ones that run Haldir, or type a server as `user@server`. Only those are contacted, and each one shows its version and mode, or the reason it could not be reached. The choice is saved in `~/.haldir/dashboard.toml`.
+
+Haldir is found by itself where it runs as the `haldir` service. If it runs another way, open the node in **Setup** and say where its configuration is. To watch the computer you are on, add `localhost`.
 
 To look around without any server, start it with an invented fleet:
 
@@ -42,6 +44,23 @@ haldir-dashboard --demo
 | `--version`, `--help` | Print and exit |
 | `watch` | Send [alerts](#alerts) instead of showing the page |
 
+## What you can do
+
+| Screen | For |
+|---|---|
+| **Fleet** | Every node, what it stopped in the last hour, and a replay of the day |
+| **Threats** | Live events from all nodes; search them, or save them as CSV or JSON |
+| **Trapped** | Who is in the maze now, and what each one did, step by step |
+| **Analysis** | Attackers, kinds of attack, campaigns |
+| **Bans** | Block, unblock, and the list of who is never blocked |
+| **Canaries** | Make and revoke decoys, put false credentials on a server, get bait for your site or the WordPress plugin |
+| **Mesh** | Link nodes so that they share their blocks, or take one out |
+| **Config** | Every setting with an explanation, or the file itself; let the [kernel](#inside-the-server) watch |
+| **Activity** | What was done from here |
+| **Setup** | Nodes and alerts |
+
+The panel of a node also has its report to download, a full check, and a place to try a request against its rules. Linking nodes makes certificates on your computer, so it needs the `haldir` program there too.
+
 ## Changing a node
 
 Blocks, decoys, configuration, observing or enforcing, restart, update and going back to the previous version can all be done from the page. Every change works the same way:
@@ -52,7 +71,9 @@ Blocks, decoys, configuration, observing or enforcing, restart, update and going
 
 A new configuration is validated by Haldir before it replaces the file. If Haldir does not run with it, the previous file comes back by itself. A copy is kept next to it either way. Restarts, updates and configuration changes go one node at a time and stop at the first problem.
 
-If Haldir does not start on a node, the page can still start it, go back a version or fix its configuration, as long as the server answers.
+The page shows what Haldir does now. When `haldir.toml` says something that Haldir has not read yet, the node's panel says so.
+
+If Haldir does not start on a node, the page can still start it, go back a version or fix its configuration, as long as the server answers. A mistake in the file is shown with its line, and a node that runs with a broken file is not restarted before it is repaired.
 
 Everything done from the page is listed in **Activity** and kept in `~/.haldir/dashboard-actions.jsonl`. The value of a decoy is shown once and never written there.
 
@@ -62,35 +83,51 @@ These changes need `root`, or a user with `sudo` that does not ask for a passwor
 
 Press `⌘K` or `Ctrl K` and type the address. The panel says whether it can get in, on which nodes it is stopped and why. **Unblock** lets it in now. **Never block** adds it to `allowlist_cidrs`, so it is not stopped again; the list is under Bans.
 
+### Inside the server
+
+Haldir sees what visitors ask for. With [Tetragon](https://tetragon.io) 1.6 or later on the node, the kernel also sees what happens inside it: a web program that starts a shell, reads passwords or tries to become root. Under **Config**, **Kernel**, the dashboard makes a policy for the programs it finds, tries it, loads it, and lets Haldir hear the reports. If anything fails, it takes it away again.
+
+Start with **Only report**. **Also stop it** ends such a program at once, and some sites do these things in normal use: PHP that sends mail through sendmail, for example. If your site runs with Python, Ruby, Java or Node.js, everything else on the server that runs with it counts too, such as scheduled jobs; the plan names them. The dashboard does not install Tetragon.
+
 ## Alerts
 
 The page only helps while you look at it. `haldir-dashboard watch` stays in the background and sends a message when:
 
 - a node cannot be reached for 3 minutes, or Haldir is down on a server that still answers;
 - it is back, and how long it was away;
+- Haldir runs but does not answer, or ended by itself three times in an hour;
 - a node gave up on delivering a ban;
 - a node changed from enforcing to observing;
-- its mesh certificate expires in less than 14 days.
+- its configuration has a mistake, its event log cannot be read, or its disk is almost full;
+- its clock, or yours, is wrong by more than a minute;
+- its mesh certificate expires in less than 14 days;
+- somebody used a decoy key, the kernel saw an intruder, or attacks grow far above the usual;
+- a new version of Haldir is out, if you ask for it.
 
-Each change is told once, and again only if it gets much worse. If every node disappears at the same moment, the message says that your computer may be the one offline. Messages that cannot be sent wait, and say how old they are when they arrive.
+Each change is told once, and again only if it gets much worse. News about intruders comes at most every 10 minutes for each node, and names each program once. If every node disappears at the same moment, the message says that your computer may be the one offline. Messages that cannot be sent wait, and say how old they are when they arrive.
 
-Say where to send them in `~/.haldir/dashboard.toml`, with one or both lines:
+Set it up in the page, under **Setup**, or in `~/.haldir/dashboard.toml`:
 
 ```toml
 [alerts]
 webhook = "https://hooks.slack.com/services/..."
 desktop = true
+attacks = false    # only the health of the nodes, nothing about attackers
+versions = true    # also new versions of Haldir
 ```
+
+With `versions`, one of your nodes runs `haldir update --check` once a day, and again after an hour if it could not tell. It asks GitHub and changes nothing.
 
 Slack and Discord addresses are recognised; any other address receives JSON with `kind`, `node`, `text` and `at_ms`. Then try it, and keep it running:
 
 ```bash
 haldir-dashboard watch --test       # sends one message and says what failed
+haldir-dashboard watch --check      # tries every node and says what is wrong
 haldir-dashboard watch --install    # starts now and at every login, without sudo
 haldir-dashboard watch --uninstall
 ```
 
-It uses a launchd agent on macOS and a systemd user unit on Linux, where `sudo loginctl enable-linger "$USER"` keeps it running after you log out. After an update of the program, run `--install` again.
+It uses a launchd agent on macOS and a systemd user unit on Linux, where `sudo loginctl enable-linger "$USER"` keeps it running after you log out. When you update the program, it goes on with the new version by itself. If you used alerts with 0.1.0, run `--install` once more.
 
 A computer that is off or asleep cannot warn you, so use one that stays on. A key with a passphrase must be available without asking, from an agent or the macOS keychain. The webhook address works like a password: it is never printed, and `curl` receives it without showing it in the list of processes.
 
@@ -104,10 +141,10 @@ SSH never stops to ask for a password or a passphrase: load your key in the agen
 
 - **Nothing changes without a yes.** Reading never changes a node, and every action waits for your confirmation.
 - **This computer only.** It listens on `127.0.0.1`, and there is no option to change that.
-- **One link per start.** The link printed in the terminal holds a code that works once. Without it, no data is served.
+- **One link per start.** The link printed in the terminal holds a code that works once. Without it, no data is served. After a restart, open the new one in any tab: a page that was open goes on, with what you had typed.
 - **Other sites are kept out.** `Host` and `Origin` are checked on every request, and the page loads nothing from other sites.
 - **Attackers write the logs.** Paths and names in events are shown as plain text, without control characters.
-- **No telemetry.** The only outgoing connections are SSH to the nodes you picked and, if you set one, the webhook for alerts.
+- **No telemetry.** The only outgoing connections are SSH to the nodes you picked and, if you set one, the webhook for alerts. A node asks GitHub for new versions only when you update it, or turned on `versions` for the alerts.
 
 Anyone who can use your account on this computer can already use your SSH keys. The dashboard does not protect against that.
 
@@ -116,15 +153,17 @@ Anyone who can use your account on this computer can already use your SSH keys. 
 Run the install command again to update. To choose a version or to uninstall:
 
 ```bash
-curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --version 0.1.0
+curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --version 0.2.0
 curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --uninstall
 ```
 
 Uninstalling removes the program and keeps `~/.haldir/dashboard.toml`. If you use alerts in the background, run `haldir-dashboard watch --uninstall` first.
 
-## Third-party software
+## License
 
-The program contains open source libraries and fonts. Their licenses are in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt), also inside every archive of a release. After changing a dependency, run `python3 scripts/licenses.py`.
+Haldir Dashboard is released under the [Apache License 2.0](LICENSE), like Haldir.
+
+The program contains open source libraries and fonts. Their licenses are in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt), and both files are inside every archive of a release. After changing a dependency, run `python3 scripts/licenses.py`.
 
 ## Build from source
 

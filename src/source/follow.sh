@@ -11,7 +11,8 @@
 # A file is known by the timestamp of its first line, which survives being renamed. Before the
 # bytes of a file comes `#at <id> <offset> <size> <flag>`: size is `-` for a rotated file, and the
 # flag is `ok` when nothing is missing since the previous bytes, `gap` when something is, `new`
-# the first time.
+# the first time, `none` while the log is there and may not be read, and `again` when this has to be
+# run anew: what happened to the log meanwhile is not known here, but the reader knows where it is.
 #
 # Each line received on standard input asks for what is new. When the input ends, so does this.
 
@@ -28,6 +29,15 @@ stamp() {
   esac
 }
 
+# The name of file $1 in $s. A cut or empty first line has no time: then a later one gives it.
+named() {
+  s= tries=0
+  while [ -z "$s" ] && [ $tries -lt 50 ] && IFS= read -r seen; do
+    stamp "$seen"
+    tries=$((tries + 1))
+  done <"$1"
+}
+
 # Finds an offset in $file shortly before the first line that is recent enough.
 search() {
   low=0 high=$size
@@ -37,60 +47,71 @@ search() {
     if [ -n "$s" ] && [ "$s" \< "$since" ]; then low=$middle; else high=$middle; fi
   done
   # The log may have been rotated meanwhile; then the offset belongs to another file.
-  line2=
-  IFS= read -r line2 <"$file"
-  stamp "$line2"
+  named "$file"
   [ "$s" = "$name" ] || low=0
 }
 
-# Moves descriptor 5, which is just after the first line, to offset $1.
-forward() {
-  skip=$(($1 - ${#line} - 1))
-  [ $skip -le 0 ] || dd bs=1 skip=$skip count=0 <&5 2>/dev/null
+# Leaves the file on descriptor 3, at byte $at.
+give() {
+  [ "$at" -eq 0 ] || dd bs=1 skip="$at" count=0 <&6 2>/dev/null
+  exec 3<&6
 }
 
-# Leaves on descriptor 3 the file to print, just after the line held in $line.
+# Reading stopped at the end of a line, so if a line does not end there, it is another text: the node
+# lost the end of the file, and other lines took its place.
+ends_line() {
+  [ "$off" -eq 0 ] && return
+  [ "$off" -le "$size" ] && [ -z "$(tail -c "+$off" "$file" | head -c 1)" ]
+}
+
+# Leaves on descriptor 3 the file to print, from byte $at. Of the two descriptors on each file 5 is
+# for looking, and 6 for printing from an exact byte. What passes through `read` can lose bytes,
+# because after a power cut a file can hold zeros.
 pick() {
-  n=-1 total=0 next=
+  n=-1 total=0 next= newer=0
   while :; do
     n=$((n + 1))
     file=$path
     [ $n -eq 0 ] || file=$path.$n
-    if ! [ -r "$file" ] || ! command exec 5<"$file"; then
+    # Not in a function of its own: bash 3.2, which macOS has, crashes on that.
+    if ! [ -r "$file" ] || ! command exec 5<"$file" || ! command exec 6<"$file"; then
       # During a rotation the log is missing for an instant.
       [ $n -eq 0 ] && continue
       break
     fi
-    line= whole=
-    IFS= read -r line <&5 && whole=1
+    # Renamed in between.
+    if [ -e /dev/fd/5 ] && ! [ /dev/fd/5 -ef /dev/fd/6 ]; then
+      n=$((n - 1))
+      continue
+    fi
+    line=
+    IFS= read -r line <&5
     stamp "$line"
+    [ -n "$s" ] || named "$file"
     name=$s
     [ -n "$name" ] || continue
     size=$(wc -c <"$file")
     size=$((${size:-0}))
     cut=$((total + size - budget))
+    # Only the newest one still grows.
     until=-
-    [ $n -eq 0 ] && until=$size
+    [ -n "$next" ] || until=$size
+    [ "$name" != "$id" ] || [ "$off" = all ] || ends_line || id=lost
 
     if [ "$name" = "$id" ]; then
-      if [ "$off" != all ] && [ $cut -le "$off" ]; then
-        at=$off
-        if [ "$off" -gt 0 ]; then
-          forward "$off"
-          line= whole=
-          IFS= read -r line <&5 && whole=1
-        fi
-        if [ -n "$line$whole" ] || [ -z "$next" ]; then
-          [ -n "$line$whole" ] || until=$at
-          exec 3<&5
+      if [ "$off" = all ] || [ $cut -le "$off" ]; then
+        if [ "$off" != all ] && { [ "$off" -lt "$size" ] || [ -z "$next" ]; }; then
+          at=$off
+          give
           return
         fi
-      fi
-      if [ "$off" = all ] || [ $cut -le "$off" ]; then
         # Nothing follows a file that was replaced: the log is moving, so start over.
         [ -n "$next" ] || exit 0
         break
       fi
+    elif [ "$off" = all ] && [ -n "$next" ] && [ "$name" \< "$id" ]; then
+      # Older than the one that was read.
+      break
     fi
 
     start=0 stop=
@@ -104,23 +125,14 @@ pick() {
     fi
     if [ -n "$stop" ]; then
       [ -z "$id" ] || flag=gap
-      id=$name at=0
-      if [ $start -gt 0 ]; then
-        at=$((${#line} + 1))
-        if [ $start -gt $at ]; then
-          forward $start
-          line=
-          IFS= read -r line <&5
-          at=$((start + ${#line} + 1))
-        fi
-        line= whole=
-      fi
-      exec 3<&5
+      # Most likely inside a line. The rest of it is not one, and is left out by who reads this.
+      id=$name at=$start
+      give
       return
     fi
 
-    exec 4<&5
-    next=$name next_line=$line next_whole=$whole next_until=$until
+    exec 4<&6
+    next=$name next_until=$until newer=$((newer + 1))
     total=$((total + size))
     name=
   done
@@ -128,24 +140,43 @@ pick() {
   at=0
   if [ -z "$next" ]; then
     [ -z "$id" ] || flag=gap
-    id= line= whole= until=0
+    id= until=0
     exec 3</dev/null
     return
   fi
-  # Reached only without having found the file to continue from.
-  [ -z "$id" ] || [ "$name" = "$id" ] || flag=gap
-  id=$next line=$next_line whole=$next_whole until=$next_until
+  # Without the file to continue from something is missing, unless it was read to its end and only one
+  # came after it: then it is gone because it was compressed, for example.
+  [ -z "$id" ] || [ "$name" = "$id" ] || { [ "$off" = all ] && [ $newer -eq 1 ]; } || flag=gap
+  id=$next until=$next_until
   exec 3<&4
+}
+
+# Whether the log is the file being read. macOS compares only what is open.
+same() {
+  [ /dev/fd/7 -ef /dev/fd/3 ]
+}
+
+again() {
+  printf '\n#at - 0 0 again\n'
+  exit 0
 }
 
 # True when another file took the place of the one being read, whose last lines are then printed.
 replaced() {
-  line=
-  [ -r "$path" ] && IFS= read -r line <"$path"
-  stamp "$line"
-  [ -n "$s" ] && [ "$s" != "$id" ] || return 1
-  # The same file with other contents was emptied in place: what it now holds is read as new.
-  [ "$path" -ef /dev/fd/3 ] || cat <&3
+  if [ -e "$path" ] && ! [ -r "$path" ] && ! [ "$path" -ef /dev/fd/3 ]; then
+    cat <&3
+    return 0
+  fi
+  s=
+  [ -r "$path" ] && named "$path"
+  # The same file, empty or with other contents, was emptied in place. A copy may hold what it had.
+  if [ -z "$s" ]; then
+    [ -n "$id" ] && [ -r "$path" ] && ! [ -s "$path" ] && same 7<"$path" && again
+    return 1
+  fi
+  [ "$s" != "$id" ] || return 1
+  same 7<"$path" && again
+  cat <&3
 }
 
 # Prints what is added to the file until another one takes its place.
@@ -167,10 +198,13 @@ follow() {
 
 flag=new
 while :; do
+  if [ -e "$path" ] && ! [ -r "$path" ]; then
+    printf '\n#at - 0 0 none\n'
+    while ! [ -r "$path" ]; do IFS= read -r _ || exit 0; done
+    again
+  fi
   pick
   printf '\n#at %s %s %s %s\n' "${id:--}" "$at" "$until" "$flag"
-  printf %s "$line"
-  [ -z "$whole" ] || echo
   cat <&3
   flag=ok since=
   follow

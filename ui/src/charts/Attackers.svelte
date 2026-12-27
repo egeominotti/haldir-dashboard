@@ -27,7 +27,7 @@
   const place = (ms: number) => `calc(6px + (100% - 12px) * ${gapPosition(ms)})`;
   const finding = $derived.by(() => {
     if (!data.value) return 'Loading';
-    if (!rows.length) return 'Nobody attacked in this window.';
+    if (!rows.length) return 'No attacker in the events known for this window.';
     const far = rows.toSorted((a, b) => Object.keys(b.nodes).length - Object.keys(a.nodes).length)[0]!;
     const reach = Object.keys(far.nodes).length;
     return `${plural(data.value.total, 'attacker')}.${reach > 1 ? ` ${far.actor} reached ${reach} nodes.` : ''} Each mark is the pause before an event: scanners stay left of the first dashed line, AI agents work in bursts with breaks past the second.`;
@@ -73,12 +73,12 @@
   .head > :first-child { padding-left: 8px; }
   .nodes { display: flex; }
   .nodes i { font-style: normal; width: 24px; display: grid; place-items: center; }
-  .head .nodes i { writing-mode: vertical-rl; transform: rotate(180deg); font-size: 12px; justify-items: start; max-height: 84px; overflow: hidden; white-space: nowrap; }
+  .head .nodes i { writing-mode: vertical-rl; transform: rotate(180deg); font-size: .75rem; justify-items: start; max-height: 84px; overflow: hidden; white-space: nowrap; }
   u { display: block; background: var(--ink); }
   u.observing { background: none; border: 1.4px dashed var(--ink); }
-  .axis { position: relative; height: 40px; font-size: 12px; }
+  .axis { position: relative; height: 40px; font-size: .75rem; }
   .axis > * { position: absolute; white-space: nowrap; }
-  .axis small { bottom: 0; transform: translateX(-50%); color: var(--dim); font-size: 12px; }
+  .axis small { bottom: 0; transform: translateX(-50%); color: var(--dim); font-size: .75rem; }
   .axis em { top: 0; font-style: normal; transform: translateX(calc(-100% - 5px)); color: var(--body); }
   .axis em.after { transform: translateX(5px); }
   .num { padding-right: 8px; }

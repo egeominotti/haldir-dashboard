@@ -1,8 +1,8 @@
 <script lang="ts">
   import { fleet, SCREENS, view } from '../lib/store.svelte';
-  import { toggleTheme } from '../lib/theme.svelte';
+  import { changeTheme } from '../lib/theme.svelte';
   import { doing } from '../lib/doing.svelte';
-  import { addressIn, classWord } from '../lib/words';
+  import { addressIn, classWord, stance } from '../lib/words';
 
   type Command = { name: string; hint: string; run: () => void };
   let dialog: HTMLDialogElement;
@@ -16,7 +16,7 @@
     return [
       ...fleet.nodes.map((n) => ({
         name: `Open ${n.id}`,
-        hint: n.link !== 'live' ? 'not answering' : n.shadow ? 'observing' : 'enforcing',
+        hint: n.link !== 'live' ? 'not answering' : stance(n.shadow),
         run: () => { view.go('fleet'); view.selectNode(n.id); },
       })),
       ...SCREENS.map((s) => ({ name: `Go to ${s.name}`, hint: 'screen', run: () => view.go(s.id) })),
@@ -24,20 +24,29 @@
         { name: `Restart ${n.id}`, hint: 'action', run: () => doing.ask({ do: 'restart' }, [n.id]) },
         { name: `Update ${n.id}`, hint: 'action', run: () => doing.ask({ do: 'update' }, [n.id]) },
       ]),
-      { name: 'Connect nodes', hint: 'setup', run: () => view.go('setup') },
-      { name: 'Switch light and dark', hint: 'appearance', run: toggleTheme },
+      { name: 'Block an address', hint: 'type it after the word block', run: () => view.go('bans') },
+      { name: 'Unblock an address', hint: 'type it after the word unblock', run: () => view.go('bans') },
+      { name: 'Use dark colours', hint: 'appearance', run: () => changeTheme('dark') },
+      { name: 'Use light colours', hint: 'appearance', run: () => changeTheme('light') },
+      { name: 'Use the colours of the system', hint: 'appearance', run: () => changeTheme('auto') },
       ...actors.map((e) => ({ name: e.actor, hint: classWord(e.class), run: () => view.selectActor(e.actor, e) })),
     ];
   });
   const found = $derived.by(() => {
     const q = query.trim().toLowerCase();
-    const address = addressIn(q);
+    // `ban 192.0.2.1` and `unblock 192.0.2.1` work as well as the bare address.
+    const [, verb = '', rest = q] = /^(block|ban|unblock|unban|lift|allow|exempt|look up|lookup|find)\s+(.+)$/.exec(q) ?? [];
+    const address = addressIn(rest);
     const live = fleet.live.map((n) => n.id);
     const direct: Command[] = address ? [
       { name: `Look up ${address}`, hint: 'is it blocked, and why', run: () => view.selectActor(address) },
       { name: `Block ${address}`, hint: 'for a day', run: () => doing.ask({ do: 'ban', target: address, secs: 86_400 }, live) },
       { name: `Never block ${address}`, hint: 'on every node', run: () => doing.ask({ do: 'allow', target: address }, live) },
+      { name: `Unblock ${address}`, hint: 'on every node', run: () => doing.ask({ do: 'lift', target: address }, live) },
     ] : [];
+    const first = /^(block|ban)$/.test(verb) ? 'Block' : /^(un|lift)/.test(verb) ? 'Unblock' : /^(allow|exempt)/.test(verb) ? 'Never' : '';
+    if (first) direct.sort((a, b) => Number(b.name.startsWith(first)) - Number(a.name.startsWith(first)));
+    if (address) return direct;
     return direct.concat(all.filter((c) => `${c.name} ${c.hint}`.toLowerCase().includes(q))).slice(0, 40);
   });
 
@@ -73,7 +82,7 @@
   <input bind:value={query} oninput={() => (chosen = 0)} {onkeydown} placeholder="Node, address or command" autocomplete="off" spellcheck="false"
     role="combobox" aria-expanded="true" aria-controls="commands" aria-activedescendant="command-{chosen}" aria-label="Search" />
   <div class="results" id="commands" role="listbox" aria-label="Results" bind:this={results}>
-    {#each found as c, i (c.name)}
+    {#each found as c, i (i)}
       <button role="option" id="command-{i}" tabindex="-1" aria-selected={i === chosen} onclick={() => run(c)}>{c.name}<span>{c.hint}</span></button>
     {:else}<p>No match. Try a node or an address.</p>{/each}
   </div>
@@ -82,7 +91,7 @@
 <style>
   dialog { border: 1px solid var(--line2); background: var(--panel); color: var(--body); width: min(620px, calc(100vw - 32px)); margin: 12vh auto auto; padding: 0; }
   dialog::backdrop { background: rgb(0 0 0 / .6); }
-  input { width: 100%; padding: 16px 20px; font-size: 15px; color: var(--ink); border-bottom: 1px solid var(--line); outline: none; }
+  input { width: 100%; padding: 16px 20px; font-size: .9375rem; color: var(--ink); border-bottom: 1px solid var(--line); outline: none; }
   .results { max-height: 46vh; overflow: auto; padding: 6px 0; }
   button { display: flex; justify-content: space-between; gap: 20px; width: 100%; padding: 7px 20px; }
   button[aria-selected='true'] { background: var(--sel); color: var(--ink); box-shadow: inset 2px 0 var(--ok); }

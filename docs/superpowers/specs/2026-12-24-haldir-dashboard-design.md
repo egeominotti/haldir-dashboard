@@ -53,7 +53,7 @@ One Rust binary (`tokio`, `axum`) with the Svelte 5 interface embedded. Nothing 
 
 | Data | Source | How often |
 |---|---|---|
-| Metrics | `GET /metrics` | 2 s while the page is visible, 30 s when hidden |
+| Metrics | `GET /metrics` | 2 s |
 | Active bans | `GET /_haldir/admin/bans` | 5 s; the browser receives differences only |
 | Events | `audit.jsonl`, followed | live |
 | Timelines and campaigns | `haldir report` as JSON | when a screen needs them |
@@ -153,7 +153,9 @@ Every action has four steps: **prepare** (the dashboard works out what will happ
 - A manual ban goes through the node's queue, so it is not instant. The dashboard shows "being delivered" until the address appears in the active bans.
 - `ban-cidr` records a real ban even on an observing node, and it can reach a firewall, Cloudflare or other peers. The confirmation lists the configured destinations. Tested on a VM with 0.3.6: on an observing node a manual ban really blocks, and the confirmation says so.
 - `unban <ip>` answers "unbanned" but leaves a ban of `<ip>/32`. The dashboard lifts both, then reads the list. A ban of a network around the address stays, and is named.
-- One change at a time per node, also with two dashboards: a lock next to the file, a private temporary name, and a last comparison right before the file is replaced. A change that takes over 20 seconds gives up by itself, so it never happens after the page said it did not.
+- One change at a time per node, also with two dashboards: a lock next to the file, a private temporary name, and a last comparison right before the file is replaced. A change that takes over 20 seconds to prepare gives up by itself, and one that waits for its turn says so on the node, so it never happens after the page said it did not.
+- The change itself is a small script in a private directory in memory, started by `systemd-run`. It is a file because systemd reads `$` in a command line in its own way. Every program it starts has a time limit: a Haldir that hangs is replaced by the one from before.
+- The path of the program can be a link. Updates and rollbacks work on what it leads to.
 - `unban --cluster` exits with an error when a peer does not answer, after lifting the block on the node. The list of blocks decides, not the exit code.
 - Decoys are read when Haldir starts or reloads, so making or revoking one ends with a reload.
 - A node whose Haldir is down but whose server answers can still be started, taken back a version, or given a corrected configuration.
@@ -162,6 +164,7 @@ Every action has four steps: **prepare** (the dashboard works out what will happ
 - Without systemd, `haldir reload` signals the first Haldir it finds. The dashboard picks the process by its configuration instead.
 - Haldir refuses to ban networks covered by `allowlist_cidrs`. The dashboard also warns when a network contains the address it connects from.
 - Commands that open the database run as the service user, even to read, so no files owned by `root` are left behind.
+- A password that only the service has, as a variable, is needed to unblock and to make decoys. When the service has variables, Haldir's commands get the same ones. `root` reads them on the node, only the user of the service takes them over, and they do not leave the node.
 - The mesh certificate authority key stays on the user's computer. It is never sent to a node or to the browser. Creating certificates therefore needs `haldir` installed locally; if it is missing, the screen says so.
 
 ### Configuration
@@ -174,7 +177,7 @@ Every action has four steps: **prepare** (the dashboard works out what will happ
 6. Reload or restart, then check the service, `/healthz` and the accepted and rejected reload counters.
 7. If a check fails, restore the backup, apply it again and say so plainly.
 
-**A lost connection is not a failure.** Reading, and orders that can safely be given twice, wait up to 45 seconds for the node and go on. What cannot be repeated, or stays unknown, ends as "not confirmed". If the dashboard itself is closed while a new file is being applied, nobody puts the old one back: Activity then shows the action as started, with no outcome.
+**A lost connection is not a failure.** Reading, and orders that can safely be given twice, wait up to 45 seconds for the node and go on. What cannot be repeated, or stays unknown, ends as "not confirmed". A new file, an update and a return to the previous version run on the node as a job of their own, so the old state comes back even when the connection or the dashboard is gone. If the dashboard is closed meanwhile, Activity shows the action as started, with no outcome.
 
 Across several nodes this runs one node at a time and stops at the first error. Before a restart the dashboard warns that, while Haldir is down, what visitors get depends on the site's proxy.
 
@@ -198,30 +201,35 @@ The dashboard can act as an administrator on the servers, so it is protected lik
 
 `haldir-dashboard watch` runs without a page or a port, on a computer that stays on. It reads the nodes the way the dashboard does and changes nothing.
 
-- One message per change: node unreachable for 3 minutes, Haldir down on a server that answers, node refused, back again, failed deliveries, enforcing to observing, mesh certificate under 14 days.
+- One message per change: node unreachable for 3 minutes, Haldir down, silent or restarting on a server that answers, node refused, back again, failed deliveries, enforcing to observing, a mistake in the configuration, a log that cannot be read, a disk almost full, mesh certificate under 14 days.
+- About attackers, unless `attacks = false`: a decoy key that somebody used, once a week for each decoy and address; what the kernel saw inside a server; and attacks far above the usual hour.
+- A mistake in `dashboard.toml` does not end the watch: the last good settings stay in use and one message says so.
 - When every node is lost within 90 seconds, one message says this computer may be offline.
 - Time asleep or stopped does not count as an outage. What was said and what waits to be sent is kept in `~/.haldir/alerts.json`, so a restart neither repeats nor loses messages.
 - Destinations: Slack, Discord or JSON over HTTPS without redirects, and notifications of the desktop. Text from nodes cannot mention people or format anything.
-- One watcher per computer. It is installed per user, without `sudo`.
+- One watcher per computer. It is installed per user, without `sudo`. When its program is replaced it starts again as the new version. The page says when an older one is still watching.
+- What intruders did before the first look at a node is not news, also for a node added or renamed later. A sign that is a week old is forgotten together with its event.
 
 ## 7. Efficiency
 
-Targets, to be measured on release builds and not verified yet:
+Measured on 2026-12-26 with release builds on an Apple silicon Mac:
 
-| Measure | Target |
-|---|---|
-| Interface (JS + CSS, gzip, without fonts) | under 100 KB |
-| Memory with 10 nodes and 50,000 events | under 50 MB |
-| Idle CPU with the page hidden | under 1% of one core |
-| Scrolling 50,000 events | 60 fps |
-| Start to first screen | under 300 ms, without waiting for nodes |
+| Measure | Target | Measured |
+|---|---|---|
+| Interface (JS + CSS, gzip, without fonts) | under 100 KB | 84 KB |
+| Memory with 10 nodes and 50,000 events | under 50 MB | 35 to 46 MB at rest; 56 MB after a minute with 1,000 threats a second |
+| Idle CPU with the page hidden | under 1% of one core | 0.1%, and 0.3% with 30 nodes |
+| Scrolling 50,000 events | 60 fps | 60 fps, slowest frame 17 ms; the list holds 5,000 rows, and searching reaches the rest |
+| Start to first screen | under 300 ms, without waiting for nodes | about 40 ms |
+
+The `ssh` processes are not in these numbers: two for each node, about 8 MB together. A dashboard killed with `kill -9` cannot end them; they end with their connection.
 
 Only visible rows are drawn, updates are grouped per frame, and a dependency is added only when a few lines of code cannot do its job. CI enforces the interface size.
 
 ## 8. Testing
 
 - **Unit:** parsing of metrics, events, bans and command JSON, using anonymised samples from a real Haldir v0.3.6.
-- **Integration:** real Haldir and real `sshd`, no mocks, as in the main project.
+- **Integration:** real Haldir (0.3.6 and 0.3.8) and real `sshd`, no mocks, as in the main project.
 - **Interface:** main paths in a browser, at 390 px and on a large screen, dark and light, keyboard only.
 - **Actions:** on temporary Proxmox VMs only, including a connection lost halfway, invalid configuration and restore. Never on live servers.
 - **Compatibility:** an unrecognised Haldir version stays read-only.
@@ -229,7 +237,7 @@ Only visible rows are drawn, updates are grouped per frame, and a dependency is 
 ## 9. Stages
 
 1. **See:** connection, collection, Fleet, Threats, Bans, node and attacker panels, read-only Canaries and Mesh, installer, first release.
-2. **Act:** action engine, Activity, bans, canaries, deliveries, alerts. Still to do: reports, planting decoy files, bait snippets.
-3. **Govern:** configuration, observing/enforcing, service, updates and rollback. Still to do: kernel policies, mesh.
+2. **Act:** action engine, Activity, bans, canaries, deliveries, alerts, reports, decoy files, bait snippets.
+3. **Govern:** configuration, observing/enforcing, service, updates and rollback, mesh, a policy for Tetragon.
 
 Each stage has its own plan, is useful on its own and ships through the same installer.

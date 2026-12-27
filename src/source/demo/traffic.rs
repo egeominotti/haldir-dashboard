@@ -142,6 +142,9 @@ impl Visitor {
             path: path.map(Arc::from),
             offense: Some(self.hits),
             canary,
+            count: 1,
+            method: None,
+            clue: None,
         })
     }
 }

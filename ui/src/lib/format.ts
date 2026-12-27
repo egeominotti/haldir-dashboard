@@ -32,6 +32,8 @@ export function span(ms: number): string {
 }
 
 /** A length of time in a sentence: `24 hours`, `30 minutes`. */
+/** Room on a disk. */
+export const room = (bytes: number) => (bytes >= 2 ** 30 ? `${count(Math.floor(bytes / 2 ** 30))} GB` : `${count(Math.floor(bytes / 2 ** 20))} MB`);
 export const spell = (ms: number) => (ms >= HOUR ? plural(ms / HOUR, 'hour') : plural(ms / MINUTE, 'minute'));
 
 /** A pause between requests, precise when short. */
@@ -41,5 +43,8 @@ export function pause(ms: number): string {
   return span(ms);
 }
 
+/** Names of nodes, as many as a sentence can hold. */
+export const few = (items: string[], most = 3) =>
+  items.length <= most + 1 ? list(items) : `${items.slice(0, most).join(', ')} and ${items.length - most} more`;
 export const list = (items: string[]) =>
   items.length < 2 ? (items[0] ?? '') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`;

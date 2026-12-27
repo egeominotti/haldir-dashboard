@@ -41,9 +41,12 @@ pub fn is_stranger(peer: SocketAddr) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(me) = std::fs::metadata("/proc/self").map(|m| m.uid()) else { return false };
     let table = |name| std::fs::read_to_string(format!("/proc/self/net/{name}")).unwrap_or_default();
-    owner(&table("tcp"), peer)
-        .or_else(|| owner(&table("tcp6"), peer))
-        .is_some_and(|uid| uid != me && uid != 0)
+    match owner(&table("tcp"), peer).or_else(|| owner(&table("tcp6"), peer)) {
+        Some(uid) => uid != me && uid != 0,
+        // Every connection made here has an owner. Only from Windows into WSL it can have none.
+        None => !std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .is_ok_and(|name| name.to_ascii_lowercase().contains("microsoft")),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -54,7 +57,9 @@ pub const fn is_stranger(_peer: SocketAddr) -> bool {
 /// The user behind a local port, from the kernel's table of connections.
 #[cfg(any(target_os = "linux", test))]
 fn owner(table: &str, peer: SocketAddr) -> Option<u32> {
-    let end = format!("0100007F:{:04X}", peer.port());
+    let std::net::IpAddr::V4(ip) = peer.ip() else { return None };
+    // The kernel prints the four bytes as one number of this computer.
+    let end = format!("{:08X}:{:04X}", u32::from_ne_bytes(ip.octets()), peer.port());
     table.lines().skip(1).find_map(|line| {
         let mut words = line.split_whitespace().skip(1);
         // A closed connection stays in the table for a while, without its user.
@@ -76,5 +81,8 @@ mod tests {
         let peer = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
         assert_eq!(owner(table, peer(50_000)), Some(1001));
         assert_eq!(owner(table, peer(50_001)), None);
+        let other = table.replace("0100007F:C350", "0200007F:C350");
+        assert_eq!(owner(&other, SocketAddr::from(([127, 0, 0, 2], 50_000))), Some(1001));
+        assert_eq!(owner(&other, peer(50_000)), None);
     }
 }

@@ -1,12 +1,11 @@
 #!/bin/sh
 # Installs haldir-dashboard in ~/.haldir/bin. Run it again to upgrade.
-#
 #   curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh
 #
 #   sh install.sh --version 0.1.0    install that version
 #   sh install.sh --uninstall        remove the program, keep the configuration
 #
-# No sudo and no questions. Nothing outside ~/.haldir is changed.
+# No sudo, no questions, and nothing changes outside ~/.haldir.
 set -eu
 
 repo=https://github.com/egeominotti/haldir-dashboard
@@ -83,9 +82,9 @@ uninstall() {
     else
         echo "$name is not installed in $bin"
     fi
-    if [ -f "$home/dashboard.toml" ]; then
-        echo "Your configuration is still in $home/dashboard.toml"
-    fi
+    for left in dashboard.toml dashboard-actions.jsonl mesh; do
+        [ ! -e "$home/$left" ] || echo "Your own files stay: $home/$left"
+    done
     clean_up
 }
 
@@ -119,6 +118,7 @@ install() { # $1 version, empty for the latest
     mv -f "$new" "$bin/$name"
 
     echo "Installed $said"
+    [ ! -e "$home/watch.lock" ] || [ -s "$home/watch.lock" ] || echo "If alerts run in the background, start the new version: $name watch --install"
     case :$PATH: in
         *":$bin:"*) echo "Run: $name" ;;
         *)

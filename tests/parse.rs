@@ -59,6 +59,63 @@ fn other_event_shapes_are_read() {
     assert_eq!((redis.layer, &*redis.kind, &*redis.actor), (Layer::DecoyService, "redis", "203.0.113.9"));
     assert_eq!(redis.path.as_deref(), Some("cmd:CONFIG"));
     assert_eq!(read("response_dlp_triggered").verdict, Verdict::Dropped);
+    let leak = read(r#"response_dlp_triggered","dlp_mode":"detect","leak_kind":"unix_passwd"#);
+    assert_eq!((leak.verdict, leak.clue.as_deref()), (Verdict::Seen, Some("unix_passwd")), "it went out");
+    let burst = read(
+        r#"waf_detection","waf_mode":"detect","waf_kind":"syntactic_sqli","method":"POST","waf_count":24,"x":""#,
+    );
+    assert_eq!((burst.count, burst.method.as_deref()), (24, Some("POST")));
+    let alert = read(
+        r#"","event_kind":"security_audit","decision":"tarpit","reason":"waf_alert:coraza:sqli:942100:/a"#,
+    );
+    assert_eq!((alert.layer, &*alert.kind, alert.count), (Layer::Waf, "sqli", 1));
+}
+
+#[test]
+fn the_database_tells_what_the_log_leaves_out() {
+    let step = |ts: u64, decision: &str, how: &str, reason: &str| {
+        format!(
+            r#"{{"timestamp_ms":{ts},"decision":"{decision}","containment":"{how}","canary_kind":null,"reason":"{reason}","shadow_mode":false}}"#
+        )
+    };
+    let steps = [
+        step(1, "deny_blocked", "blocked", "hard_canary_tripped"),
+        step(2, "decoy_service", "tarpitted", "decoy_service:redis:info"),
+        step(3, "deny_blocked", "blocked", "operator_ban_cidr:203.0.113.0/24"),
+        step(4, "allowlisted", "monitored", "allowlisted_hard_canary_tripped"),
+    ];
+    let text = format!(
+        r#"{{"timelines":[{{"actor":"::ffff:203.0.113.9","actor_class":"ai_agent","steps":[{}]}}]}}"#,
+        steps.join(",")
+    );
+    let got = parse::report("n", &text);
+    let short: Vec<_> = got.iter().map(|e| (e.ts, e.layer, e.verdict, e.count)).collect();
+    let want = [
+        (1, Layer::Canary, Verdict::Dropped, 1),
+        (2, Layer::DecoyService, Verdict::Trapped, 1),
+        (3, Layer::Operator, Verdict::Dropped, 0),
+    ];
+    assert_eq!(short, want);
+    assert_eq!((&*got[0].actor, &*got[0].class), ("203.0.113.9", "ai_agent"));
+    assert!(parse::report("n", "rubbish").is_empty());
+
+    let trip = "kernel_canary_tripped (repeated=3 window_secs=60 last: rule=haldir-anti-rce hook=security_bprm_check \
+                binary=/usr/sbin/php-fpm8.4 pid=12 uid=0 target=/usr/bin/dash)";
+    let text = format!(
+        r#"{{"timelines":[{{"actor":"pod:host/web-1","actor_class":"unknown","steps":[{}]}}]}}"#,
+        step(1, "serve_decoy", "pass_through", trip)
+    );
+    let [event] = &parse::report("n", &text)[..] else { panic!("one event") };
+    assert_eq!((event.layer, event.verdict, event.count), (Layer::Kernel, Verdict::Seen, 3));
+    assert_eq!((&*event.actor, &*event.kind), ("inside web-1", "kernel_exec"));
+    assert_eq!(event.path.as_deref(), Some("php-fpm8.4 → /usr/bin/dash"));
+    assert_eq!(event.clue.as_deref(), Some("haldir-anti-rce"));
+    // The kernel ends a program also on a node that only observes.
+    let stopped = text.replace("rule=haldir-anti-rce", "rule=haldir-anti-rce-enforce");
+    let stopped = stopped.replace("\"shadow_mode\":false", "\"shadow_mode\":true");
+    assert_eq!(parse::report("n", &stopped)[0].verdict, Verdict::Dropped);
+    let started = stopped.replace("security_bprm_check", "sys_memfd_create");
+    assert_eq!(parse::report("n", &started)[0].verdict, Verdict::Seen);
 }
 
 #[test]
@@ -95,7 +152,13 @@ fn missing_metrics_are_unknown_not_zero() {
     let proxied = parse::metrics(
         "haldir_check_decisions_total{decision=\"allow\"} 2622\nhaldir_check_decisions_total{decision=\"tarpit\"} 4\n",
     );
-    assert_eq!(proxied.allowed_total, Some(2622));
+    assert_eq!((proxied.allowed_total, proxied.refused_total), (Some(2622), Some(4)));
+    let trouble = parse::metrics(
+        "haldir_enforcer_deliveries_total{enforcer=\"peer_sync\",status=\"error\"} 55\n\
+         haldir_enforcer_deliveries_total{enforcer=\"local_ban\",status=\"ok\"} 18\n\
+         haldir_inline_fail_open_total 0\n",
+    );
+    assert_eq!(trouble.trouble.into_iter().collect::<Vec<_>>(), [("haldir_enforcer_deliveries_total", 55)]);
     let maze = "haldir_tarpit_sink_steps_total{mode=\"stealth\",stage=\"camo_echo\"} 7\nhaldir_tarpit_sink_steps_total{mode=\"stealth\",stage=\"progress\"} 1\n";
     assert_eq!(parse::metrics(maze).maze_pages, Some(8));
 }
@@ -114,4 +177,31 @@ fn a_blocked_session_is_found_by_its_address() {
     let text = r#"{"bans":[{"kind":"session","target":"2001:db8::9 (session:6e68a3aa)","verdict":"tarpit","expires_at_ms":5}]}"#;
     let ban = parse::bans("n", text).unwrap().remove(0);
     assert_eq!((ban.target.as_str(), ban.session.as_deref()), ("2001:db8::9", Some("6e68a3aa")));
+}
+
+#[test]
+fn dates_go_both_ways() {
+    for text in [
+        "1970-01-01T00:00:00.000Z",
+        "2024-02-29T23:59:59.999Z",
+        "2026-12-26T19:09:07.005Z",
+        "2100-03-01T00:00:00.000Z",
+    ] {
+        assert_eq!(parse::rfc3339(parse::rfc3339_ms(text).unwrap()), text);
+    }
+}
+
+#[test]
+fn web_addresses_lose_their_secrets_in_any_text() {
+    for (text, safe) in [
+        ("webhook https://u:p@hooks.example/T1/secret returned 500", "webhook hooks.example returned 500"),
+        ("error (http://hooks.example?key=secret) again", "error (hooks.example again"),
+        ("“https://hooks.example/secret” was refused", "“hooks.example was refused"),
+        ("è→https://hooks.example/secret", "è→hooks.example"),
+        ("日本://", "日本"),
+        ("://", ""),
+        ("no address here", "no address here"),
+    ] {
+        assert_eq!(parse::without_addresses(text), safe);
+    }
 }

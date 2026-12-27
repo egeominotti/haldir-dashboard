@@ -1,4 +1,5 @@
-import type { Counts, NodeSeries, Series } from './types';
+import { HOUR, MINUTE } from './format';
+import type { Counts, NodeSeries, NodeView, Series } from './types';
 
 export const sum = (values: number[], from = 0, to = values.length) => {
   let total = 0;
@@ -38,4 +39,24 @@ export function barsPath(values: number[], base: number[] | null, scale: number,
     d += `M${i + gap / 2} ${bottom}v${-h}h${1 - gap}v${h}z`;
   });
   return d;
+}
+
+/** How much of the last hour the counts of a node cover, when it is not all of it. */
+export function covers(node: NodeView, now: number): number | null {
+  if (node.history_from === null) return null;
+  const known = now - node.history_from;
+  // The hour starts to be whole a little before it is.
+  return known < HOUR - 2 * MINUTE ? Math.max(MINUTE, Math.floor(known / MINUTE) * MINUTE) : null;
+}
+
+/** Nodes about which nothing is known between two moments, and those known only in part. */
+export function blind(series: Series, from: number, to: number): { none: string[]; part: string[] } {
+  const out = { none: [] as string[], part: [] as string[] };
+  // A bucket of tolerance: the first one is rarely whole.
+  const slack = series.bucket_ms;
+  for (const [id, node] of Object.entries(series.nodes)) {
+    if (!node.covered || node.covered[1] <= from || node.covered[0] >= to) out.none.push(id);
+    else if (node.covered[0] > from + slack || node.covered[1] < to - slack) out.part.push(id);
+  }
+  return out;
 }

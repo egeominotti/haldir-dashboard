@@ -78,7 +78,8 @@ async fn a_real_node_that_stops_and_returns_is_told_once_each() {
     assert_eq!(left.filter(|e| e.path().is_dir()).count(), 0, "its connections are gone");
     let (stop, task) = start(home);
     tokio::time::sleep(Duration::from_secs(8)).await;
-    assert_eq!(receiver.count(), 0, "no repeats after a restart");
+    let again: Vec<_> = receiver.take().into_iter().map(|got| got.body).collect();
+    assert!(again.is_empty(), "no repeats after a restart: {again:?}");
     sshd.restart();
     haldir.restart();
     let back = next(&receiver, "back").await;
@@ -104,6 +105,32 @@ async fn new_settings_are_used_without_a_restart() {
     tokio::time::sleep(Duration::from_secs(7)).await;
     haldir.stop();
     assert_eq!(next(&receiver, "stopped").await["kind"], "haldir_stopped");
+    let _ = stop.send(());
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mistake_in_the_settings_does_not_end_the_watch() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let home = dir.path();
+    let mut haldir = Haldir::start(&bin, home);
+    let _sshd = Sshd::start(home);
+    configure(home, "aurora", &haldir);
+    let receiver = Receiver::start();
+    append(home, &format!("[alerts]\nwebhook = \"{}\"\n", receiver.url("hook")));
+    let (stop, task) = start(home);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let file = home.join(".haldir/dashboard.toml");
+    let good = fs::read_to_string(&file).unwrap();
+    append(home, "desktop = perhaps\n");
+    let told = next(&receiver, "a mistake").await;
+    assert_eq!((told["kind"].as_str(), told["node"].as_str()), (Some("settings_broken"), None));
+    haldir.stop();
+    assert_eq!(next(&receiver, "stopped").await["kind"], "haldir_stopped", "it still watches");
+    fs::write(&file, good).unwrap();
+    haldir.restart();
+    assert_eq!(next(&receiver, "back").await["kind"], "node_back");
     let _ = stop.send(());
     task.await.unwrap().unwrap();
 }
@@ -170,7 +197,8 @@ fn the_service_is_installed_replaced_and_removed_without_sudo() {
     let bin = stand_ins(dir.path());
     let refused = program(&home, &bin, &["--install"]);
     assert!(!refused.status.success() && said(&refused).contains("no nodes"), "{}", said(&refused));
-    append(&home, "[[nodes]]\nhost = \"aurora\"\n");
+    // This computer, so that nothing is contacted.
+    append(&home, "[[nodes]]\nhost = \"localhost\"\n");
     assert!(said(&program(&home, &bin, &["--install"])).contains("nowhere to send"));
     append(&home, "[alerts]\ndesktop = true\n");
     // The program runs without XDG_CONFIG_HOME, which this test may have.
@@ -185,6 +213,8 @@ fn the_service_is_installed_replaced_and_removed_without_sudo() {
         let done = program(&home, &bin, &["--install"]);
         assert!(done.status.success(), "{}", said(&done));
         assert!(said(&done).contains(file.to_str().unwrap()));
+        // There is no Haldir here, and it says so before the first alert is missed.
+        assert!(said(&done).contains("localhost: cannot be watched. There is no"), "{}", said(&done));
     }
     let text = fs::read_to_string(&file).unwrap();
     assert!(text.contains("stand ins &amp; more") || text.contains("stand ins & more"));

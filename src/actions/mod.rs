@@ -1,9 +1,13 @@
 //! Everything the dashboard can change on a node. Each action is prepared, confirmed by a person,
 //! run, and then verified by reading the node again.
 
+pub mod catalogue;
 mod change;
 pub mod engine;
+pub mod form;
 pub mod journal;
+pub mod kernel;
+pub mod mesh;
 pub mod plan;
 pub mod settings;
 pub mod target;
@@ -11,7 +15,10 @@ pub mod toml_edit;
 
 use serde::{Deserialize, Serialize};
 
+use crate::keys::Member;
 use crate::source::file::Digest;
+use crate::source::kernel::Watch;
+use mesh::PeerHost;
 use target::Target;
 
 /// Built only from checked types, so no free text ever reaches a command line.
@@ -23,6 +30,9 @@ pub enum Action {
         target: Target,
         #[serde(default)]
         mesh: bool,
+        /// Also the bans of addresses and smaller networks inside it.
+        #[serde(default)]
+        inside: bool,
     },
     Ban {
         target: Target,
@@ -44,6 +54,14 @@ pub enum Action {
     RevokeCanary {
         id: CanaryId,
     },
+    /// Files with false credentials, for whoever gets into the server.
+    Plant {
+        place: Place,
+    },
+    /// What the kernel does with programs a site should never start.
+    Kernel {
+        watch: Watch,
+    },
     Observe,
     Enforce,
     Reload,
@@ -54,6 +72,17 @@ pub enum Action {
     Configure {
         text: String,
         base: Digest,
+    },
+    /// Puts these nodes in one mesh, or adds some of them to it.
+    Link {
+        members: Vec<Member>,
+        port: Port,
+    },
+    /// Takes a node out of its mesh.
+    Unlink {
+        /// Its name here, or its address when it is not one of the nodes here.
+        node: PeerHost,
+        address: PeerHost,
     },
 }
 
@@ -71,6 +100,7 @@ impl Action {
     /// The short sentence kept in the list of activity.
     pub fn title(&self) -> String {
         match self {
+            Self::Lift { target, inside: true, .. } => format!("Unblock {target} and all inside it"),
             Self::Lift { target, .. } => format!("Unblock {target}"),
             Self::Ban { target, secs } => format!("Block {target} for {}", duration(secs.0)),
             Self::Allow { target } => format!("Never block {target}"),
@@ -79,6 +109,10 @@ impl Action {
             Self::TestAlert => "Send a test alert".into(),
             Self::NewCanary { kind } => format!("New decoy: {}", kind.words()),
             Self::RevokeCanary { id } => format!("Revoke decoy {}", id.0),
+            Self::Plant { place } => format!("Put decoy files in {}", place.dir()),
+            Self::Kernel { watch: Watch::Report } => "Let the kernel report intruders".into(),
+            Self::Kernel { watch: Watch::Stop } => "Let the kernel stop intruders".into(),
+            Self::Kernel { watch: Watch::Off } => "Take the kernel policy away".into(),
             Self::Observe => "Switch to observing".into(),
             Self::Enforce => "Switch to enforcing".into(),
             Self::Reload => "Reload the configuration".into(),
@@ -86,6 +120,11 @@ impl Action {
             Self::Update => "Update Haldir".into(),
             Self::Rollback => "Go back to the previous version".into(),
             Self::Configure { .. } => "Change the configuration".into(),
+            Self::Link { members, .. } => {
+                let names: Vec<&str> = members.iter().map(|m| m.node.as_str()).collect();
+                format!("Link {} in a mesh", names.join(", "))
+            }
+            Self::Unlink { node, .. } => format!("Take {} out of the mesh", node.0),
         }
     }
 }
@@ -107,6 +146,19 @@ impl TryFrom<u64> for BanTime {
     }
 }
 
+/// Not one of those only the system may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "u16")]
+pub struct Port(pub u16);
+
+impl TryFrom<u16> for Port {
+    type Error = &'static str;
+
+    fn try_from(port: u16) -> Result<Self, Self::Error> {
+        if port >= 1024 { Ok(Self(port)) } else { Err("choose a port from 1024 up") }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub struct CanaryId(pub String);
@@ -119,6 +171,27 @@ impl TryFrom<String> for CanaryId {
             Ok(Self(id.to_ascii_lowercase()))
         } else {
             Err("a decoy identifier has 16 hexadecimal digits")
+        }
+    }
+}
+
+/// Where an intruder looks and where nothing in normal use reads every file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Place {
+    Backups,
+    OptBackup,
+    SrvBackup,
+    Root,
+}
+
+impl Place {
+    pub const fn dir(self) -> &'static str {
+        match self {
+            Self::Backups => "/var/backups",
+            Self::OptBackup => "/opt/backup",
+            Self::SrvBackup => "/srv/backup",
+            Self::Root => "/root",
         }
     }
 }

@@ -6,8 +6,9 @@ mod support;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use haldir_dashboard::source::{ReadCommand, SafeUri};
-use support::{Dashboard, Haldir, configure, haldir_bin, recent, temp_dir};
+use haldir_dashboard::actions::{catalogue, form, toml_edit};
+use haldir_dashboard::source::{Header, Method, ReadCommand, Request, SafeText, SafeUri};
+use support::{Dashboard, Haldir, configure, haldir_bin, recent, temp_dir, version};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn this_computer_is_watched_and_answers() {
@@ -19,7 +20,8 @@ async fn this_computer_is_watched_and_answers() {
 
     let dashboard = Dashboard::open(dir.path()).await;
     let view = dashboard.live("localhost").await;
-    assert_eq!((view.version.as_deref(), view.supported), (Some("0.3.6"), true));
+    let version = version(&bin);
+    assert_eq!((view.version.as_deref(), view.supported), (Some(&*version), true));
     assert_eq!(
         (view.mode.as_deref(), view.shadow, view.live_events),
         (Some("standalone"), Some(false), true)
@@ -33,16 +35,29 @@ async fn this_computer_is_watched_and_answers() {
     let ask = |command| dashboard.ask("localhost", command);
     assert_eq!(ask(ReadCommand::Doctor).await.unwrap()["checks"][0]["name"], "binary");
     assert!(ask(ReadCommand::Canaries).await.unwrap().as_array().unwrap().len() >= 3);
-    assert_eq!(ask(ReadCommand::Mesh).await.unwrap()["local_version"], "0.3.6");
+    assert_eq!(ask(ReadCommand::Mesh).await.unwrap()["local_version"], version);
     assert_eq!(ask(ReadCommand::DeadLetters).await.unwrap(), serde_json::json!([]));
-    assert!(ask(ReadCommand::Report).await.unwrap()["timelines"].is_array());
+    assert!(ask(ReadCommand::Report { hours: 24, rows: 100 }).await.unwrap()["timelines"].is_array());
     let uri = SafeUri::parse("/a?q=1' OR 1=1--; $(reboot)").unwrap();
-    let check = ReadCommand::Check { uri: uri.clone(), ip: Some("2001:db8::9".parse().unwrap()) };
-    let answer = ask(check).await.unwrap();
+    let mut request = Request::new(uri.clone());
+    request.ip = Some("2001:db8::9".parse().unwrap());
+    let answer = ask(ReadCommand::Check(Box::new(request))).await.unwrap();
     assert_eq!(
         (answer["uri"].as_str(), answer["client_ip"].as_str()),
         (Some(uri.as_str()), Some("2001:db8::9"))
     );
+    // Whatever is typed arrives as it is, and nothing of it runs.
+    let ran = dir.path().join("ran");
+    let nasty =
+        format!("-x' ; touch {0}; $(touch {0}) `touch {0}` \"\n{{{{7*7}}}} ' OR 1=1 --", ran.display());
+    let text = |raw: &str| SafeText::try_from(raw.to_owned()).unwrap();
+    let mut request = Request::new(SafeUri::parse("/login").unwrap());
+    request.method = Method::Post;
+    request.headers = vec![Header::try_from(format!("X-A: {}", nasty.replace('\n', " "))).unwrap()];
+    request.body = Some(text(&nasty));
+    let answer = ask(ReadCommand::Check(Box::new(request))).await.unwrap();
+    assert_ne!(answer["decision"], "allow", "{answer}");
+    assert!(!ran.exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -66,6 +81,37 @@ async fn another_version_stays_visible_but_is_not_supported() {
     let dashboard = Dashboard::open(dir.path()).await;
     let view = dashboard.live("localhost").await;
     assert_eq!((view.version.as_deref(), view.supported), (Some("0.4.0"), false));
+}
+
+/// The form offers what Haldir really has: a file with every default is accepted, and so is every
+/// choice in the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catalogue_matches_the_real_program() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let haldir = Haldir::start(&bin, dir.path());
+    configure(dir.path(), "localhost", &haldir);
+    let dashboard = Dashboard::open(dir.path()).await;
+    dashboard.live("localhost").await;
+    let source = dashboard.source("localhost").await;
+    let node = source.remote().unwrap();
+    let patch = |v: &str| v.rsplit('.').next().and_then(|p| p.parse::<u32>().ok()).unwrap();
+    let ours = patch(&version(&bin));
+    let known = || catalogue::all().iter().filter(|s| s.since.as_deref().is_none_or(|v| patch(v) <= ours));
+    let defaults = known().filter_map(|s| Some((s.name.clone(), s.default.clone()?))).collect();
+    let all = form::set("", &defaults).unwrap();
+    node.check_config(&all).await.map_err(|why| why.text()).unwrap();
+    assert!(toml_edit::needs_restart("", &all).unwrap().is_empty());
+    for setting in known().filter(|s| s.name != "enforce.alert_format") {
+        for choice in setting.choices.iter().flatten() {
+            let text = form::set(&all, &[(setting.name.clone(), choice.as_str().into())].into()).unwrap();
+            let taken = node.check_config(&text).await.map_err(|why| why.text());
+            // A choice can need another setting, but it is never unknown.
+            assert!(!taken.is_err_and(|why| why.contains("unknown variant")), "{} = {choice}", setting.name);
+        }
+    }
+    let wrong = node.check_config("mode = \"standalone\"\nnonsense = 1\n").await;
+    assert_eq!(wrong.map_err(|why| why.text()), Err("line 2: unknown field `nonsense`".to_owned()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

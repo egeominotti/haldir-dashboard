@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::alert::{Alert, spell};
 use super::decide::Decider;
+use super::versions::Known;
 use super::webhook::{Outcome, Webhook};
 use crate::config;
 
@@ -16,7 +17,7 @@ const MAX: usize = 100;
 /// Until then a message is news. After that it says how old it is.
 const OLD_MS: u64 = 120_000;
 const FIRST_PAUSE_MS: u64 = 15_000;
-const LAST_PAUSE_MS: u64 = 300_000;
+const LAST_PAUSE_MS: u64 = 120_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -37,6 +38,15 @@ impl Message {
         Self { at: now, kind: "test".into(), node: None, text: text.into() }
     }
 
+    fn dropped(count: u64, now: u64) -> Self {
+        let (what, were) = if count == 1 { ("message", "was") } else { ("messages", "were") };
+        let text = format!(
+            "{count} older {what} from Haldir Dashboard did not get through and {were} dropped. Look at the page \
+             of the dashboard for what happened."
+        );
+        Self { at: now, kind: "messages_dropped".into(), node: None, text }
+    }
+
     pub fn text(&self, now: u64) -> String {
         match now.saturating_sub(self.at) {
             age if age >= OLD_MS => format!("{} ago: {}", spell(age), self.text),
@@ -45,16 +55,33 @@ impl Message {
     }
 }
 
+/// The last message that did not arrive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failed {
+    pub at: u64,
+    pub why: String,
+    /// The receiver will never take it, so it was dropped.
+    pub lost: bool,
+}
+
 /// Everything worth keeping between two runs.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Memory {
     pub decider: Decider,
+    pub(super) versions: Known,
     waiting: VecDeque<Message>,
+    /// Messages that had to go, which nobody was told yet.
+    dropped: u64,
+    /// Until one arrives.
+    pub failed: Option<Failed>,
     #[serde(skip)]
     file: PathBuf,
     #[serde(skip)]
     saved: String,
+    /// Why it was not saved, once said.
+    #[serde(skip)]
+    unsaved: Option<String>,
     #[serde(skip)]
     next_try: u64,
     #[serde(skip)]
@@ -69,8 +96,16 @@ impl Memory {
         Self { file: file.to_path_buf(), saved: text, ..memory }
     }
 
-    /// Writes the file when something changed.
-    pub fn save(&mut self) -> Result<(), String> {
+    /// Writes the file when something changed. Returns why that did not work, once for each reason:
+    /// it is tried again every few seconds.
+    pub fn save(&mut self) -> Option<String> {
+        let why = self.write().err();
+        let news = why.clone().filter(|_| why != self.unsaved);
+        self.unsaved = why;
+        news
+    }
+
+    fn write(&mut self) -> Result<(), String> {
         let text = serde_json::to_string(self).map_err(|err| err.to_string())?;
         if text != self.saved {
             config::replace(&self.file, &text)
@@ -84,12 +119,34 @@ impl Memory {
         self.waiting.push_back(message);
         while self.waiting.len() > MAX {
             self.waiting.pop_front();
+            self.dropped += 1;
         }
+    }
+
+    /// The next message, and whether it is about those that were dropped.
+    fn next(&self, now: u64) -> Option<(Message, bool)> {
+        match self.dropped {
+            0 => Some((self.waiting.front()?.clone(), false)),
+            count => Some((Message::dropped(count, now), true)),
+        }
+    }
+
+    fn is_done(&mut self, about_dropped: bool) {
+        if about_dropped {
+            self.dropped = 0;
+        } else {
+            self.waiting.pop_front();
+        }
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
     }
 
     /// Without a webhook there is nobody to wait for.
     pub fn forget(&mut self) {
         self.waiting.clear();
+        (self.dropped, self.failed) = (0, None);
     }
 
     pub fn try_now(&mut self) {
@@ -102,23 +159,30 @@ impl Memory {
         if now < self.next_try && self.next_try - now <= LAST_PAUSE_MS {
             return None;
         }
-        let outcome = webhook.send(self.waiting.front()?, now).await;
+        let (message, about_dropped) = self.next(now)?;
+        let outcome = webhook.send(&message, now).await;
         match outcome {
             Outcome::Later(why) => {
                 let first = self.pause == 0;
                 self.pause = (self.pause * 2).clamp(FIRST_PAUSE_MS, LAST_PAUSE_MS);
                 self.next_try = now + self.pause;
-                first.then(|| format!("The webhook cannot be reached, messages will wait: {why}."))
+                let said = first.then(|| format!("The webhook did not take a message, so it waits: {why}."));
+                let at = self.failed.as_ref().map_or(now, |f| f.at);
+                self.failed = Some(Failed { at, why, lost: false });
+                said
             }
             Outcome::Sent => {
                 let waited = self.pause > 0;
-                self.waiting.pop_front();
+                self.failed = None;
+                self.is_done(about_dropped);
                 self.try_now();
                 waited.then(|| "The webhook works again.".to_owned())
             }
             Outcome::Refused(why) => {
-                self.waiting.pop_front();
-                Some(format!("The webhook refused a message: {why}."))
+                self.is_done(about_dropped);
+                let said = format!("The webhook refused a message: {why}.");
+                self.failed = Some(Failed { at: now, why, lost: true });
+                Some(said)
             }
         }
     }

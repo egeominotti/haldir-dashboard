@@ -1,13 +1,17 @@
 //! `~/.haldir/dashboard.toml`: which nodes to watch and, when needed, where Haldir lives on them.
 
+mod edit;
+
 use std::fs;
-use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::watch::webhook::Webhook;
+pub(crate) use edit::replace;
+pub use edit::{AlertChanges, add, remove, set_alerts, update};
 
 /// The name of this computer in the list of nodes. It is reached without ssh.
 pub const THIS_COMPUTER: &str = "localhost";
@@ -24,12 +28,22 @@ pub struct Config {
 }
 
 /// Where `haldir-dashboard watch` sends its messages.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Alerts {
     pub webhook: Option<Webhook>,
     /// Notifications on this computer.
     pub desktop: bool,
+    /// Also about intruders and bursts of attacks, not only about the nodes.
+    pub attacks: bool,
+    /// Also about new versions of Haldir, which a node looks for once a day.
+    pub versions: bool,
+}
+
+impl Default for Alerts {
+    fn default() -> Self {
+        Self { webhook: None, desktop: false, attacks: true, versions: false }
+    }
 }
 
 impl Alerts {
@@ -39,7 +53,7 @@ impl Alerts {
 }
 
 /// Only `host` is needed when Haldir runs as the systemd service `haldir`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
     /// An alias from the ssh configuration, or `localhost`.
@@ -50,11 +64,13 @@ pub struct NodeConfig {
     pub binary: Option<RemotePath>,
     /// User that runs Haldir on the node.
     pub user: Option<UserName>,
+    /// Name of its systemd service, when it is not `haldir`.
+    pub service: Option<UnitName>,
 }
 
 impl NodeConfig {
     pub const fn new(host: Host) -> Self {
-        Self { host, config: None, binary: None, user: None }
+        Self { host, config: None, binary: None, user: None, service: None }
     }
 
     pub fn is_local(&self) -> bool {
@@ -65,7 +81,7 @@ impl NodeConfig {
 macro_rules! checked_text {
     ($(#[$doc:meta])* $name:ident, $valid:expr, $wrong:literal) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[serde(try_from = "String")]
         pub struct $name(String);
 
@@ -95,11 +111,14 @@ checked_text!(
     /// `ProxyCommand` and `Match exec`.
     Host,
     |t| {
-        t.len() <= 253
-            && t.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        // `server` or `user@server`.
+        let name = |t: &str| {
+            t.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        t.len() <= 253 && t.split_once('@').map_or_else(|| name(t), |(user, host)| name(user) && name(host))
     },
-    "`{}` cannot be used as a host: only letters, digits, dots, dashes and underscores are accepted."
+    "`{}` cannot be used as a host: write a name of your ssh configuration, `server` or `user@server`."
 );
 
 checked_text!(
@@ -116,6 +135,16 @@ checked_text!(
             && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     },
     "`{}` is not a user name."
+);
+
+checked_text!(
+    UnitName,
+    |t| {
+        t.len() <= 128
+            && t.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"._@-".contains(&b))
+    },
+    "`{}` is not the name of a service."
 );
 
 /// A missing file means no nodes yet. Anything else that cannot be understood is an error.
@@ -161,50 +190,4 @@ fn explain(text: &str, err: &toml::de::Error) -> String {
 
 pub fn others_can_read(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
-}
-
-/// Adds the hosts that are not listed yet. New entries go at the end of the text, so comments
-/// and settings written by hand stay as they are.
-pub fn add(path: &Path, hosts: &[Host]) -> Result<Config, String> {
-    let mut text = read(path)?;
-    let mut config = parse(path, &text)?;
-    let before = config.nodes.len();
-    for host in hosts {
-        if config.nodes.iter().all(|n| n.host != *host) {
-            config.nodes.push(NodeConfig::new(host.clone()));
-            let gap = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
-            text.push_str(&format!("{gap}\n[[nodes]]\nhost = \"{}\"\n", host.as_str()));
-        }
-    }
-    if config.nodes.len() == before {
-        return Ok(config);
-    }
-    if parse(path, &text).as_ref() != Ok(&config) {
-        return Err(format!(
-            "Nodes cannot be added to {} automatically. Write them as `[[nodes]]` tables.",
-            path.display()
-        ));
-    }
-    replace(path, &text).map_err(|err| format!("Cannot save {}: {err}.", path.display()))?;
-    Ok(config)
-}
-
-/// Replaces a private file in one step, so a crash leaves the old or the new one and never half.
-pub(crate) fn replace(path: &Path, text: &str) -> std::io::Result<()> {
-    // Follows a link, as people keep these files in a dotfiles repository.
-    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let dir = path.parent().unwrap_or(Path::new("/"));
-    fs::create_dir_all(dir)?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temporary = dir.join(format!(".{name}.{}", std::process::id()));
-    let _ = fs::remove_file(&temporary);
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
-    let done = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&temporary, &path));
-    if done.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    done
 }

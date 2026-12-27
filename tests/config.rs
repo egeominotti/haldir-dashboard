@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use haldir_dashboard::config::{self, Host, NodeConfig, RemotePath, UserName};
+use haldir_dashboard::config::{self, AlertChanges, Host, NodeConfig, RemotePath, UnitName, UserName};
 use haldir_dashboard::setup;
 use tempfile::TempDir;
 
@@ -116,4 +116,79 @@ fn only_concrete_aliases_are_offered() {
     hosts.retain(|h| h != "localhost");
     assert_eq!(hosts, ["elsewhere", "first"]);
     assert!(setup::hosts(&home.path().join("nobody"), None).iter().all(|h| h == "localhost"));
+}
+
+#[test]
+fn a_node_can_leave_or_move() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("dashboard.toml");
+    let written = "# mine\n[[nodes]]\nhost = \"aurora\" # main\nuser = \"trap\"\n\n[[nodes]]\nhost = \"borea\"\n\n[alerts]\ndesktop = true\n";
+    fs::write(&path, written).unwrap();
+    let config = Some(RemotePath::parse("/srv/h.toml").unwrap());
+    let moved = NodeConfig { config, ..NodeConfig::new(host("aurora")) };
+    assert_eq!(config::update(&path, &moved).unwrap().nodes[0], moved);
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text, written.replace("user = \"trap\"", "config = \"/srv/h.toml\""));
+    assert!(config::update(&path, &NodeConfig::new(host("cirrus"))).is_err());
+
+    let left = config::remove(&path, &host("aurora")).unwrap();
+    assert_eq!(left.nodes, [NodeConfig::new(host("borea"))]);
+    assert!(left.alerts.desktop);
+    assert!(config::remove(&path, &host("borea")).unwrap().nodes.is_empty());
+    config::add(&path, &[host("delta")]).unwrap();
+    assert_eq!(config::load(&path).unwrap().nodes.len(), 1);
+}
+
+/// What a person wrote around the settings is theirs.
+#[test]
+fn comments_and_line_ends_outlive_every_change() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("dashboard.toml");
+    let before = "# Our fleet\n# Ask Anna first\n\n# the web server\n[[nodes]]\nhost = \"aurora\"\nservice = \"haldir\" # \
+                  not the usual one\n\n# the database\n[[nodes]]\nhost = \"borea\"\n\n# at night too\n[alerts]\n# on \
+                  this Mac\ndesktop = true # and nowhere else\n";
+    for ends in ["\n", "\r\n"] {
+        let on_disk = |text: &str| text.replace('\n', ends);
+        fs::write(&path, on_disk(before)).unwrap();
+        let mut node = NodeConfig::new(host("aurora"));
+        node.service = Some(UnitName::parse("other").unwrap());
+        config::update(&path, &node).unwrap();
+        config::set_alerts(&path, &AlertChanges { desktop: Some(false), ..Default::default() }).unwrap();
+        let changed = before.replace("\"haldir\"", "\"other\"").replace("= true", "= false");
+        assert_eq!(fs::read_to_string(&path).unwrap(), on_disk(&changed));
+        config::remove(&path, &host("aurora")).unwrap();
+        let (_, rest) = changed.split_once("# the database").unwrap();
+        let left = format!("# Our fleet\n# Ask Anna first\n\n# the database{rest}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), on_disk(&left));
+        config::add(&path, &[host("cirrus")]).unwrap();
+        let more = format!("{left}\n[[nodes]]\nhost = \"cirrus\"\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), on_disk(&more));
+    }
+    fs::write(&path, "# Our fleet\n[[nodes]]\nhost = \"aurora\"\n").unwrap();
+    config::remove(&path, &host("aurora")).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# Our fleet\n\n");
+}
+
+#[test]
+fn alerts_are_set_without_showing_the_address() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(".haldir/dashboard.toml");
+    let secret = "https://hooks.slack.com/services/T0/B0/hidden";
+    let set = |webhook: Option<&str>, desktop: bool| {
+        let (webhook, desktop) = (webhook.map(str::to_owned), Some(desktop));
+        config::set_alerts(&path, &AlertChanges { webhook, desktop, ..Default::default() })
+    };
+    assert!(set(Some(secret), false).unwrap().alerts.webhook.is_some());
+    let kept = set(None, true).unwrap().alerts;
+    assert!(kept.webhook.is_some() && kept.desktop);
+    let wrong = set(Some("http://example.org/hidden"), true).unwrap_err();
+    assert!(wrong.contains("https://") && !wrong.contains("hidden"), "{wrong}");
+    assert!(fs::read_to_string(&path).unwrap().contains(secret), "a refused address changes nothing");
+    let versions =
+        |on| config::set_alerts(&path, &AlertChanges { versions: on, ..Default::default() }).unwrap().alerts;
+    assert!(!versions(None).versions && versions(Some(true)).versions, "only for who asks for it");
+    let kept = versions(None);
+    assert!(kept.versions && kept.attacks && kept.desktop && kept.webhook.is_some(), "the rest stays");
+    assert!(!set(Some(" "), false).unwrap().alerts.any());
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
 }

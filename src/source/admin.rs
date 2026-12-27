@@ -11,7 +11,12 @@ use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpStream, UnixStream};
 
+use super::taken::Reloads;
+
 const LIMIT: Duration = Duration::from_secs(8);
+pub const BANS: &str = "/_haldir/admin/bans";
+/// Many bans take several megabytes, and a connection can be slow.
+const BANS_LIMIT: Duration = Duration::from_secs(40);
 /// Tens of thousands of bans fit.
 const MAX_BODY: usize = 16 << 20;
 
@@ -42,7 +47,8 @@ impl Admin {
     }
 
     pub async fn get(&mut self, path: &str) -> Result<String, AdminError> {
-        let result = tokio::time::timeout(LIMIT, async {
+        let limit = if path == BANS { BANS_LIMIT } else { LIMIT };
+        let result = tokio::time::timeout(limit, async {
             // A connection kept from last time may have been closed by the other side.
             let kept = self.open.is_some();
             match self.ask(path).await {
@@ -55,6 +61,15 @@ impl Admin {
             self.open = None;
         }
         result
+    }
+
+    pub(super) async fn reloads(&mut self) -> Reloads {
+        match self.get("/metrics").await {
+            // Counted from the first one on.
+            Ok(text) => Reloads::Count(crate::parse::metrics(&text).reloads.unwrap_or(0)),
+            Err(AdminError::Refused(_)) => Reloads::Hidden,
+            Err(AdminError::Closed | AdminError::Silent) => Reloads::Unknown,
+        }
     }
 
     async fn ask(&mut self, path: &str) -> Result<String, AdminError> {

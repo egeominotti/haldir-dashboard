@@ -61,5 +61,5 @@
   .chart { position: relative; }
   svg { display: block; width: 100%; height: 88px; }
   .tip { top: -8px; }
-  .axis { display: flex; justify-content: space-between; color: var(--dim); font-size: 12px; margin-top: 4px; }
+  .axis { display: flex; justify-content: space-between; color: var(--dim); font-size: .75rem; margin-top: 4px; }
 </style>

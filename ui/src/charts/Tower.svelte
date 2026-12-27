@@ -4,6 +4,7 @@
   import { box, iso } from '../lib/iso';
   import { calm } from '../lib/theme.svelte';
   import type { Counts, NodeView, Verdict } from '../lib/types';
+  import { stance } from '../lib/words';
 
   type Drop = { key: number; verdict: Verdict };
   let { node, counts, known, x, y, size, max, note, selected, fast, drops, onselect, onlanded }: {
@@ -37,7 +38,7 @@
   </g>
 {/snippet}
 
-<g class="node" role="button" tabindex="0" aria-pressed={selected} aria-label="{node.id}, {observing ? 'observing' : 'enforcing'}, {note}" onclick={onselect}
+<g class="node" role="button" tabindex="0" aria-pressed={selected} aria-label="{node.id}, {stance(node.shadow)}, {note}" onclick={onselect}
   onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), onselect())}>
   {@render faces(plate, selected ? 'var(--ok)' : known ? 'var(--ink)' : 'var(--dim)', 'transparent', observing, 'plate')}
   {#if low.current > 0.004}{@render faces(lower, !known ? 'var(--dim)' : observing ? 'var(--muted)' : 'var(--warn)', known && !observing ? 'var(--warnf)' : 'transparent', observing)}{/if}
@@ -53,6 +54,7 @@
   .node { cursor: pointer; outline: none; }
   .faces { stroke-width: 1.4; stroke-linejoin: round; }
   .node:hover :global(.plate), .node:focus-visible :global(.plate) { fill: var(--panel2); }
+  .node:focus-visible :global(.faces) { stroke: var(--ok); stroke-width: 2.4; }
   .node[aria-pressed='true'] :global(.plate) { fill: var(--sel); }
   .drop { stroke: var(--bg); stroke-width: .8; fill: var(--ink); animation: fall 620ms cubic-bezier(.5, 0, .9, .6) forwards; }
   .drop.trapped { fill: var(--warn); }

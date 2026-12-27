@@ -5,11 +5,12 @@
   import Mark from '../components/Mark.svelte';
   import Stream from '../components/Stream.svelte';
   import { get } from '../lib/api';
-  import { clock, count, HOUR } from '../lib/format';
+  import { clock, count, HOUR, spell } from '../lib/format';
   import { live } from '../lib/load.svelte';
-  import { aligned, threats, trailing } from '../lib/series';
+  import { aligned, blind, covers, threats, trailing } from '../lib/series';
   import { fleet, HISTORY, view } from '../lib/store.svelte';
   import type { NodeView, Series } from '../lib/types';
+  import { stance } from '../lib/words';
 
   const FIVE_MINUTES = 288;
   const data = live((signal) => {
@@ -35,21 +36,31 @@
     }
     return [];
   });
+  /** Nodes about which nothing, or not everything, is known for the hour shown. */
+  const unknown = $derived(data.value ? blind(data.value, (view.moment ?? fleet.now) - HOUR, view.moment ?? fleet.now) : { none: [], part: [] });
+  /** Nodes whose numbers do not go back an hour. */
+  const short = $derived(view.moment === null ? fleet.live.filter((n) => covers(n, fleet.now) !== null) : []);
+  const nothing = $derived(view.moment === null ? !fleet.live.length : unknown.none.length === fleet.nodes.length);
+  const observers = $derived(counts.some((c) => c.node.shadow));
   const away = $derived(fleet.silent.map((n) => n.id));
-  const mode = (n: NodeView) => (n.link === 'connecting' ? 'connecting' : n.link !== 'live' ? 'no answer' : n.shadow ? 'observing' : 'enforcing');
+  const mode = (n: NodeView) => (n.stopped ? 'Haldir is down' : n.link === 'connecting' ? 'connecting' : n.link !== 'live' ? 'no answer' : stance(n.shadow));
 </script>
 
-{#snippet names(ids: string[])}{#each ids as id, i (id)}{i ? (i === ids.length - 1 ? ' and ' : ', ') : ''}<button class="word" onclick={() => view.selectNode(id)}>{id}</button>{/each}{/snippet}
+{#snippet names(ids: string[])}{const shown = $derived(ids.length > 4 ? ids.slice(0, 3) : ids)}{const rest = $derived(ids.length - shown.length)}{#each shown as id, i (id)}{i ? (i === shown.length - 1 && !rest ? ' and ' : ', ') : ''}<button class="word" onclick={() => view.selectNode(id)}>{id}</button>{/each}{#if rest}&nbsp;and {rest} more{/if}{/snippet}
 
 <div class="fleet">
+  <h1 class="sr">Fleet</h1>
   <p class="lead">
     {view.moment === null ? 'In the last hour' : `In the hour before ${clock(view.moment, false)},`}
-    {#if threats(total) === 0}nothing suspicious reached the fleet.
+    {#if threats(total) === 0}{nothing ? 'nothing is known about any node.' : 'nothing suspicious reached the fleet.'}
     {:else}
       <b>{count(total.trapped)}</b> {total.trapped === 1 ? 'request was' : 'requests were'} trapped and <b>{count(total.dropped)}</b> dropped{#if mostly.length}, mostly on {@render names(mostly)}{/if}.
-      {#if total.seen}Observing nodes saw <b>{count(total.seen)}</b> more and let them through.{/if}
+      {#if total.seen}{observers ? 'Nodes that only observe' : 'Rules that only observe'} saw <b>{count(total.seen)}</b> more and let them through.{/if}
     {/if}
-    {#if away.length && view.moment === null}{@render names(away)} {away.length === 1 ? 'is not answering, so its' : 'are not answering, so their'} latest numbers are missing.{/if}
+    {#if view.moment !== null && !nothing && unknown.none.length}There is no data from {@render names(unknown.none)}.{/if}
+    {#if view.moment !== null}The list below shows the present.{/if}
+    {#if short.length}What is known of {@render names(short.map((n) => n.id))} is shorter: {short.length === 1 ? 'the last' : 'at least the last'} {spell(Math.min(...short.map((n) => covers(n, fleet.now) ?? HOUR)))}.{/if}
+    {#if away.length && view.moment === null && (!nothing || threats(total))}{@render names(away)} {away.length === 1 ? 'is not answering, so its' : 'are not answering, so their'} latest numbers are missing.{/if}
   </p>
   <div class="list">
     {#each counts as c (c.node.id)}
@@ -66,20 +77,22 @@
 </div>
 
 <style>
-  .fleet { display: flex; flex-direction: column; min-height: 0; flex: 1; }
-  .lead { padding: 18px 24px 0; font-size: 15px; line-height: 1.65; max-width: 96ch; }
+  .fleet { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow: auto; }
+  /* With large text not everything fits, and then all of it scrolls. */
+  .fleet > :global(.stream) { flex-shrink: 0; min-height: 14rem; }
+  .lead { padding: 18px 24px 0; font-size: .9375rem; line-height: 1.65; max-width: 96ch; }
   .scene { flex: 0 1 44%; min-height: 230px; padding: 0 12px; }
-  .key { display: flex; gap: 4px 22px; padding: 0 24px 12px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
+  .key { display: flex; gap: 4px 22px; padding: 0 24px 12px; color: var(--muted); font-size: .75rem; flex-wrap: wrap; }
   .key i { display: inline-block; width: 20px; border-top: 1.5px solid var(--muted); vertical-align: middle; margin-right: 7px; }
   .key i.dashed { border-top-style: dashed; }
   .list { display: none; }
   @media (max-width: 900px) {
-    .fleet { overflow: auto; display: block; }
+    .fleet { display: block; }
     .fleet > :global(.stream) { height: 72vh; }
     .scene, .key { display: none; }
     .lead { padding: 16px; }
     .list { display: block; }
-    .list button { display: grid; grid-template-columns: 1fr auto 60px; gap: 14px; width: 100%; padding: 10px 16px; border-top: 1px solid var(--line); }
+    .list button { display: grid; grid-template-columns: 1fr auto 3.75rem; gap: 14px; width: 100%; padding: 10px 16px; border-top: 1px solid var(--line); }
     .list button > :last-child { text-align: right; }
     .id { color: var(--ink); }
   }

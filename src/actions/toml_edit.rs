@@ -1,8 +1,11 @@
 //! Small changes to `haldir.toml` that leave comments, order and everything else as they were.
 
+use std::collections::BTreeSet;
+
 use ::toml_edit::{Array, DocumentMut, Item, Value, value};
 
 use super::target::Target;
+use super::{catalogue, form};
 
 type Edited = Result<String, String>;
 
@@ -64,50 +67,27 @@ pub fn observe(text: &str, on: bool) -> Edited {
     Ok(doc.to_string())
 }
 
-/// Settings that Haldir only reads when it starts, as in its own `reload.rs`.
-const AT_START: [&str; 31] = [
-    "mode",
-    "http.enabled",
-    "http.listen_addr",
-    "http.admin_listen_addr",
-    "http.check_listen_addr",
-    "http.peer_listen_addr",
-    "http.upstream_url",
-    "http.proxy_protocol_v2",
-    "http.enable_http3",
-    "http.http3_listen_addr",
-    "http.inline_proxy_permits",
-    "http.tarpit_permits",
-    "sentinel.enabled",
-    "sentinel.socket_path",
-    "sentinel.secret_env",
-    "sentinel.queue_capacity",
-    "ssh.enabled",
-    "ssh.listen_addr",
-    "ssh.banner",
-    "ssh.host_key_path",
-    "ssh.proxy_protocol_v2",
-    "ssh.ssh_tarpit_permits",
-    "ssh.max_session_duration_secs",
-    "storage",
-    "llm",
-    "enforce",
-    "tetragon",
-    "decoy_services",
-    "observability",
-    // Only turning them on or off matters, but the difference is not worth explaining.
-    "http.tls_cert_path",
-    "http.peer_tls_cert_path",
-];
-
-/// Changed settings that need a restart. `None` when one of the texts is not valid.
-pub fn needs_restart(old: &str, new: &str) -> Option<Vec<&'static str>> {
-    let (old, new) = (old.parse::<toml::Table>().ok()?, new.parse::<toml::Table>().ok()?);
-    let at = |table: &toml::Table, path: &str| match path.split_once('.') {
-        Some((section, key)) => table.get(section).and_then(|s| s.get(key)).cloned(),
-        None => table.get(path).cloned(),
-    };
-    Some(AT_START.into_iter().filter(|path| at(&old, path) != at(&new, path)).collect())
+/// Changed settings that Haldir only reads when it starts. Leaving one out is the same as writing
+/// its default. `None` when one of the texts is not valid.
+pub fn needs_restart(old: &str, new: &str) -> Option<Vec<String>> {
+    // Turning these on or off needs a restart, another path does not.
+    const ON_OR_OFF: [&str; 2] = ["http.tls_cert_path", "http.peer_tls_cert_path"];
+    let (mut old, mut new) = (form::values(old).ok()?, form::values(new).ok()?);
+    let mut out = Vec::new();
+    for setting in catalogue::all() {
+        let name = setting.name.as_str();
+        let default = || setting.default.clone();
+        let was = old.remove(name).or_else(default);
+        let will = new.remove(name).or_else(default);
+        let differs = if ON_OR_OFF.contains(&name) { was.is_some() != will.is_some() } else { was != will };
+        if setting.restart && differs {
+            out.push(name.to_owned());
+        }
+    }
+    // What this list does not know may need it.
+    let names: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    out.extend(names.into_iter().filter(|name| old.get(*name) != new.get(*name)).cloned());
+    Some(out)
 }
 
 /// The lines that change, with two lines around them. `None` marks a jump.
@@ -221,8 +201,12 @@ mod tests {
         assert_eq!(changed("enabled = true", "enabled = false"), ["http.enabled"]);
         assert_eq!(
             needs_restart(TOML, &format!("{TOML}[storage]\nretention_days = 9\n")).unwrap(),
-            ["storage"]
+            ["storage.retention_days"]
         );
+        // The same as before, written out.
+        let same = needs_restart(TOML, &format!("{TOML}[storage]\nretention_days = 30\n")).unwrap();
+        assert!(same.is_empty(), "{same:?}");
+        assert_eq!(needs_restart(TOML, &format!("{TOML}[brand]\nnew = 1\n")).unwrap(), ["brand.new"]);
         assert!(needs_restart(TOML, "nonsense = [").is_none());
     }
 

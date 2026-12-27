@@ -1,8 +1,8 @@
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::{ApiError, App, fleet::source};
@@ -11,7 +11,6 @@ use crate::actions::plan::sentence;
 use crate::actions::target::Target;
 use crate::actions::{Action, Outcome};
 use crate::lookup::{self, Lookup};
-use crate::source::file::Digest;
 
 #[derive(Deserialize)]
 pub struct PrepareBody {
@@ -42,7 +41,7 @@ pub async fn prepare(
 }
 
 /// The reason alone, without the position in the JSON that nobody typed.
-fn explain(err: &JsonRejection) -> String {
+pub(super) fn explain(err: &JsonRejection) -> String {
     let text = err.body_text();
     let text = text.rsplit("target type: ").next().unwrap_or_default();
     let text = text.strip_prefix("action: ").unwrap_or(text);
@@ -73,18 +72,4 @@ pub async fn address(
 ) -> Result<Json<Lookup>, ApiError> {
     let target = Target::parse(&query.q).map_err(|text| ApiError(StatusCode::BAD_REQUEST, text))?;
     Ok(Json(lookup::lookup(&app.fleet, target)))
-}
-
-#[derive(Serialize)]
-pub struct ConfigText {
-    text: String,
-    base: Digest,
-}
-
-/// Haldir keeps its keys elsewhere, but the file can hold private addresses: it is read only
-/// when a person opens it.
-pub async fn config(State(app): State<App>, Path(id): Path<String>) -> Result<Json<ConfigText>, ApiError> {
-    let text = source(&app, &id).await?.read_config().await;
-    let text = text.map_err(|why| ApiError(StatusCode::BAD_GATEWAY, sentence(why)))?;
-    Ok(Json(ConfigText { base: Digest::of(&text), text }))
 }

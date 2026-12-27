@@ -7,6 +7,7 @@ use crate::actions::plan::Work;
 use crate::actions::target::Target;
 use crate::actions::{Action, Outcome, Status, toml_edit};
 use crate::model::{Ban, ThreatEvent, Verdict, now_ms};
+use crate::source::text::TextCommand;
 use crate::state::Fleet;
 
 pub(super) const OFFICE: &str = "192.0.2.0/28";
@@ -35,11 +36,23 @@ impl DemoNode {
         self.config.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    pub fn text(&self, command: TextCommand) -> Result<String, String> {
+        match command {
+            TextCommand::Bait(_) | TextCommand::WordPressPlugin => {
+                Ok("<!-- Invented for the demo. A real node writes a snippet of its own here. -->\n".into())
+            }
+            TextCommand::Report { .. } => Err("This is a demo. Connect a node to get its report.".into()),
+        }
+    }
+
     pub fn act(&self, fleet: &Fleet, action: &Action, work: &Work) -> Result<Outcome, String> {
         let id = self.spec.id;
         let mut bans = fleet.lock().bans.get(id).cloned().unwrap_or_default();
         let is = |b: &Ban, target: Target| Target::parse(&b.target) == Ok(target);
         match action {
+            Action::Lift { target, inside: true, .. } => {
+                bans.retain(|b| !Target::parse(&b.target).is_ok_and(|net| target.covers(net)));
+            }
             Action::Lift { target, .. } | Action::Allow { target } => bans.retain(|b| !is(b, *target)),
             Action::Ban { target, secs } => {
                 bans.retain(|b| !is(b, *target));

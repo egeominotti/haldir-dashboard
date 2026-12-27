@@ -3,14 +3,12 @@
 use std::time::Duration;
 
 use serde::Deserialize;
+use tokio::time::sleep;
 
 use super::admin::{Admin, AdminError};
-use super::apply::Apply;
 use super::remote::Remote;
-use super::trouble::{AWAY, Trouble, again, eventually};
-use crate::actions::target::Target;
+use super::trouble::{AWAY, LOOK, Trouble, again};
 use crate::actions::{CanaryKind, Outcome, Status};
-use crate::model::Ban;
 use crate::parse::{self, clean};
 
 pub(super) const LIMIT: Duration = Duration::from_secs(30);
@@ -29,6 +27,9 @@ impl Ran {
 
     /// Why it failed, in the words of the program.
     pub fn reason(&self) -> String {
+        if let Some(why) = complaint(&self.error) {
+            return why;
+        }
         let line =
             self.error.lines().rev().chain(self.text.lines().rev()).map(str::trim).find(|l| !l.is_empty());
         clean(
@@ -41,6 +42,44 @@ impl Ran {
     }
 }
 
+/// What Haldir says went wrong, out of its answer or its log. About a mistake in the file it says
+/// where first and what last, with the line itself in between: that one can hold a secret.
+pub(super) fn complaint(said: &str) -> Option<String> {
+    // systemd writes in the same log, and what follows its words is another matter.
+    let of_systemd = |l: &str| {
+        l.contains(".service: ")
+            || ["Started ", "Starting ", "Stopped ", "Stopping "].iter().any(|word| l.starts_with(word))
+    };
+    let mut found: Vec<String> = Vec::new();
+    let mut goes_on = false;
+    for line in said.lines() {
+        if let Ok(record) = serde_json::from_str::<serde_json::Value>(line) {
+            if let Some(why) = record.get("error").and_then(serde_json::Value::as_str) {
+                found = why.lines().map(str::to_owned).collect();
+            }
+            goes_on = false;
+        } else if let Some(why) = line.strip_prefix("error: ").or_else(|| line.strip_prefix("Error: ")) {
+            found = vec![why.to_owned()];
+            goes_on = true;
+        } else if of_systemd(line) {
+            goes_on = false;
+        } else if goes_on {
+            found.push(line.to_owned());
+        }
+    }
+    let first = found.first()?.trim_start_matches("configuration error: ");
+    let at = found.iter().find_map(|l| {
+        let (_, rest) = l.split_once(" at line ")?;
+        rest.split(|c: char| !c.is_ascii_digit()).next().filter(|n| !n.is_empty())
+    });
+    let last = found.iter().rev().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or(first);
+    let what = match at {
+        Some(line) => format!("line {line}: {}", last.split(", expected one of").next().unwrap_or(last)),
+        None => first.to_owned(),
+    };
+    Some(clean(what.trim().trim_end_matches('.'), 700)).filter(|w| !w.is_empty())
+}
+
 /// A status and what to tell the reader.
 pub type Ended = (Status, String);
 
@@ -48,8 +87,11 @@ pub type Ended = (Status, String);
 pub struct Health {
     pub online: bool,
     pub version: String,
+    /// What its file says, also when Haldir has not read it yet.
     pub shadow_mode: bool,
     pub outbox_dead_letter: u64,
+    #[serde(default)]
+    pub outbox_pending: u64,
 }
 
 impl Remote {
@@ -65,7 +107,7 @@ impl Remote {
     }
 
     pub(super) async fn manage(&self, script: &str, limit: Duration) -> Result<Ran, Trouble> {
-        let at = self.ready().map_err(|_| Trouble::Lost("the connection was lost".into()))?.at;
+        let at = self.open()?.at;
         self.script(&at.manage_as, script, limit).await
     }
 
@@ -83,7 +125,21 @@ impl Remote {
         serde_json::from_str(&ran.text).map_err(|_| ran.reason().into())
     }
 
-    async fn admin(&self, path: &str) -> Result<String, AdminError> {
+    /// Asked about a Haldir that was just seen running: that one question fails says nothing about it.
+    pub(super) async fn still_well(&self) -> Result<Health, Trouble> {
+        let end = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.health().await {
+                Err(Trouble::Refused(_)) if tokio::time::Instant::now() < end => sleep(LOOK).await,
+                Err(Trouble::Refused(why)) => {
+                    return Err(Trouble::Lost(format!("Haldir did not say how it is ({why})")));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    pub(super) async fn admin(&self, path: &str) -> Result<String, AdminError> {
         let endpoint = self.ready().ok().and_then(|r| r.endpoint).ok_or(AdminError::Closed)?;
         Admin::new(endpoint).get(path).await
     }
@@ -92,81 +148,61 @@ impl Remote {
         self.admin("/metrics").await.ok().map(|text| parse::metrics(&text))
     }
 
-    pub async fn bans(&self) -> Option<Vec<Ban>> {
-        let text = self.admin("/_haldir/admin/bans").await.ok()?;
-        parse::bans(self.id(), &text).ok()
+    /// The counters before a change. One lost answer must not decide what happens to the node.
+    pub(super) async fn counters_before(&self) -> Result<parse::Metrics, Trouble> {
+        for _ in 0..4 {
+            if let Some(counters) = self.counters().await {
+                return Ok(counters);
+            }
+            // The server first: a connection that was away says nothing about Haldir.
+            if !self.answers().await {
+                return Err("the connection was lost before it began".into());
+            }
+            sleep(LOOK).await;
+        }
+        Err("Haldir does not answer on its admin address, so nobody could tell whether it takes a change"
+            .into())
     }
 
-    pub async fn ban(&self, target: Target, secs: u64) -> Result<Ended, Trouble> {
-        // An older ban of the same target is not this one.
-        let before = self.bans().await.unwrap_or_default();
-        let ends = crate::model::now_ms() + secs * 1000;
-        let ran =
-            self.haldir(&format!("bans ban-cidr {} --ttl-secs {secs} --json", target.network())).await?;
+    /// Puts failed deliveries back in the queue and waits for how they end this time.
+    pub async fn retry_deliveries(&self) -> Result<Ended, Trouble> {
+        let ran = self.haldir_once("bans requeue-dead-letters").await?;
         if !ran.ok() {
             return Err(ran.reason().into());
         }
-        let same = |a: &Ban, b: &Ban| a.kind == b.kind && a.target == b.target && a.expires == b.expires;
-        let new = |b: &Ban| !before.iter().any(|old| same(old, b));
-        let enough = |b: &Ban| b.expires.is_none_or(|at| at + 60_000 >= ends);
-        let shown = |bans: &[Ban]| {
-            bans.iter().any(|b| Target::parse(&b.target) == Ok(target) && (new(b) || enough(b)))
-        };
-        if eventually!(AWAY, self.bans().await.is_some_and(|b| shown(&b))) {
-            Ok((Status::Done, format!("{target} is blocked.")))
-        } else {
-            Ok((Status::Unconfirmed, "The block is saved but not active yet.".into()))
+        let mut health = self.health().await?;
+        let end = tokio::time::Instant::now() + Duration::from_secs(12);
+        while health.outbox_pending > 0 && tokio::time::Instant::now() < end {
+            sleep(LOOK).await;
+            health = self.health().await?;
         }
+        Ok(match (health.outbox_dead_letter, health.outbox_pending) {
+            (0, 0) => {
+                (Status::Done, "Nothing is left waiting: each was delivered, or its block had ended.".into())
+            }
+            (0, n) => (Status::Unconfirmed, format!("They are on their way: {n} still waiting.")),
+            (n, _) => {
+                let why = self.last_dead_letter().await.map(|why| format!(" {why}.")).unwrap_or_default();
+                (Status::Failed, format!("{n} failed again.{why}"))
+            }
+        })
     }
 
-    /// Haldir keeps bans of an address and of a network of one address apart, and answers
-    /// "unbanned" even when the other one stays. Both are lifted, and then the list is read.
-    pub async fn lift(&self, target: Target, mesh: bool) -> Result<Ended, Trouble> {
-        let mesh = if mesh { " --cluster" } else { "" };
-        let mut ways = vec![target.network().to_string()];
-        ways.extend(target.single().map(|ip| ip.to_string()));
-        let (mut unreached, mut refused) = (0, None);
-        for way in ways {
-            // With a peer that does not answer it fails too, after lifting the ban here.
-            let ran = self.haldir(&format!("unban {way} --json{mesh}")).await?;
-            let answer: serde_json::Value = serde_json::from_str(&ran.text).unwrap_or_default();
-            let failed = answer.get("peers_failed").and_then(serde_json::Value::as_u64).unwrap_or(0);
-            unreached = unreached.max(failed);
-            if !ran.ok() && failed == 0 {
-                refused = Some(ran.reason());
-            }
-        }
-        let mut left;
-        let lifted = eventually!(Duration::from_secs(5), {
-            left = self.bans().await;
-            left.as_ref().is_some_and(|bans| !still_stopping(bans, target).contains(&target))
-        });
-        let Some(bans) = left else {
-            return Err(Trouble::Lost("it ran, but the list of blocks cannot be read".into()));
-        };
-        let around = still_stopping(&bans, target);
-        if let Some(why) = refused.filter(|_| !lifted) {
-            return Err(format!("{target} is still blocked: {why}").into());
-        }
-        if !around.is_empty() {
-            let nets: Vec<String> = around.iter().map(ToString::to_string).collect();
-            let nets = nets.join(", ");
-            let text =
-                format!("{target} is still blocked, by {nets}. Unblock that, or never block {target}.");
-            return Ok((Status::Failed, text));
-        }
-        let inside = bans.iter().filter_map(|b| Target::parse(&b.target).ok()).filter(|b| target.covers(*b));
-        let inside = match inside.count() {
-            0 => String::new(),
-            n => format!(" {n} blocks of addresses inside it stay."),
-        };
-        Ok(if unreached > 0 {
-            let peers = if unreached == 1 { "1 mesh peer".into() } else { format!("{unreached} mesh peers") };
-            let text = format!("Not blocked here any more, but {peers} did not confirm.{inside}");
-            (Status::Unconfirmed, text)
+    async fn last_dead_letter(&self) -> Option<String> {
+        let ran = self.haldir("bans dead-letters --json").await.ok()?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&ran.text).ok()?;
+        let why = rows.iter().rev().find_map(|r| r.get("last_error")?.as_str())?;
+        Some(parse::without_addresses(&clean(why.trim_end_matches('.'), 700)))
+    }
+
+    /// The alert channel answers, or says why not.
+    pub async fn test_alert(&self) -> Result<Ended, Trouble> {
+        let ran = self.haldir_once("test-alert").await?;
+        if ran.ok() {
+            Ok((Status::Done, "The alert channel took the message. Look there for it.".into()))
         } else {
-            (Status::Done, format!("Haldir does not block {target} any more.{inside}"))
-        })
+            Err(parse::without_addresses(&ran.reason()).into())
+        }
     }
 
     pub async fn new_canary(&self, kind: CanaryKind) -> Result<Outcome, Trouble> {
@@ -181,7 +217,13 @@ impl Remote {
         let bait = made.secret.map_or(made.token.clone(), |s| format!("{}\n{s}", made.token));
         // Whatever happens next, this is the only time its value can be shown.
         let (status, text) = match self.decoys(&made.id_hex, "active").await {
-            Ok(()) => (Status::Done, "Active. Put it where only an intruder would look.".to_owned()),
+            Ok(()) => {
+                let id = made.id_hex.get(..8).unwrap_or(&made.id_hex);
+                (
+                    Status::Done,
+                    format!("Active as decoy {}. Put it where only an intruder would look.", clean(id, 8)),
+                )
+            }
             Err(why) => (Status::Unconfirmed, format!("Created, but maybe not active yet: {why}.")),
         };
         let mut outcome = Outcome::new(self.id(), status, text);
@@ -191,7 +233,8 @@ impl Remote {
 
     pub async fn revoke_canary(&self, id: &str) -> Result<Ended, Trouble> {
         let ran = self.haldir(&format!("canary revoke --id {id}")).await?;
-        if !ran.ok() {
+        // A second try, after a lost connection, is refused because the first one worked.
+        if !ran.ok() && !self.canary_is(id, "revoked").await {
             return Err(ran.reason().into());
         }
         Ok(match self.decoys(id, "revoked").await {
@@ -205,25 +248,42 @@ impl Remote {
         if !self.canary_is(id, status).await {
             return Err(format!("the list does not show it as {status}"));
         }
-        let ready = self.ready()?;
-        self.apply(&ready, Apply::Reload).await.map(|_| ()).map_err(Trouble::text)
+        self.reload().await.map(|_| ()).map_err(Trouble::text)
     }
 
     async fn canary_is(&self, id: &str, status: &str) -> bool {
-        let Ok(ran) = self.haldir("canary list --json").await else { return false };
-        let list: Vec<serde_json::Value> = serde_json::from_str(&ran.text).unwrap_or_default();
-        list.iter().any(|c| c["id_hex"] == id && c["status"] == status)
+        self.canaries(status).await.is_ok_and(|ids| ids.iter().any(|one| one == id))
+    }
+
+    /// The decoys in this state, by their number.
+    pub(super) async fn canaries(&self, status: &str) -> Result<Vec<String>, Trouble> {
+        let ran = self.haldir("canary list --json").await?;
+        let list: Vec<serde_json::Value> = serde_json::from_str(&ran.text).map_err(|_| ran.reason())?;
+        let there = list.iter().filter(|c| c["status"] == status);
+        Ok(there.filter_map(|c| c["id_hex"].as_str().map(str::to_owned)).collect())
     }
 }
 
-/// Bans that still stop some of `target`: its own and those of a network around it.
-fn still_stopping(bans: &[Ban], target: Target) -> Vec<Target> {
-    let nets = bans.iter().filter_map(|b| Target::parse(&b.target).ok());
-    let mut out: Vec<Target> = Vec::new();
-    for net in nets.filter(|net| net.covers(target)) {
-        if !out.contains(&net) {
-            out.push(net);
+#[cfg(test)]
+mod tests {
+    use super::complaint;
+
+    #[test]
+    fn a_mistake_in_the_file_is_told_with_its_line_and_without_its_text() {
+        let toml = "error: configuration error: failed to parse TOML configuration: TOML parse error at line 7, \
+            column 1\n  |\n7 | password = \"hidden\"\n  | ^^^\nunknown field `password`, expected one of `mode`\n\n";
+        assert_eq!(complaint(toml).unwrap(), "line 7: unknown field `password`");
+        let log = format!("Started haldir.service - Haldir.\n{toml}haldir.service: Main process exited");
+        assert_eq!(complaint(&log).unwrap(), "line 7: unknown field `password`");
+        let json = r#"{"level":"WARN","message":"SIGHUP reload rejected","error":"configuration error: TOML parse error at line 1, column 1\n  |\n1 | a\nunknown field `a`, expected one of `b`\n"}"#;
+        assert_eq!(complaint(json).unwrap(), "line 1: unknown field `a`");
+        let start = "error: HTTP server error: failed to bind listener `nonsense`: invalid socket address\nhaldir.service: Failed";
+        assert!(complaint(start).unwrap().ends_with("`nonsense`: invalid socket address"));
+        assert_eq!(complaint("{\"message\":\"all is well\"}\nStopped"), None);
+        // Started again, and cut there.
+        for start in ["Started haldir.service - Haldir.", "Started Haldir Honeypot.", "Stopped Haldir."] {
+            let log = format!("{toml}haldir.service: Main process exited\n{start}\nmore of it");
+            assert_eq!(complaint(&log).unwrap(), "line 7: unknown field `password`");
         }
     }
-    out
 }

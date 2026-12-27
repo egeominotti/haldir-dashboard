@@ -1,11 +1,24 @@
-type Theme = 'dark' | 'light';
-export const theme = $state<{ name: Theme }>({ name: localStorage.getItem('theme') === 'light' ? 'light' : 'dark' });
-document.documentElement.dataset.theme = theme.name;
+import { store } from './keep';
 
-export function toggleTheme() {
-  theme.name = theme.name === 'dark' ? 'light' : 'dark';
+type Choice = 'dark' | 'light' | 'auto';
+const NEXT: Record<Choice, Choice> = { dark: 'light', light: 'auto', auto: 'dark' };
+const system = matchMedia('(prefers-color-scheme: light)');
+const saved = store.get('theme');
+/** `auto` follows the system. Dark is what a new visitor gets. */
+export const theme = $state<{ choice: Choice; name: 'dark' | 'light' }>({ choice: saved === 'light' || saved === 'auto' ? saved : 'dark', name: 'dark' });
+export const nextTheme = () => NEXT[theme.choice];
+
+function show() {
+  theme.name = theme.choice === 'auto' ? (system.matches ? 'light' : 'dark') : theme.choice;
   document.documentElement.dataset.theme = theme.name;
-  localStorage.setItem('theme', theme.name);
+}
+show();
+system.addEventListener('change', show);
+
+export function changeTheme(choice: Choice) {
+  theme.choice = choice;
+  store.set('theme', choice);
+  show();
 }
 
 export type Ink = Record<'bg' | 'panel' | 'panel2' | 'line' | 'line2' | 'ink' | 'body' | 'muted' | 'dim' | 'ok' | 'warn' | 'crit', string>;
