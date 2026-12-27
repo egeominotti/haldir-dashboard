@@ -20,7 +20,12 @@
   const inside = $derived((data.value?.agents ?? []).filter((a) => (until(a) ?? Infinity) > fleet.now));
   const agents = $derived(inside.filter((a) => a.class === 'ai_agent'));
   const shown = $derived(only ? agents : inside);
-  const next = $derived(inside.map((a) => until(a) ?? Infinity).reduce((a, b) => Math.min(a, b), Infinity));
+  /** The list holds the latest ones; the numbers are about all of them. */
+  const out = $derived((data.value?.agents.length ?? 0) - inside.length);
+  const total = $derived(Math.max(0, (data.value?.total ?? 0) - out));
+  const ai = $derived(Math.max(agents.length, (data.value?.ai_agents ?? 0) - out));
+  const next = $derived(inside.map((a) => until(a) ?? Infinity).reduce((a, b) => Math.min(a, b), data.value?.next && data.value.next > fleet.now ? data.value.next : Infinity));
+  const cut = $derived((only ? ai : total) > shown.length);
   /** The one picked anywhere in the dashboard, or else the latest AI agent caught. */
   const chosen = $derived(view.actor ?? (agents[0] ?? inside[0])?.actor ?? null);
   const held = $derived(inside.find((a) => a.actor === chosen));
@@ -42,9 +47,9 @@
     {:else if !data.value}<p class="note">Loading</p>
     {:else}
       <p>
-        {#if inside.length}<b>{count(inside.length)}</b> {inside.length === 1 ? 'attacker is' : 'attackers are'} in the trap, <b>{count(agents.length)}</b> of them {agents.length === 1 ? 'an AI agent' : 'AI agents'}.
+        {#if inside.length}<b>{count(total)}</b> {total === 1 ? 'attacker is' : 'attackers are'} in the trap, <b>{count(ai)}</b> of them {ai === 1 ? 'an AI agent' : 'AI agents'}.
           {#if next !== Infinity}The next one gets out in {span(next - fleet.now)}.{/if}
-        {:else}The trap is empty.{/if}
+        {:else if data.value.missing.length === fleet.nodes.length}Not known.{:else}The trap is empty.{/if}
         {#if data.value.missing.length}<span class="bad">{list(data.value.missing)} {data.value.missing.length === 1 ? 'is' : 'are'} not answering and not counted.</span>{/if}
       </p>
       {#if inside.length}
@@ -63,7 +68,7 @@
             </div>
           </div>
         </div>
-        <p class="note key"><span><i class="agent"></i>AI agent</span><span><i></i>others</span><span>place on the spiral = time left</span></p>
+        <p class="note key"><span><i class="agent"></i>AI agent</span><span><i></i>others</span><span>place on the spiral = time left</span>{#if cut}<span>the latest {count(shown.length)} are shown</span>{/if}</p>
       {/if}
     {/if}
   </section>
@@ -86,25 +91,25 @@
   .trapped { overflow: auto; flex: 1; min-height: 0; }
   section { padding: 22px 24px; border-bottom: 1px solid var(--line); min-width: 0; }
   .head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-  h1, h2 { font-size: 22px; line-height: 1.2; overflow-wrap: anywhere; }
+  h1, h2 { font-size: 1.375rem; line-height: 1.2; overflow-wrap: anywhere; }
   .head + p { margin-top: 6px; }
   h2 + p { margin-top: 6px; }
   .both { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(330px, 1fr); gap: 20px; margin-top: 14px; height: 372px; }
   .scene { min-width: 0; min-height: 0; }
   .people { display: flex; flex-direction: column; min-height: 0; }
   .rows { overflow: auto; flex: 1; min-height: 0; }
-  .row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 62px; gap: 0 12px; width: 100%; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+  .row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 3.875rem; gap: 0 12px; width: 100%; padding: 6px 10px; border-bottom: 1px solid var(--line); }
   .row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .top { color: var(--muted); border-bottom-color: var(--line2); }
   .who { color: var(--ink); }
-  small { display: block; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+  small { display: block; font-size: .75rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
   .row.hot { background: var(--panel); }
   .row[aria-pressed='true'] { background: var(--sel); box-shadow: inset 2px 0 var(--ok); }
   .none { padding: 12px 10px; }
-  .key { display: flex; gap: 4px 22px; flex-wrap: wrap; font-size: 12px; margin-top: 10px; }
+  .key { display: flex; gap: 4px 22px; flex-wrap: wrap; font-size: .75rem; margin-top: 10px; }
   .key i { display: inline-block; width: 10px; height: 10px; border: 1.4px solid var(--warn); margin-right: 7px; vertical-align: -1px; }
   .key i.agent { background: var(--warn); }
-  .small { font-size: 12px; margin-top: 14px; }
+  .small { font-size: .75rem; margin-top: 14px; }
   @media (max-width: 1180px) { .both { grid-template-columns: minmax(0, 1fr); height: auto; } .scene { height: 300px; } .rows { max-height: 300px; } }
   @media (max-width: 900px) { section { padding: 18px 16px; } .scene { height: 230px; } }
 </style>

@@ -6,7 +6,7 @@
   import { fleet, view } from '../lib/store.svelte';
   import { Decoys, steps } from '../lib/story';
   import type { Actor, Verdict } from '../lib/types';
-  import { addressIn, classWord, kindWord } from '../lib/words';
+  import { addressIn, classWord, clueWord, kindWord } from '../lib/words';
   import AddressPanel from './AddressPanel.svelte';
   import Mark from './Mark.svelte';
 
@@ -20,7 +20,7 @@
   const gaps = $derived.by(() => {
     const before: Record<string, number> = {};
     const out: [number, Verdict][] = [];
-    for (const e of actor?.events.toReversed() ?? []) {
+    for (const e of actor?.events.filter((e) => e.count === 1).toReversed() ?? []) {
       const last = before[e.node];
       if (last !== undefined) out.push([e.ts - last, e.verdict]);
       before[e.node] = e.ts;
@@ -60,7 +60,8 @@
         <li class={{ on: event.id === view.event }}>
           <Mark verdict={event.verdict} word={false} />
           <div><b>{kindWord(event.kind)}{times > 1 ? `, ${times} times` : ''}</b>
-            {const where = $derived(decoys?.of(event) ?? event.path)}{#if where}<small>{where}</small>{/if}
+            {const where = $derived(decoys?.of(event) ?? event.path)}{#if where}<small>{event.method ? `${event.method} ` : ''}{where}</small>{/if}
+            {#if event.clue && clueWord(event.clue)}<small>{clueWord(event.clue)}{event.verdict === 'seen' ? ', and it went out' : ''}</small>{/if}
             <small>{stamp(event.ts, fleet.now)} on {event.node}</small></div>
         </li>
       {/each}
@@ -76,5 +77,5 @@
   li:not(:last-child)::before { content: ''; position: absolute; left: 5px; top: 18px; bottom: -3px; border-left: 1px solid var(--line2); }
   li b { font-weight: 400; display: block; }
   li.on b { font-weight: 600; }
-  small { display: block; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+  small { display: block; font-size: .75rem; color: var(--muted); overflow-wrap: anywhere; }
 </style>

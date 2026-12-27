@@ -134,7 +134,7 @@ async fn a_dead_mesh_peer_does_not_keep_a_visitor_out() {
     let out =
         run(&dashboard, &source, "localhost", json!({"do": "lift", "target": ALLOW, "mesh": true})).await;
     assert_eq!(out.status, Status::Unconfirmed, "{}", out.text);
-    assert!(out.text.contains("1 mesh peer"), "{}", out.text);
+    assert!(out.text.contains("the mesh peer 127.0.0.1 (it cannot be reached)"), "{}", out.text);
     assert!(!banned(&dashboard.fleet));
 }
 

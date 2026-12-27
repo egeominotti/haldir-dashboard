@@ -3,6 +3,7 @@
 
 use haldir_dashboard::watch::alert::{Alert, Problem, spell};
 use haldir_dashboard::watch::decide::{Decider, Seen};
+use haldir_dashboard::watch::intruder::Sign;
 
 const MIN: u64 = 60;
 
@@ -22,6 +23,7 @@ impl Watch {
             dead_letters: Some(0),
             shadow: Some(false),
             certificate_days: Some(300),
+            ..Seen::default()
         };
         let nodes = names.iter().map(node).collect();
         let mut watch = Self { decider: Decider::default(), now: 1_000_000_000, nodes };
@@ -135,7 +137,7 @@ fn a_server_that_does_not_return_with_the_network_is_named() {
     w.set("delta", Some(Stopped));
     let said = w.texts(10 * MIN);
     assert_eq!(said[0], "aurora answers again after 10 minutes, but borea and delta still do not.");
-    assert!(said[1].starts_with("Haldir is down on delta, for 3 minutes now."));
+    assert!(said[1].starts_with("Haldir does not answer on delta, for 3 minutes now."));
     assert_eq!(said.len(), 2);
     w.set("*", None);
     assert_eq!(w.kinds(5 * MIN), ["node_back", "node_back"]);
@@ -272,6 +274,7 @@ fn a_growing_problem_is_told_again_but_not_at_every_step() {
             dead_letters: Some(letters),
             shadow: Some(false),
             certificate_days: Some(days),
+            ..Seen::default()
         };
         let alerts = decider.tick(1_000_000 + i as u64 * 2000, &[seen]);
         told.extend(alerts.iter().map(|a| (i, a.kind())));
@@ -280,4 +283,157 @@ fn a_growing_problem_is_told_again_but_not_at_every_step() {
         told.iter().filter(|(_, k)| *k != "certificate_expiring").map(|(i, _)| *i).collect();
     let days: Vec<_> = told.iter().filter(|(_, k)| *k == "certificate_expiring").map(|(i, _)| *i).collect();
     assert_eq!((letters, days), (vec![0, 3, 5], vec![0, 4]));
+}
+
+#[test]
+fn what_the_kernel_saw_is_told_apart_from_decoys() {
+    let mut w = Watch::new(&["a"]);
+    let sign = |at, what: &str| Sign { at, who: "inside a".into(), what: what.into(), inside: true };
+    assert!(w.kinds(1).is_empty());
+    w.nodes[0].signs =
+        vec![sign(w.now, "a program try to become root"), sign(w.now, "a program open a guarded file")];
+    w.nodes[0].signs.push(sign(w.now + 1, "a program try to become root"));
+    let told = w.pass(MIN);
+    assert_eq!(told.iter().map(Alert::kind).collect::<Vec<_>>(), ["inside_server"]);
+    let text = told[0].text(w.now);
+    assert!(text.contains("a program try to become root and a program open a guarded file"), "{text}");
+    assert!(w.kinds(MIN).is_empty(), "told once");
+    // One program can be normal on a site. It must not hide the next one.
+    w.nodes[0].signs = vec![sign(w.now, "a program of a site start another one (php → /usr/bin/curl)")];
+    let told: Vec<_> = (0..15).flat_map(|_| w.kinds(MIN)).collect();
+    assert_eq!(told, ["inside_server"]);
+}
+
+#[test]
+fn an_intruder_is_told_once_and_visitors_are_not() {
+    let mut w = Watch::new(&["a", "b"]);
+    let sign = |at, who: &str| Sign { at, who: who.into(), what: "a decoy AWS key".into(), inside: false };
+    // From before the first look: old news.
+    w.nodes[0].signs = vec![sign(5, "203.0.113.1")];
+    assert_eq!(w.texts(MIN), [""; 0]);
+    w.nodes[0].signs.push(sign(w.now, "203.0.113.2"));
+    let texts = w.texts(MIN);
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].starts_with("203.0.113.2 used a decoy AWS key on a."), "{}", texts[0]);
+    // More of them in the next minutes come in one message.
+    for n in 3..6 {
+        w.nodes[0].signs.push(sign(w.now, &format!("203.0.113.{n}")));
+        w.nodes[0].signs.push(sign(w.now + 1, "203.0.113.2"));
+        assert_eq!(w.texts(MIN), [""; 0]);
+    }
+    let texts = w.texts(10 * MIN);
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("203.0.113.3 (a decoy AWS key), 203.0.113.4"), "{}", texts[0]);
+    assert!(!texts[0].contains("113.2 "));
+    // A restart does not repeat them.
+    let saved = serde_json::to_string(&w.decider).unwrap();
+    w.decider = serde_json::from_str(&saved).unwrap();
+    assert_eq!(w.texts(20 * MIN), [""; 0]);
+}
+
+#[test]
+fn a_sign_that_stays_in_memory_is_not_told_again() {
+    const DAY: u64 = 24 * 60 * MIN;
+    let mut w = Watch::new(&["a"]);
+    let sign = |at, who: String| Sign { at, who, what: "a decoy AWS key".into(), inside: false };
+    w.nodes[0].signs = vec![sign(w.now, "203.0.113.2".into())];
+    assert_eq!(w.kinds(MIN).len(), 1);
+    // One look a minute is enough here: a watch that looks less often thinks it slept.
+    let mut later = |minutes: u64| {
+        (0..minutes).map(|_| (w.now += 60_000, w.decider.tick(w.now, &w.nodes)).1.len()).sum::<usize>()
+    };
+    assert_eq!(later(10 * DAY / MIN), 0);
+    // The same address with the same decoy, a week later, is news.
+    w.nodes[0].signs = vec![sign(w.now, "203.0.113.2".into())];
+    assert_eq!(w.kinds(MIN).len(), 1);
+    // More of them than are remembered.
+    w.nodes[0].signs = (0..2_500).map(|n| sign(w.now + n, format!("2001:db8::{n}"))).collect();
+    let told = w.pass(120 * MIN);
+    assert_eq!(told.len(), 1, "{}", told.len());
+}
+
+#[test]
+fn a_node_added_later_does_not_tell_its_past() {
+    let mut w = Watch::new(&["a"]);
+    let mut b = w.nodes[0].clone();
+    b.node = "b".into();
+    b.signs = vec![Sign {
+        at: w.now - 60_000,
+        who: "203.0.113.2".into(),
+        what: "a decoy AWS key".into(),
+        inside: false,
+    }];
+    w.nodes.push(b);
+    assert_eq!(w.kinds(20 * MIN), [""; 0]);
+    w.nodes[1].signs[0].at = w.now;
+    assert_eq!(w.kinds(MIN), ["intruder"]);
+}
+
+#[test]
+fn a_problem_that_lasts_is_not_saved_at_every_look() {
+    let mut w = Watch::new(&["a"]);
+    w.nodes[0].disk_low = Some(45 << 20);
+    w.pass(MIN);
+    let mut saved = std::collections::BTreeSet::new();
+    for _ in 0..150 {
+        w.pass(2);
+        saved.insert(serde_json::to_string(&w.decider).unwrap());
+    }
+    assert!(saved.len() <= 6, "{} in five minutes", saved.len());
+}
+
+#[test]
+fn a_node_that_answers_can_still_be_in_trouble() {
+    let mut w = Watch::new(&["a"]);
+    w.nodes[0].crashes = 2;
+    assert_eq!(w.kinds(5 * MIN), [""; 0], "two can be an update and a mistake");
+    w.nodes[0].crashes = 3;
+    assert_eq!(w.kinds(5 * MIN), ["haldir_restarting"]);
+    w.nodes[0].crashes = 40;
+    assert_eq!(w.kinds(5 * MIN), [""; 0]);
+    w.nodes[0].crashes = 0;
+    w.nodes[0].disk_low = Some(45 << 20);
+    let texts = w.texts(MIN);
+    assert!(texts.len() == 1 && texts[0].contains("nearly full: 45 MB left"), "{texts:?}");
+    // It comes and goes around the limit.
+    for _ in 0..5 {
+        w.nodes[0].disk_low = None;
+        assert_eq!(w.kinds(5 * MIN), [""; 0]);
+        w.nodes[0].disk_low = Some(44 << 20);
+        assert_eq!(w.kinds(5 * MIN), [""; 0]);
+    }
+    w.nodes[0].disk_low = None;
+    assert_eq!(w.kinds(61 * MIN), [""; 0]);
+    w.nodes[0].disk_low = Some(43 << 20);
+    assert_eq!(w.kinds(MIN), ["disk_low"], "after a good hour it is news again");
+}
+
+#[test]
+fn a_mistake_repaired_quickly_is_not_told() {
+    let mut w = Watch::new(&["a"]);
+    let broken = Some("line 12".to_owned());
+    w.nodes[0].broken.clone_from(&broken);
+    assert_eq!(w.kinds(2 * MIN), [""; 0]);
+    w.nodes[0].broken = None;
+    assert_eq!(w.kinds(2 * MIN), [""; 0]);
+    w.nodes[0].broken = broken;
+    w.nodes[0].log_refused = true;
+    let texts = w.texts(4 * MIN);
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[0].starts_with("The event log of a cannot be read"), "{}", texts[0]);
+    assert!(texts[1].starts_with("The configuration of a has a mistake: line 12."), "{}", texts[1]);
+}
+
+#[test]
+fn a_burst_is_measured_against_what_is_usual() {
+    let mut w = Watch::new(&["a"]);
+    (w.nodes[0].hour, w.nodes[0].usual) = (5_000, None);
+    assert_eq!(w.kinds(MIN), [""; 0], "nobody knows yet what is usual");
+    (w.nodes[0].hour, w.nodes[0].usual) = (190, Some(1));
+    assert_eq!(w.kinds(MIN), [""; 0], "too few to matter");
+    (w.nodes[0].hour, w.nodes[0].usual) = (5_000, Some(600));
+    assert_eq!(w.kinds(MIN), [""; 0], "a busy node");
+    (w.nodes[0].hour, w.nodes[0].usual) = (5_000, Some(120));
+    let texts = w.texts(MIN);
+    assert_eq!(texts, ["a recorded 5000 threats in the last hour. Usually it is about 120."]);
 }

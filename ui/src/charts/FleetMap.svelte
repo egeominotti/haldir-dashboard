@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { count, HOUR, span } from '../lib/format';
+  import { count, HOUR, span, spell } from '../lib/format';
   import { iso } from '../lib/iso';
-  import { threats, trailing } from '../lib/series';
+  import { covers, threats, trailing } from '../lib/series';
   import { fleet, view } from '../lib/store.svelte';
   import type { Counts, NodeView, Series, Verdict } from '../lib/types';
   import Tower from './Tower.svelte';
@@ -10,9 +10,12 @@
   const SIZE = 2.3;
   const STEP = 3.8;
   const perRow = $derived(fleet.nodes.length <= 4 ? 4 : Math.max(4, Math.ceil(fleet.nodes.length / Math.ceil(fleet.nodes.length / 6))));
+  let [across, down] = $state([0, 0]);
+  // On a narrow map the words are larger than the drawing, and need room before the next row.
+  const apart = $derived(across && across < 700 ? 1.1 : 0);
   const place = (i: number): [number, number] => {
     const [col, row] = [i % perRow, Math.floor(i / perRow)];
-    return [col * STEP + row * 5, -col * STEP + row * 1.2];
+    return [col * STEP + row * (5 + apart), -col * STEP + row * (1.2 + apart)];
   };
   const NOTHING: Counts = { trapped: 0, dropped: 0, seen: 0 };
 
@@ -52,25 +55,33 @@
   const frame = $derived.by(() => {
     const xs = items.flatMap(({ at: [x, y] }) => [iso(x, y + SIZE)[0], iso(x + SIZE, y)[0]]);
     const ys = items.flatMap(({ at: [x, y] }) => [iso(x, y)[1], iso(x + SIZE, y + SIZE)[1]]);
-    const [left, right, top, bottom] = [Math.min(...xs) - 60, Math.max(...xs) + 60, Math.min(...ys) - 98, Math.max(...ys) + 46];
+    const [left, right, top, bottom] = [Math.min(...xs) - 60, Math.max(...xs) + 60, Math.min(...ys) - 98, Math.max(...ys) + 58];
     return { left, top, width: right - left, height: bottom - top };
   });
   // The drawing shrinks on small screens; its words do not.
-  let [across, down] = $state([0, 0]);
   const grow = $derived(Math.min(1.7, Math.max(1, 1 / (Math.min(across / frame.width, down / frame.height) || 1))));
   function words(i: (typeof items)[number]): string {
     const { node, counts } = i;
-    if (view.moment === null && node.link === 'connecting') return 'connecting';
+    if (view.moment === null && node.stopped) return 'Haldir is down';
+    if (view.moment === null && node.link === 'connecting') return node.error ? 'not reached yet' : 'connecting';
     if (view.moment === null && node.link !== 'live') return node.last_seen ? `last seen ${span(fleet.now - node.last_seen)} ago` : 'not connected';
     if (!i.known) return 'no data';
-    return node.shadow && !counts.trapped && !counts.dropped ? `${count(counts.seen)} seen only` : `${count(counts.trapped + counts.dropped)} stopped`;
+    const stopped = counts.trapped + counts.dropped;
+    const part = view.moment === null ? covers(node, fleet.now) : null;
+    if (part !== null) return `${count(threats(counts))} in ${spell(part)}`;
+    if (!counts.seen) return node.shadow ? '0 seen only' : `${count(stopped)} stopped`;
+    return stopped ? `${count(stopped)} stopped, ${count(counts.seen)} seen` : `${count(counts.seen)} seen only`;
   }
 
   // Each falling block is one event that just happened.
   let drops = $state.raw<{ key: number; node: string; verdict: Verdict }[]>([]);
   $effect(() => fleet.onEvents((events) => {
-    if (view.moment !== null || document.hidden) return;
-    drops = [...drops, ...events.filter((e) => e.verdict !== 'allowed').map((e) => ({ key: e.id, node: e.node, verdict: e.verdict }))].slice(-24);
+    // Where the map is not shown nothing lands, so nothing would take them away.
+    if (view.moment !== null || document.hidden || !across) return;
+    // An event comes again when more is known about it.
+    const next = new Map(drops.map((d) => [d.key, d]));
+    for (const e of events) if (e.verdict !== 'allowed') next.set(e.id, { key: e.id, node: e.node, verdict: e.verdict });
+    drops = [...next.values()].slice(-24);
   }));
 </script>
 

@@ -1,0 +1,420 @@
+//! Changes that a node carries through by itself. Once one has started it needs neither the
+//! connection nor the dashboard: when Haldir does not run with what is new, what was there before
+//! comes back.
+
+use std::time::Duration;
+
+use tokio::time::{Instant, sleep};
+
+use super::act::complaint;
+use super::apply::Apply;
+use super::remote::{Ready, Remote};
+use super::shell::{LIMITED, RunAs, quote};
+use super::trouble::{LOOK, Trouble};
+use crate::session::random_hex;
+
+pub(super) const CHANGED: i32 = 3;
+pub(super) const REFUSED: i32 = 5;
+/// Someone else is changing the file, or it took too long. Nothing was replaced.
+pub(super) const BUSY: i32 = 6;
+/// Seconds to wait for another change to end.
+const PATIENCE: u32 = 25;
+/// The same for a question, which has to be answered before the connection gives up on it.
+const SHORT_PATIENCE: u32 = 10;
+/// Seconds after which a script no longer starts its job. Shorter than the dashboard waits.
+const DEADLINE: u32 = 20;
+/// Older copies of the configuration are deleted: they can hold old secrets.
+const BACKUPS: u32 = 20;
+
+/// How a job ended on the node.
+#[derive(Debug)]
+pub(super) enum End {
+    Done,
+    /// It did not work, and what was there before is running again.
+    Back(String),
+    /// It did not work, and Haldir does not run with what was there before either.
+    Down(String),
+    /// Nothing was touched.
+    Untouched(String),
+}
+
+/// What a job left behind, besides how it ended.
+pub(super) struct Report {
+    pub end: End,
+    /// Where the configuration from before is kept.
+    pub backup: Option<String>,
+}
+
+pub(super) enum Work<'a> {
+    Configure { old: &'a str, new: &'a str, how: Apply },
+    Update(&'a str),
+    Rollback,
+}
+
+impl Remote {
+    /// Runs a job to its end, through any lost connection.
+    pub(super) async fn carry(&self, ready: &Ready, work: &Work<'_>) -> Result<Report, Trouble> {
+        let id = random_hex().map_err(|_| "this computer cannot make random numbers")?;
+        let limit = match work {
+            Work::Configure { .. } => Duration::from_secs(150),
+            Work::Update(_) | Work::Rollback => Duration::from_secs(420),
+        };
+        let untouched = |why: &str| Report { end: End::Untouched(why.into()), backup: None };
+        let mut started = false;
+        match self.manage(&launch(ready, work, &id), Duration::from_secs(60)).await {
+            Ok(ran) => match ran.code {
+                0 => started = true,
+                CHANGED => return Ok(untouched("the configuration on the node changed in the meantime")),
+                REFUSED => return Ok(untouched(&format!("Haldir refused it: {}", ran.reason()))),
+                BUSY => {
+                    let why = "someone else is changing this node, or it is too slow";
+                    return Ok(untouched(why));
+                }
+                _ => {
+                    return Ok(untouched(&format!(
+                        "the node could not prepare the change: {}",
+                        ran.reason()
+                    )));
+                }
+            },
+            // The node may have started it all the same, and says so when it is back.
+            Err(Trouble::Lost(_)) => {}
+            Err(why) => return Err(why),
+        }
+        let end = Instant::now() + limit;
+        let mut missing = 0;
+        while Instant::now() < end {
+            let said = match self.look(&ask(ready, &id)).await {
+                Ok(ran) if ran.ok() => ran.text,
+                // Another dashboard has its turn, so nobody knows yet.
+                Ok(ran) if ran.code == BUSY => continue,
+                Ok(ran) => return Err(ran.reason().into()),
+                Err(Trouble::Lost(why)) => {
+                    return Err(Trouble::Lost(format!(
+                        "{why}. The node finishes by itself: if Haldir does not run with the change, it goes back"
+                    )));
+                }
+                Err(why) => return Err(why),
+            };
+            let mut parts = said.splitn(3, '\n');
+            let state = parts.next().unwrap_or_default().trim();
+            let backup = parts.next().map(str::trim).filter(|b| !b.is_empty()).map(str::to_owned);
+            let log = parts.next().unwrap_or_default();
+            let why = || complaint(log).unwrap_or_else(|| "its log does not say why".into());
+            let end = match state {
+                "done" => End::Done,
+                "back" => End::Back(why()),
+                "down" => End::Down(why()),
+                "changed" => End::Untouched("the configuration on the node changed in the meantime".into()),
+                "refused" => End::Untouched(why()),
+                "nothing" if started => {
+                    let why = "the node forgot how the change ended, as after a restart of the server";
+                    return Err(Trouble::Lost(why.into()));
+                }
+                "nothing" => {
+                    missing += 1;
+                    if missing > 1 {
+                        End::Untouched("the connection was lost before the node got the change".into())
+                    } else {
+                        continue;
+                    }
+                }
+                _ => {
+                    sleep(LOOK).await;
+                    continue;
+                }
+            };
+            return Ok(Report { end, backup });
+        }
+        Err(Trouble::Lost("the node is still busy with it".into()))
+    }
+}
+
+/// `haldir` as the user that runs it, from the shell that manages it.
+fn as_service(ready: &Ready) -> String {
+    let binary = quote(ready.at.binary.as_str());
+    match &ready.at.run_as {
+        RunAs::Runuser(user) | RunAs::Sudo(user) if ready.at.run_as != ready.at.manage_as => {
+            format!("runuser -u {} -- {binary}", user.as_str())
+        }
+        _ => binary,
+    }
+}
+
+/// Where jobs say how they are doing: a directory in memory that only its owner can read.
+fn place(id: &str) -> String {
+    format!(
+        "umask 077\n\
+         d=/run/haldir-dashboard\n\
+         mkdir $d 2>/dev/null\n\
+         if [ -L $d ] || [ ! -d $d ] || [ ! -O $d ]; then\n\
+           d=/tmp/haldir-dashboard-job-$(id -u)\n\
+           mkdir $d 2>/dev/null\n\
+           [ ! -L $d ] && [ -O $d ] || {{ echo 'no private place for the change' >&2; exit 4; }}\n\
+         fi\n\
+         r=$d/{id}\n"
+    )
+}
+
+/// Finds the file and waits its turn: another dashboard may be changing it. The lock is a link to
+/// the number of the process that holds it, so one left behind by a crash is recognised.
+fn turn(ready: &Ready, patience: u32) -> String {
+    format!(
+        "f=$(readlink -f {config}) && [ -f \"$f\" ] || exit 4\n\
+         l=\"$f.haldir-dashboard\"\n\
+         n=0\n\
+         until ln -s $$ \"$l\" 2>/dev/null; do\n\
+           p=$(readlink \"$l\") || p=\n\
+           if [ -n \"$p\" ] && ! kill -0 \"$p\" 2>/dev/null; then rm -f \"$l\"; continue; fi\n\
+           n=$((n + 1)); [ $n -lt {patience} ] || exit {BUSY}\n\
+           sleep 1\n\
+         done\n",
+        config = quote(ready.at.config.as_str()),
+    )
+}
+
+/// Prepares everything, starts the job and hands the lock over to it. The job is a file: systemd
+/// reads the `$` in a command line in its own way. From its first line on the node can say that a
+/// change is on its way, also while it waits for its turn.
+fn launch(ready: &Ready, work: &Work<'_>, id: &str) -> String {
+    let (prepare, body) = match work {
+        Work::Configure { old, new, how } => (copies(ready, old, new), configure(ready, *how)),
+        Work::Update(to) => ("t= b=\n".to_owned(), update(ready, to)),
+        Work::Rollback => ("t= b=\n".to_owned(), rollback(ready)),
+    };
+    let job = quote(&format!("{}{body}", common(ready)));
+    format!(
+        "{place}find \"$d\" -type f -mmin +60 -exec rm -f {{}} + 2>/dev/null\n\
+         start=$(date +%s)\n\
+         t= mine=\n\
+         trap 'if [ -z \"$mine\" ] || [ \"$(readlink \"$l\")\" = $$ ]; then\n\
+           rm -f \"$r\" \"$r.job\" \"$r.of\"\n\
+           [ -z \"$t\" ] || rm -f \"$t\"\n\
+           [ -z \"$mine\" ] || rm -f \"$l\"\n\
+         fi' EXIT\n\
+         trap 'exit {BUSY}' HUP INT TERM PIPE\n\
+         echo \"waiting $$\" > \"$r\" || exit 4\n\
+         {turn}\
+         mine=1\n\
+         {prepare}\
+         [ $(($(date +%s) - start)) -lt {DEADLINE} ] || exit {BUSY}\n\
+         printf '%s\\n' \"$f\" \"$l\" \"$t\" \"$b\" > \"$r.of\" && printf %s {job} > \"$r.job\" || exit 4\n\
+         set -- sh \"$r.job\" \"$r\" $$\n\
+         ({away}nohup \"$@\") >/dev/null 2>&1 </dev/null &\n\
+         n=0\n\
+         while [ \"$(readlink \"$l\")\" = $$ ]; do\n\
+           n=$((n + 1)); [ $n -lt 100 ] || {{ echo 'the change did not start' >&2; exit 4; }}\n\
+           sleep 0.1\n\
+         done",
+        place = place(id),
+        turn = turn(ready, PATIENCE),
+        // A service manager keeps it alive even where logging out ends everything.
+        away = if ready.at.service {
+            format!("systemd-run --quiet --collect --no-ask-password --unit=haldir-dashboard-{id} \"$@\" || ")
+        } else {
+            String::new()
+        },
+    )
+}
+
+/// Asks how a job is doing, and waits a little for news.
+fn ask(ready: &Ready, id: &str) -> String {
+    format!(
+        "{place}n=0\n\
+         while :; do\n\
+           s=$(head -n 1 \"$r\" 2>/dev/null)\n\
+           case $s in\n\
+             working) ;;\n\
+             'waiting '*) kill -0 \"${{s#waiting }}\" 2>/dev/null || break;;\n\
+             '') break;;\n\
+             *) cat \"$r\"; exit 0;;\n\
+           esac\n\
+           n=$((n + 1)); [ $n -lt 40 ] || {{ echo working; exit 0; }}\n\
+           sleep 0.25\n\
+         done\n\
+         {turn}rm -f \"$l\"\n\
+         case $(head -n 1 \"$r\" 2>/dev/null) in\n\
+           ''|waiting*) echo nothing;;\n\
+           *) cat \"$r\";;\n\
+         esac",
+        place = place(id),
+        turn = turn(ready, SHORT_PATIENCE),
+    )
+}
+
+/// The new text next to the file under a name nobody can guess, accepted by Haldir, and a copy
+/// of the present one. Both keep owner and permissions.
+fn copies(ready: &Ready, old: &str, new: &str) -> String {
+    let (old, new) = (quote(old), quote(new));
+    format!(
+        "printf %s {old} | cmp -s - \"$f\" || exit {CHANGED}\n\
+         t=$(mktemp \"$f.XXXXXX\") && cp -p \"$f\" \"$t\" && printf %s {new} > \"$t\" || exit 4\n\
+         printf %s {new} | cmp -s - \"$t\" || {{ echo 'the disk is full' >&2; exit 4; }}\n\
+         (cd {dir} 2>/dev/null; {haldir} validate-config --config \"$t\" >/dev/null) || exit {REFUSED}\n\
+         sync \"$t\" 2>/dev/null\n\
+         s=$(date -u +%Y%m%d-%H%M%S)\n\
+         b=\"$f.$s.bak\"\n\
+         n=1\n\
+         while [ -e \"$b\" ]; do n=$((n + 1)); b=\"$f.$s-$n.bak\"; done\n\
+         cp -p \"$f\" \"$b\" && printf %s {old} | cmp -s - \"$b\" || {{ rm -f \"$b\"; exit 4; }}\n\
+         n='[0-9][0-9][0-9][0-9]'\n\
+         set -- \"$f\".$n$n-$n[0-9][0-9]*.bak\n\
+         while [ $# -gt {BACKUPS} ]; do rm -f \"$1\"; shift; done\n",
+        dir = quote(ready.at.dir.as_str()),
+        haldir = as_service(ready),
+    )
+}
+
+/// What every job can do. It stops at once if the script that started it is gone.
+fn common(ready: &Ready) -> String {
+    let unit = quote(ready.at.unit.as_str());
+    format!(
+        "umask 077\n\
+         r=$1\n\
+         {{ IFS= read -r f && IFS= read -r l && IFS= read -r t && IFS= read -r b; }} < \"$r.of\" || exit 0\n\
+         [ \"$(readlink \"$l\")\" = \"$2\" ] || exit 0\n\
+         ln -s $$ \"$l.$$\" && mv -f \"$l.$$\" \"$l\" || exit 0\n\
+         rm -f \"$r.job\" \"$r.of\"\n\
+         trap 'rm -f \"$l\"; [ -z \"$t\" ] || rm -f \"$t\"' EXIT\n\
+         trap '' HUP PIPE\n\
+         tell() {{ {{ echo \"$1\"; echo \"$b\"; printf '%s\\n' \"$2\"; }} > \"$r.new\" && mv -f \"$r.new\" \"$r\"; }}\n\
+         tell working ''\n\
+         {LIMITED}\
+         haldir() {{ (cd {dir} 2>/dev/null; limited 10 {haldir} \"$@\"); }}\n\
+         mark() {{ c=$(journalctl -u {unit} -n 0 --show-cursor 2>/dev/null | sed -n 's/^-- cursor: //p'); }}\n\
+         heard() {{ journalctl -u {unit} ${{c:+--after-cursor=\"$c\"}} -n 80 -o cat --no-pager 2>/dev/null; }}\n\
+         up() {{\n\
+           n=0 end=$(($(date +%s) + 25))\n\
+           while :; do\n\
+             case $(systemctl show {unit} -p ActiveState -p SubState) in\n\
+               *SubState=auto-restart*|*ActiveState=failed*) return 1;;\n\
+             esac\n\
+             case $(haldir status --json --config {config} 2>/dev/null) in\n\
+               *'\"online\": true'*|*'\"online\":true'*) n=$((n + 1));;\n\
+               *) n=0;;\n\
+             esac\n\
+             [ $n -lt 2 ] || return 0\n\
+             if [ $n = 1 ]; then sleep 2; else [ $(date +%s) -lt $end ] || return 1; sleep 0.5; fi\n\
+           done\n\
+         }}\n\
+         begin() {{ mark; systemctl reset-failed {unit} 2>/dev/null; systemctl restart {unit} && up; }}\n",
+        dir = quote(ready.at.dir.as_str()),
+        haldir = as_service(ready),
+        config = quote(ready.at.config.as_str()),
+    )
+}
+
+fn configure(ready: &Ready, how: Apply) -> String {
+    let unit = quote(ready.at.unit.as_str());
+    let take = match how {
+        Apply::Restart => "take() { begin; }\n".to_owned(),
+        Apply::Reload if !ready.at.service => {
+            format!("take() {{ h=$({{ {}; }} 2>&1); }}\nheard() {{ echo \"$h\"; }}\n", hang_up(ready))
+        }
+        // Haldir says in its log whether it took the file.
+        Apply::Reload => format!(
+            "take() {{\n\
+               mark\n\
+               systemctl reload {unit} || return 1\n\
+               n=0\n\
+               while [ $n -lt 12 ]; do\n\
+                 case $(heard) in\n\
+                   *'reload rejected'*) return 1;;\n\
+                   *'hot-reloaded haldir'*|*'hot-reloaded policy'*) return 0;;\n\
+                 esac\n\
+                 n=$((n + 1)); sleep 0.25\n\
+               done\n\
+             }}\n"
+        ),
+    };
+    // Asked before anything changes: a Haldir that nobody can signal never stopped running.
+    let known = if ready.at.service {
+        String::new()
+    } else {
+        format!("{}w=$(one 2>&1) || {{ tell refused \"$w\"; exit; }}\n", one(ready))
+    };
+    // The way back is a rename: it works on a full disk too.
+    format!(
+        "{take}{known}\
+         cmp -s \"$b\" \"$f\" || {{ tell changed ''; exit; }}\n\
+         mv -f \"$t\" \"$f\" || {{ tell refused 'error: the file cannot be replaced'; exit; }}\n\
+         t=\n\
+         if take; then tell done ''; exit; fi\n\
+         w=$(heard)\n\
+         mv -f \"$b\" \"$f\"\n\
+         b=\n\
+         if take; then tell back \"$w\"; else tell down \"$w\"; fi"
+    )
+}
+
+/// `$k` is the present program under another name, which costs no space. The path can be a link,
+/// and an update replaces what it leads to.
+fn keep(ready: &Ready) -> String {
+    format!(
+        "p=$(readlink -f {binary}) && [ -f \"$p\" ] || {{ tell refused 'error: the program is not there'; exit; }}\n\
+         k=\"$p.haldir-dashboard\"\n\
+         trap 'rm -f \"$l\" \"$k\" \"$k.prev\" \"$k.new\"' EXIT\n\
+         ln -f \"$p\" \"$k\" 2>/dev/null || cp -p \"$p\" \"$k\" || {{ tell refused 'error: the present program cannot be kept'; exit; }}\n",
+        binary = quote(ready.at.binary.as_str()),
+    )
+}
+
+fn update(ready: &Ready, to: &str) -> String {
+    format!(
+        "{keep}\
+         [ ! -f \"$p.prev\" ] || cp -p \"$p.prev\" \"$k.prev\"\n\
+         back() {{ mv -f \"$k\" \"$p\"; [ ! -f \"$k.prev\" ] || mv -f \"$k.prev\" \"$p.prev\"; }}\n\
+         w=$(limited 300 \"$p\" update --version {to} --json 2>&1)\n\
+         c=$?\n\
+         if [ $c != 0 ]; then\n\
+           [ $c != 124 ] || w='error: the download took more than five minutes'\n\
+           cmp -s \"$k\" \"$p\" || back\n\
+           tell refused \"$w\"; exit\n\
+         fi\n\
+         if begin; then tell done ''; exit; fi\n\
+         w=$(heard)\n\
+         back\n\
+         if begin; then tell back \"$w\"; else tell down \"$w\"; fi",
+        keep = keep(ready),
+        to = quote(to),
+    )
+}
+
+/// The program that is replaced becomes the previous one, so that this can be undone too.
+fn rollback(ready: &Ready) -> String {
+    format!(
+        "{keep}\
+         cp -p \"$p.prev\" \"$k.new\" && mv -f \"$k.new\" \"$p\" || {{ tell refused 'error: the previous program cannot be copied'; exit; }}\n\
+         if begin; then\n\
+           ! limited 10 \"$k\" --version >/dev/null 2>&1 || mv -f \"$k\" \"$p.prev\"\n\
+           tell done ''; exit\n\
+         fi\n\
+         w=$(heard)\n\
+         mv -f \"$k\" \"$p\"\n\
+         if begin; then tell back \"$w\"; else tell down \"$w\"; fi",
+        keep = keep(ready),
+    )
+}
+
+/// `haldir reload` signals the first Haldir it finds, which can be another one. This one is told
+/// by its configuration. Of `sudo haldir run` and what it started only the last is Haldir.
+pub(super) fn one(ready: &Ready) -> String {
+    format!(
+        "one() {{\n\
+           set -- $(ps -axo pid=,ppid=,args= | H={} awk '\n\
+             index($0, ENVIRON[\"H\"]) && / run / && !index($0, \"ENVIRON\") {{ own[$1]; up[$2] }}\n\
+             END {{ for (p in own) if (!(p in up)) print p }}')\n\
+           [ $# = 1 ] || {{ echo 'error: it is not clear which process is this Haldir, so reload it by hand' >&2; return 1; }}\n\
+           kill -0 \"$1\" 2>/dev/null || {{ echo 'error: this login may not signal Haldir, so reload it by hand' >&2; return 1; }}\n\
+           echo \"$1\"\n\
+         }}\n",
+        quote(ready.at.config.as_str())
+    )
+}
+
+pub(super) fn hang_up(ready: &Ready) -> String {
+    format!("{}one=$(one) && kill -HUP \"$one\"", one(ready))
+}
+
+#[cfg(test)]
+mod tests;

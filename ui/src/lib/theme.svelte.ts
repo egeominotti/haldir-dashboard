@@ -1,11 +1,13 @@
+import { store } from './keep';
+
 type Theme = 'dark' | 'light';
-export const theme = $state<{ name: Theme }>({ name: localStorage.getItem('theme') === 'light' ? 'light' : 'dark' });
+export const theme = $state<{ name: Theme }>({ name: store.get('theme') === 'light' ? 'light' : 'dark' });
 document.documentElement.dataset.theme = theme.name;
 
 export function toggleTheme() {
   theme.name = theme.name === 'dark' ? 'light' : 'dark';
   document.documentElement.dataset.theme = theme.name;
-  localStorage.setItem('theme', theme.name);
+  store.set('theme', theme.name);
 }
 
 export type Ink = Record<'bg' | 'panel' | 'panel2' | 'line' | 'line2' | 'ink' | 'body' | 'muted' | 'dim' | 'ok' | 'warn' | 'crit', string>;

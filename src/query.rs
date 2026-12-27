@@ -19,6 +19,8 @@ pub struct EventFilter {
     pub verdict: Option<Verdict>,
     pub actor: Option<String>,
     pub text: Option<String>,
+    /// Names of attacks, parts of Haldir and kinds of attacker that the page calls like `text`.
+    pub named: Vec<String>,
     pub before: Option<u64>,
     pub limit: usize,
 }
@@ -44,7 +46,7 @@ pub fn events(fleet: &Fleet, f: &EventFilter) -> EventPage {
             && f.node.as_deref().is_none_or(|n| *e.node == *n)
             && f.verdict.is_none_or(|v| e.verdict == v)
             && f.actor.as_deref().is_none_or(|a| *e.actor == *a)
-            && needle.as_deref().is_none_or(|q| contains(e, q))
+            && needle.as_deref().is_none_or(|q| contains(e, q) || is_named(e, &f.named))
     };
     let mut events: Vec<ThreatEvent> =
         s.events.range(..end).rev().filter(hit).take(f.limit + 1).cloned().collect();
@@ -53,8 +55,12 @@ pub fn events(fleet: &Fleet, f: &EventFilter) -> EventPage {
     EventPage { events, more }
 }
 
+fn is_named(e: &ThreatEvent, names: &[String]) -> bool {
+    names.iter().any(|n| *n == *e.kind || *n == *e.class)
+}
+
 fn contains(e: &ThreatEvent, q: &str) -> bool {
-    [Some(&e.actor), Some(&e.kind), Some(&e.class), Some(&e.node), e.path.as_ref()]
+    [Some(&e.actor), Some(&e.kind), Some(&e.class), Some(&e.node), e.path.as_ref(), e.clue.as_ref()]
         .into_iter()
         .flatten()
         .any(|text| text.to_lowercase().contains(q))
@@ -106,7 +112,7 @@ pub fn series(fleet: &Fleet, from: u64, to: u64, buckets: usize) -> Series {
             Verdict::Dropped => &mut node.dropped,
         };
         if let Some(cell) = row.get_mut(slot) {
-            *cell += 1;
+            *cell = cell.saturating_add(e.count);
         }
     }
     Series { from, to, bucket_ms, nodes }
@@ -125,8 +131,10 @@ pub fn flow(fleet: &Fleet, from: u64, to: u64, node: Option<&str>) -> Vec<FlowLi
     let s = fleet.lock();
     let mut links: HashMap<(Arc<str>, Layer, Arc<str>, Verdict), u32> = HashMap::new();
     for e in s.between(from, to) {
-        if e.verdict.is_threat() && node.is_none_or(|n| *e.node == *n) {
-            *links.entry((Arc::clone(&e.kind), e.layer, Arc::clone(&e.node), e.verdict)).or_default() += 1;
+        if e.verdict.is_threat() && e.count > 0 && node.is_none_or(|n| *e.node == *n) {
+            let link = (Arc::clone(&e.kind), e.layer, Arc::clone(&e.node), e.verdict);
+            let total = links.entry(link).or_default();
+            *total = total.saturating_add(e.count);
         }
     }
     let mut out: Vec<FlowLink> = links
@@ -181,7 +189,7 @@ pub fn attackers(
 ) -> Attackers {
     let s = fleet.lock();
     let mut found: HashMap<&Arc<str>, Vec<&ThreatEvent>> = HashMap::new();
-    for e in s.between(from, to).filter(|e| e.verdict.is_threat()) {
+    for e in s.between(from, to).filter(|e| e.verdict.is_threat() && e.count > 0) {
         if node.is_none_or(|n| *e.node == *n) {
             found.entry(&e.actor).or_default().push(e);
         }
@@ -196,7 +204,7 @@ pub fn attackers(
             Rank::Nodes => b.0.cmp(&a.0),
             Rank::Recent => last(&b.2).cmp(&last(&a.2)),
         };
-        first.then_with(|| b.2.len().cmp(&a.2.len())).then_with(|| a.1.cmp(b.1))
+        first.then_with(|| total_of(&b.2).cmp(&total_of(&a.2))).then_with(|| a.1.cmp(b.1))
     });
     ranked.truncate(limit);
     let attackers = ranked
@@ -204,7 +212,8 @@ pub fn attackers(
         .map(|(_, actor, events)| {
             let mut nodes = BTreeMap::new();
             for e in &events {
-                *nodes.entry(Arc::clone(&e.node)).or_insert(0) += 1;
+                let total: &mut u32 = nodes.entry(Arc::clone(&e.node)).or_default();
+                *total = total.saturating_add(e.count);
             }
             let gaps = gaps(&events);
             let step = gaps.len().div_ceil(MAX_GAPS).max(1);
@@ -212,7 +221,7 @@ pub fn attackers(
                 actor: Arc::clone(actor),
                 class: class_of(&events),
                 nodes,
-                count: events.len(),
+                count: total_of(&events),
                 last: events.last().map_or(0, |e| e.ts),
                 median_gap_ms: median(&gaps),
                 sampled: step > 1,
@@ -252,7 +261,7 @@ pub fn actor(fleet: &Fleet, id: &str) -> Option<Actor> {
         nodes: nodes_of(&events),
         first: first.ts,
         last: last.ts,
-        count: events.len(),
+        count: total_of(&events),
         median_gap_ms: median(&gaps(&events)),
         canaries,
         events: events.iter().rev().take(ACTOR_EVENTS).map(|e| (*e).clone()).collect(),
@@ -288,6 +297,10 @@ pub(crate) fn class_of(events: &[&ThreatEvent]) -> Arc<str> {
     known.or(events.last()).map_or_else(|| Arc::from("unknown"), |e| Arc::clone(&e.class))
 }
 
+fn total_of(events: &[&ThreatEvent]) -> usize {
+    events.iter().map(|e| e.count as usize).sum()
+}
+
 fn nodes_of(events: &[&ThreatEvent]) -> Vec<Arc<str>> {
     let mut nodes: Vec<Arc<str>> = events.iter().map(|e| Arc::clone(&e.node)).collect();
     nodes.sort();
@@ -295,11 +308,13 @@ fn nodes_of(events: &[&ThreatEvent]) -> Vec<Arc<str>> {
     nodes
 }
 
-/// Pauses are measured per node, as Haldir does when it classifies an attacker.
+/// Pauses are measured per node, as Haldir does when it classifies an attacker. The line that sums
+/// up a burst comes when Haldir writes it, not when somebody attacked, so it says nothing here.
 fn gaps(events: &[&ThreatEvent]) -> Vec<(u64, Verdict)> {
     let mut last: HashMap<&Arc<str>, u64> = HashMap::new();
     events
         .iter()
+        .filter(|e| e.count == 1)
         .filter_map(|e| last.insert(&e.node, e.ts).map(|before| (e.ts.saturating_sub(before), e.verdict)))
         .collect()
 }

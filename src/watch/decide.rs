@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::alert::{Alert, Problem};
+use super::intruder::Sign;
 
 const MINUTE_MS: u64 = 60_000;
 /// Nodes lost within this time of each other were lost together.
@@ -14,6 +15,18 @@ const TOGETHER_MS: u64 = 90_000;
 const BLIND_MS: u64 = MINUTE_MS;
 /// Mesh certificates are announced below this many days.
 const CERTIFICATE_DAYS: i64 = 14;
+const HOUR_MS: u64 = 60 * MINUTE_MS;
+/// The same intruder with the same decoy is news again after this long.
+const WEEK_MS: u64 = 7 * 24 * HOUR_MS;
+/// Signs of intruders are told together when they come close to each other.
+const SIGNS_EVERY_MS: u64 = 10 * MINUTE_MS;
+/// Signs remembered. More of them are an attack that was told already.
+const SIGNS: usize = 2_000;
+/// Restarts in an hour that are not a coincidence.
+const RESTARTS: u32 = 3;
+/// A burst is this many threats in an hour, and this many times the usual.
+const BURST: u32 = 200;
+const BURST_TIMES: u32 = 10;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -30,7 +43,7 @@ impl Default for Limits {
 }
 
 /// One node as it looks now.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Seen {
     pub node: String,
     /// `None` while it answers.
@@ -40,6 +53,25 @@ pub struct Seen {
     pub dead_letters: Option<u64>,
     pub shadow: Option<bool>,
     pub certificate_days: Option<i64>,
+    /// Times Haldir ended by itself and was started again, in the last hour.
+    pub crashes: u32,
+    /// Bytes left, when they are few.
+    pub disk_low: Option<u64>,
+    pub log_refused: bool,
+    /// Where the configuration of a Haldir that still runs has a mistake.
+    pub broken: Option<String>,
+    /// Threats in the last hour, and in a usual one.
+    pub hour: u32,
+    pub usual: Option<u32>,
+    pub signs: Vec<Sign>,
+}
+
+/// Something that is wrong for a while. It is told once, and is over after an hour without it.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Fault {
+    since: u64,
+    last: u64,
+    told: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -61,6 +93,14 @@ struct Track {
     told_expired: bool,
     told_observing: bool,
     shadow: Option<bool>,
+    faults: BTreeMap<String, Fault>,
+    /// Signs of intruders not told yet, and when the last were.
+    signs: Vec<(String, String)>,
+    /// What the kernel saw and was not told yet.
+    inside: Vec<String>,
+    signs_told: u64,
+    /// The first look at this node. What intruders did before is not news.
+    began: Option<u64>,
 }
 
 /// Every node lost at the same moment: most likely this computer is the one offline.
@@ -82,6 +122,10 @@ pub struct Decider {
     last: Option<u64>,
     nodes: BTreeMap<String, Track>,
     offline: Option<Offline>,
+    /// Signs of intruders up to here are forgotten and not news.
+    forgotten: u64,
+    /// Who used what where, and when they last did.
+    known: BTreeMap<String, u64>,
 }
 
 impl Decider {
@@ -92,8 +136,11 @@ impl Decider {
         self.last = Some(now);
         self.nodes.retain(|name, _| seen.iter().any(|s| s.node == *name));
         for s in seen {
-            self.nodes.entry(s.node.clone()).or_default().observe(now, s);
+            let track = self.nodes.entry(s.node.clone()).or_default();
+            track.observe(now, s);
+            track.remember(now, s, self.forgotten, &mut self.known);
         }
+        self.forget(now);
         let mut out = Vec::new();
         self.end_offline(now, &mut out);
         self.start_offline(now, seen, &mut out);
@@ -106,10 +153,22 @@ impl Decider {
                 }
                 if s.problem.is_none() {
                     track.condition(s, &mut out);
+                    track.health(now, s, self.limits, &mut out);
                 }
+                track.intruders(now, s, &mut out);
             }
         }
         out
+    }
+
+    fn forget(&mut self, now: u64) {
+        self.known.retain(|_, last| now.saturating_sub(*last) < WEEK_MS);
+        if let Some(more) = self.known.len().checked_sub(SIGNS).filter(|more| *more > 0) {
+            let mut times: Vec<u64> = self.known.values().copied().collect();
+            times.sort_unstable();
+            self.forgotten = times.get(more - 1).copied().unwrap_or_default().max(self.forgotten);
+            self.known.retain(|_, last| *last > self.forgotten);
+        }
     }
 
     /// The computer slept or the program was stopped: problems have to last again from here.
@@ -247,6 +306,77 @@ impl Track {
             self.told = Some(problem);
             out.push(Alert::Lost { node: node(), problem, why: seen.why.clone(), since, only });
         }
+    }
+
+    /// Keeps the signs that were not seen before.
+    fn remember(&mut self, now: u64, seen: &Seen, forgotten: u64, known: &mut BTreeMap<String, u64>) {
+        let began = *self.began.get_or_insert(now);
+        // Events stay in memory longer than signs are remembered.
+        let from = began.max(forgotten + 1).max(now.saturating_sub(WEEK_MS) + 1);
+        for sign in seen.signs.iter().filter(|s| s.at >= from) {
+            let last = known.insert(format!("{} {} {}", seen.node, sign.who, sign.what), sign.at);
+            if last.is_none() && !sign.inside {
+                self.signs.push((sign.who.clone(), sign.what.clone()));
+            } else if last.is_none() && !self.inside.contains(&sign.what) {
+                self.inside.push(sign.what.clone());
+            }
+        }
+    }
+
+    fn intruders(&mut self, now: u64, seen: &Seen, out: &mut Vec<Alert>) {
+        let nothing = self.signs.is_empty() && self.inside.is_empty();
+        if nothing || now.abs_diff(self.signs_told) < SIGNS_EVERY_MS {
+            return;
+        }
+        self.signs_told = now;
+        let node = || seen.node.clone();
+        if !self.inside.is_empty() {
+            out.push(Alert::Inside { node: node(), what: std::mem::take(&mut self.inside) });
+        }
+        if !self.signs.is_empty() {
+            out.push(Alert::Intruder { node: node(), who: std::mem::take(&mut self.signs) });
+        }
+    }
+
+    /// What is wrong with a node that still answers.
+    fn health(&mut self, now: u64, seen: &Seen, limits: Limits, out: &mut Vec<Alert>) {
+        let node = || seen.node.clone();
+        if self.news("restarts", now, seen.crashes >= RESTARTS, 0) {
+            out.push(Alert::Restarting { node: node(), times: seen.crashes });
+        }
+        if self.news("disk", now, seen.disk_low.is_some(), 0) {
+            out.push(Alert::DiskLow { node: node(), free: seen.disk_low.unwrap_or_default() });
+        }
+        if self.news("log", now, seen.log_refused, limits.grace) {
+            out.push(Alert::Blind { node: node() });
+        }
+        if self.news("configuration", now, seen.broken.is_some(), limits.grace) {
+            out.push(Alert::BrokenConfig { node: node(), at: seen.broken.clone().unwrap_or_default() });
+        }
+        let usual = seen.usual.unwrap_or(u32::MAX);
+        let burst = seen.hour >= BURST && seen.hour / BURST_TIMES >= usual;
+        if self.news("burst", now, burst, 0) {
+            out.push(Alert::Burst { node: node(), hour: seen.hour, usual });
+        }
+    }
+
+    /// True once, when something has been wrong for long enough.
+    fn news(&mut self, what: &str, now: u64, wrong: bool, grace: u64) -> bool {
+        if !wrong {
+            if self.faults.get(what).is_some_and(|f| !f.told || now.saturating_sub(f.last) > HOUR_MS) {
+                self.faults.remove(what);
+            }
+            return false;
+        }
+        let fresh = || Fault { since: now, last: now, told: false };
+        let fault = self.faults.entry(what.to_owned()).or_insert_with(fresh);
+        // Everything here is saved when it changes: once a minute is enough.
+        if now.abs_diff(fault.last) >= MINUTE_MS {
+            fault.last = now;
+        }
+        let tell = !fault.told && now.saturating_sub(fault.since) >= grace;
+        fault.told |= tell;
+        tell
     }
 
     /// What a node that answers says about itself.

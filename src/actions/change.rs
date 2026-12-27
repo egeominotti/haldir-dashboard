@@ -8,7 +8,7 @@ use crate::source::apply::Apply;
 use crate::source::version::UNKNOWN;
 
 impl Step {
-    pub(super) fn edit(&mut self, old: &Settings, new: String) -> Result<(), Problem> {
+    pub(super) async fn edit(&mut self, old: &Settings, new: String) -> Result<(), Problem> {
         if old.text == new {
             return Err("Nothing changes.".into());
         }
@@ -18,20 +18,48 @@ impl Step {
                 "Sentinel is experimental. The dashboard does not run it on an enforcing node.".into()
             );
         }
-        let restart = toml_edit::needs_restart(&old.text, &next.text).unwrap_or_default();
+        if let Some((from, ban)) = &self.at_risk
+            && !next.walls().is_empty()
+            && !toml_edit::allowed(&next.text).iter().any(|net| net.network().contains(from))
+        {
+            return Err(format!(
+                "{ban} is blocked there and includes {from}, the address this dashboard connects from: {} would \
+                 cut the connection to the whole server. Unblock it or never block {from} first.",
+                next.walls().join(" and ")
+            ));
+        }
+        // The keys of a mesh reach the node only after a yes, so their files are not there yet.
+        if self.join.is_none()
+            && let Some(node) = self.source.remote()
+            && let Err(why) = node.check_config(&next.text).await
+        {
+            return Err(format!("Haldir would refuse it: {}.", why.text()));
+        }
+        let restart = toml_edit::needs_restart(&old.text, &next.text);
+        if restart.is_none() && !self.stopped {
+            self.warns("The present file has a mistake, so nobody can tell what else changes. What needs a restart counts from the next one.");
+        }
+        let restart = restart.unwrap_or_default();
         let reload = restart.is_empty() && !self.stopped;
-        let how = if reload { Apply::Reload } else { Apply::Restart };
+        // Without its counters nobody can tell whether Haldir took a reload, and a restart can be seen.
+        let blind = reload && self.counts(old).is_err() && self.source.is_service();
+        let how = if reload && !blind { Apply::Reload } else { Apply::Restart };
         if how == Apply::Reload {
             self.counts(old)?;
+            if let Some(node) = self.source.remote() {
+                node.can_reload().await.map_err(|why| sentence(why.text()))?;
+            }
         }
         if how == Apply::Restart {
             self.needs_service()?;
-            if !self.stopped {
+            if blind {
+                self.says("Haldir starts again: its metrics are off, so nobody could tell whether it took the change while running.");
+            } else if !self.stopped {
                 self.says(format!("Haldir has to start again, because of: {}.", restart.join(", ")));
             }
             self.restarts();
         }
-        self.says("The current file is kept next to it. If Haldir does not take the new one, it goes back.");
+        self.says("The current file is kept next to it. If Haldir does not take the new one, the node goes back by itself.");
         self.diff = toml_edit::diff(&old.text, &next.text);
         self.work = Work::Edit { old: old.text.clone(), shadow: next.shadow, new: next.text, how };
         Ok(())
@@ -56,17 +84,21 @@ impl Step {
 
     pub(super) async fn version(&mut self, up: bool) -> Result<(), Problem> {
         self.needs_service()?;
+        if !self.stopped {
+            self.would_start().await?;
+        }
         let (from, to) = self.source.other_version(up).await.map_err(sentence)?;
         if up {
             self.says(format!(
                 "Haldir goes from {from} to {to}. The node downloads the release and checks it."
             ));
-            self.says("The current version is kept, to go back to.");
+            self.says("The current version is kept, to go back to. If the new one does not start, the node goes back by itself.");
+            self.warns("Its database can move to a newer form. Settings that only the new version knows have to be removed before going back.");
         } else {
             self.says(if from == UNKNOWN {
                 format!("Haldir goes back to {to}. The present program does not even run.")
             } else {
-                format!("Haldir goes back from {from} to {to}.")
+                format!("Haldir changes from {from} to {to}. {from} is kept, so you can return to it.")
             });
         }
         self.restarts();

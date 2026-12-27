@@ -11,7 +11,7 @@
 # A file is known by the timestamp of its first line, which survives being renamed. Before the
 # bytes of a file comes `#at <id> <offset> <size> <flag>`: size is `-` for a rotated file, and the
 # flag is `ok` when nothing is missing since the previous bytes, `gap` when something is, `new`
-# the first time.
+# the first time, and `none` while the log is there and may not be read.
 #
 # Each line received on standard input asks for what is new. When the input ends, so does this.
 
@@ -28,6 +28,15 @@ stamp() {
   esac
 }
 
+# The name of file $1 in $s. A cut or empty first line has no time: then a later one gives it.
+named() {
+  s= tries=0
+  while [ -z "$s" ] && [ $tries -lt 50 ] && IFS= read -r seen; do
+    stamp "$seen"
+    tries=$((tries + 1))
+  done <"$1"
+}
+
 # Finds an offset in $file shortly before the first line that is recent enough.
 search() {
   low=0 high=$size
@@ -37,9 +46,7 @@ search() {
     if [ -n "$s" ] && [ "$s" \< "$since" ]; then low=$middle; else high=$middle; fi
   done
   # The log may have been rotated meanwhile; then the offset belongs to another file.
-  line2=
-  IFS= read -r line2 <"$file"
-  stamp "$line2"
+  named "$file"
   [ "$s" = "$name" ] || low=0
 }
 
@@ -64,13 +71,17 @@ pick() {
     line= whole=
     IFS= read -r line <&5 && whole=1
     stamp "$line"
+    [ -n "$s" ] || named "$file"
     name=$s
     [ -n "$name" ] || continue
     size=$(wc -c <"$file")
     size=$((${size:-0}))
     cut=$((total + size - budget))
+    # Only the newest one still grows.
     until=-
-    [ $n -eq 0 ] && until=$size
+    [ -n "$next" ] || until=$size
+    # Shorter than what was read: the node lost the end of it, and other lines took its place.
+    [ "$name" != "$id" ] || [ "$off" = all ] || [ "$off" -le "$size" ] || id=lost
 
     if [ "$name" = "$id" ]; then
       if [ "$off" != all ] && [ $cut -le "$off" ]; then
@@ -140,9 +151,8 @@ pick() {
 
 # True when another file took the place of the one being read, whose last lines are then printed.
 replaced() {
-  line=
-  [ -r "$path" ] && IFS= read -r line <"$path"
-  stamp "$line"
+  s=
+  [ -r "$path" ] && named "$path"
   [ -n "$s" ] && [ "$s" != "$id" ] || return 1
   # The same file with other contents was emptied in place: what it now holds is read as new.
   [ "$path" -ef /dev/fd/3 ] || cat <&3
@@ -167,6 +177,10 @@ follow() {
 
 flag=new
 while :; do
+  if [ -e "$path" ] && ! [ -r "$path" ]; then
+    printf '\n#at - 0 0 none\n'
+    while ! [ -r "$path" ]; do IFS= read -r _ || exit 0; done
+  fi
   pick
   printf '\n#at %s %s %s %s\n' "${id:--}" "$at" "$until" "$flag"
   printf %s "$line"

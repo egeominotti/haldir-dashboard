@@ -20,7 +20,7 @@
 <style>
   section { padding: 22px 24px 26px; border-bottom: 1px solid var(--line); min-width: 0; }
   .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-  h2 { font-size: 22px; line-height: 1.2; }
+  h2 { font-size: 1.375rem; line-height: 1.2; }
   p { max-width: 88ch; margin: 6px 0 16px; }
   @media (max-width: 900px) { section { padding: 18px 16px; } }
 </style>

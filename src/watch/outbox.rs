@@ -16,7 +16,7 @@ const MAX: usize = 100;
 /// Until then a message is news. After that it says how old it is.
 const OLD_MS: u64 = 120_000;
 const FIRST_PAUSE_MS: u64 = 15_000;
-const LAST_PAUSE_MS: u64 = 300_000;
+const LAST_PAUSE_MS: u64 = 120_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -45,12 +45,23 @@ impl Message {
     }
 }
 
+/// The last message that did not arrive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failed {
+    pub at: u64,
+    pub why: String,
+    /// The receiver will never take it, so it was dropped.
+    pub lost: bool,
+}
+
 /// Everything worth keeping between two runs.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Memory {
     pub decider: Decider,
     waiting: VecDeque<Message>,
+    /// Until one arrives.
+    pub failed: Option<Failed>,
     #[serde(skip)]
     file: PathBuf,
     #[serde(skip)]
@@ -87,9 +98,14 @@ impl Memory {
         }
     }
 
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
     /// Without a webhook there is nobody to wait for.
     pub fn forget(&mut self) {
         self.waiting.clear();
+        self.failed = None;
     }
 
     pub fn try_now(&mut self) {
@@ -108,17 +124,23 @@ impl Memory {
                 let first = self.pause == 0;
                 self.pause = (self.pause * 2).clamp(FIRST_PAUSE_MS, LAST_PAUSE_MS);
                 self.next_try = now + self.pause;
-                first.then(|| format!("The webhook cannot be reached, messages will wait: {why}."))
+                let said = first.then(|| format!("The webhook did not take a message, so it waits: {why}."));
+                let at = self.failed.as_ref().map_or(now, |f| f.at);
+                self.failed = Some(Failed { at, why, lost: false });
+                said
             }
             Outcome::Sent => {
                 let waited = self.pause > 0;
+                self.failed = None;
                 self.waiting.pop_front();
                 self.try_now();
                 waited.then(|| "The webhook works again.".to_owned())
             }
             Outcome::Refused(why) => {
                 self.waiting.pop_front();
-                Some(format!("The webhook refused a message: {why}."))
+                let said = format!("The webhook refused a message: {why}.");
+                self.failed = Some(Failed { at: now, why, lost: true });
+                Some(said)
             }
         }
     }

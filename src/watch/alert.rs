@@ -59,6 +59,43 @@ pub enum Alert {
         node: String,
         days: i64,
     },
+    /// Who did what, one line for each.
+    Intruder {
+        node: String,
+        who: Vec<(String, String)>,
+    },
+    /// The kernel saw what a site never does by itself.
+    Inside {
+        node: String,
+        what: Vec<String>,
+    },
+    Burst {
+        node: String,
+        hour: u32,
+        usual: u32,
+    },
+    /// Haldir ends by itself again and again.
+    Restarting {
+        node: String,
+        times: u32,
+    },
+    DiskLow {
+        node: String,
+        free: u64,
+    },
+    /// The event log is there and may not be read.
+    Blind {
+        node: String,
+    },
+    /// Haldir goes on, but could not start again.
+    BrokenConfig {
+        node: String,
+        at: String,
+    },
+    /// The settings of the alerts themselves.
+    BrokenSettings {
+        why: String,
+    },
 }
 
 impl Alert {
@@ -75,19 +112,34 @@ impl Alert {
             Self::Observing { .. } => "node_observing",
             Self::Enforcing { .. } => "node_enforcing",
             Self::Certificate { .. } => "certificate_expiring",
+            Self::Intruder { .. } => "intruder",
+            Self::Inside { .. } => "inside_server",
+            Self::Burst { .. } => "attack_burst",
+            Self::Restarting { .. } => "haldir_restarting",
+            Self::DiskLow { .. } => "disk_low",
+            Self::Blind { .. } => "log_unreadable",
+            Self::BrokenConfig { .. } => "configuration_broken",
+            Self::BrokenSettings { .. } => "settings_broken",
         }
     }
 
     /// `None` when it is about more than one.
     pub fn node(&self) -> Option<&str> {
         match self {
-            Self::AllLost { .. } | Self::FoundAgain { .. } => None,
+            Self::AllLost { .. } | Self::FoundAgain { .. } | Self::BrokenSettings { .. } => None,
             Self::Lost { node, .. }
             | Self::Back { node, .. }
             | Self::Undelivered { node, .. }
             | Self::Observing { node }
             | Self::Enforcing { node }
-            | Self::Certificate { node, .. } => Some(node),
+            | Self::Certificate { node, .. }
+            | Self::Intruder { node, .. }
+            | Self::Inside { node, .. }
+            | Self::Burst { node, .. }
+            | Self::Restarting { node, .. }
+            | Self::DiskLow { node, .. }
+            | Self::Blind { node }
+            | Self::BrokenConfig { node, .. } => Some(node),
         }
     }
 
@@ -105,7 +157,9 @@ impl Alert {
                         // The node says the same first, then how to look.
                         let look = why.find("Look at ").and_then(|at| why.get(at..)).unwrap_or(why);
                         let past = past(since);
-                        format!("Haldir is down on {node}, for {past} now. The server itself answers. {look}")
+                        format!(
+                            "Haldir does not answer on {node}, for {past} now. The server itself does. {look}"
+                        )
                     }
                     Problem::Refused => {
                         format!("{node} answers but cannot be watched, for {} now. {why}", past(since))
@@ -168,6 +222,49 @@ impl Alert {
                     _ => format!("expires in {days} days"),
                 };
                 format!("The mesh certificate of {node} {when}. Without it the node leaves the mesh.")
+            }
+            Self::Intruder { node, who } => match who.as_slice() {
+                [(who, what)] => format!(
+                    "{who} used {what} on {node}. Nobody comes across it by chance: look at what else they did."
+                ),
+                all => {
+                    let each: Vec<String> = all.iter().map(|(who, what)| format!("{who} ({what})")).collect();
+                    format!(
+                        "On {node} decoys were used that nobody comes across by chance: {}. Look at what else \
+                         they did.",
+                        list(&each)
+                    )
+                }
+            },
+            Self::Inside { node, what } => format!(
+                "The kernel of {node} saw {}. Somebody may be inside the server: look at what happened there.",
+                list(what)
+            ),
+            Self::Burst { node, hour, usual } => {
+                format!("{node} recorded {hour} threats in the last hour. Usually it is about {usual}.")
+            }
+            Self::Restarting { node, times } => format!(
+                "Haldir on {node} ended by itself and was started again {times} times in the last hour. \
+                 `journalctl -u haldir` on the node says why."
+            ),
+            Self::DiskLow { node, free } => format!(
+                "The disk of {node} is nearly full: {} MB left. Without room Haldir records nothing.",
+                free >> 20
+            ),
+            Self::Blind { node } => format!(
+                "The event log of {node} cannot be read any more. Threats there are stopped as before, but you \
+                 do not see them."
+            ),
+            Self::BrokenConfig { node, at } => {
+                format!(
+                    "The configuration of {node} has a mistake: {at}. Haldir goes on with the previous one, but \
+                     could not start again."
+                )
+            }
+            Self::BrokenSettings { why } => {
+                format!(
+                    "The settings of these alerts have a mistake, so the previous ones stay in use. {why}"
+                )
             }
         };
         clean(text.trim_end(), MAX_TEXT)

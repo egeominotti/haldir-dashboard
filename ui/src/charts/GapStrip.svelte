@@ -51,6 +51,6 @@
 <style>
   .strip { min-width: 0; overflow: hidden; }
   canvas { display: block; width: 100%; height: 100%; }
-  .ticks { position: relative; height: 20px; color: var(--dim); font-size: 12px; }
+  .ticks { position: relative; height: 20px; color: var(--dim); font-size: .75rem; }
   .ticks span { position: absolute; transform: translateX(-50%); }
 </style>

@@ -117,3 +117,40 @@ fn only_concrete_aliases_are_offered() {
     assert_eq!(hosts, ["elsewhere", "first"]);
     assert!(setup::hosts(&home.path().join("nobody"), None).iter().all(|h| h == "localhost"));
 }
+
+#[test]
+fn a_node_can_leave_or_move() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("dashboard.toml");
+    let written = "# mine\n[[nodes]]\nhost = \"aurora\" # main\nuser = \"trap\"\n\n[[nodes]]\nhost = \"borea\"\n\n[alerts]\ndesktop = true\n";
+    fs::write(&path, written).unwrap();
+    let config = Some(RemotePath::parse("/srv/h.toml").unwrap());
+    let moved = NodeConfig { config, ..NodeConfig::new(host("aurora")) };
+    assert_eq!(config::update(&path, &moved).unwrap().nodes[0], moved);
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text, written.replace("user = \"trap\"", "config = \"/srv/h.toml\""));
+    assert!(config::update(&path, &NodeConfig::new(host("cirrus"))).is_err());
+
+    let left = config::remove(&path, &host("aurora")).unwrap();
+    assert_eq!(left.nodes, [NodeConfig::new(host("borea"))]);
+    assert!(left.alerts.desktop);
+    assert!(config::remove(&path, &host("borea")).unwrap().nodes.is_empty());
+    config::add(&path, &[host("delta")]).unwrap();
+    assert_eq!(config::load(&path).unwrap().nodes.len(), 1);
+}
+
+#[test]
+fn alerts_are_set_without_showing_the_address() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(".haldir/dashboard.toml");
+    let secret = "https://hooks.slack.com/services/T0/B0/hidden";
+    let set = |webhook: Option<&str>, desktop: bool| config::set_alerts(&path, webhook, desktop, None);
+    assert!(set(Some(secret), false).unwrap().alerts.webhook.is_some());
+    let kept = set(None, true).unwrap().alerts;
+    assert!(kept.webhook.is_some() && kept.desktop);
+    let wrong = set(Some("http://example.org/hidden"), true).unwrap_err();
+    assert!(wrong.contains("https://") && !wrong.contains("hidden"), "{wrong}");
+    assert!(fs::read_to_string(&path).unwrap().contains(secret), "a refused address changes nothing");
+    assert!(!set(Some(" "), false).unwrap().alerts.any());
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+}

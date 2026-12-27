@@ -1,9 +1,13 @@
 use std::collections::HashMap;
 use std::error::Error;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use haldir_dashboard::actions::engine::Engine;
@@ -14,6 +18,7 @@ use haldir_dashboard::session::Session;
 use haldir_dashboard::source::{Source, demo};
 use haldir_dashboard::state::Fleet;
 use haldir_dashboard::watch::{self, decide::Limits};
+use haldir_dashboard::{complain, say};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -30,16 +35,19 @@ Usage: haldir-dashboard [options]
 
 The nodes to watch are in ~/.haldir/dashboard.toml.
 
-Usage: haldir-dashboard watch [--test | --install | --uninstall]
+Usage: haldir-dashboard watch [--check | --test | --install | --uninstall]
 
   Stays in the background, without a page, and sends a message when a node stops
-  answering, comes back, fails a delivery, stops enforcing, or has a mesh certificate
-  about to expire. Say where in ~/.haldir/dashboard.toml:
+  answering or comes back, when Haldir keeps restarting, stops enforcing or cannot do
+  its work, when an intruder uses a decoy and when the kernel sees one inside a server.
+  Say where in ~/.haldir/dashboard.toml:
 
     [alerts]
     webhook = \"https://...\"    Slack, Discord, or any address that accepts JSON
     desktop = true               notifications on this computer
+    attacks = false              only about the nodes, not about attackers
 
+  --check        Connect to every node once, and say which cannot be watched
   --test         Send one message now, and say what failed
   --install      Start it now and at every login, without sudo
   --uninstall    Stop it and remove it";
@@ -47,6 +55,7 @@ Usage: haldir-dashboard watch [--test | --install | --uninstall]
 enum Task {
     Serve(Options),
     Watch,
+    Check,
     TestAlerts,
     Install,
     Uninstall,
@@ -65,11 +74,12 @@ fn options() -> Result<Option<Task>, String> {
     if args.next_if(|a| a == "watch").is_some() {
         let task = match args.next().as_deref() {
             None => Task::Watch,
+            Some("--check") => Task::Check,
             Some("--test") => Task::TestAlerts,
             Some("--install") => Task::Install,
             Some("--uninstall") => Task::Uninstall,
             Some("--help" | "-h") => {
-                println!("{HELP}");
+                say(HELP);
                 return Ok(None);
             }
             Some(other) => return Err(format!("unknown option `watch {other}`. Try --help")),
@@ -80,19 +90,24 @@ fn options() -> Result<Option<Task>, String> {
         };
     }
     while let Some(arg) = args.next() {
+        // `--port=7420` is the same as `--port 7420`.
+        let (arg, mut value) = match arg.split_once('=') {
+            Some((name, value)) if name == "--port" => (name.to_owned(), Some(value.to_owned())),
+            _ => (arg, None),
+        };
         match arg.as_str() {
             "--demo" => out.demo = true,
             "--no-open" => out.open = false,
             "--port" => {
-                let value = args.next().ok_or("--port needs a number")?;
+                let value = value.take().or_else(|| args.next()).ok_or("--port needs a number")?;
                 out.port = value.parse().map_err(|_| format!("`{value}` is not a port"))?;
             }
             "--version" | "-V" => {
-                println!("haldir-dashboard {}", env!("CARGO_PKG_VERSION"));
+                say(concat!("haldir-dashboard ", env!("CARGO_PKG_VERSION")));
                 return Ok(None);
             }
             "--help" | "-h" => {
-                println!("{HELP}");
+                say(HELP);
                 return Ok(None);
             }
             other => return Err(format!("unknown option `{other}`. Try --help")),
@@ -107,10 +122,11 @@ async fn main() -> ExitCode {
         Ok(Some(task)) => task,
         Ok(None) => return ExitCode::SUCCESS,
         Err(text) => {
-            eprintln!("haldir-dashboard: {text}");
+            complain(&text);
             return ExitCode::from(2);
         }
     };
+    allow_many_files();
     let done = match task {
         Task::Serve(options) => run(options).await.map(|()| true),
         other => alerts(other).await.map_err(Into::into),
@@ -119,9 +135,21 @@ async fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(err) => {
-            eprintln!("haldir-dashboard: {err}");
+            complain(&err.to_string());
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Each node takes a few files, and macOS allows a program 256 unless it asks for more.
+fn allow_many_files() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    const MANY: u64 = 10_240;
+    let Rlimit { current, maximum } = getrlimit(Resource::Nofile);
+    let wanted = maximum.map_or(MANY, |most| most.min(MANY));
+    if current.is_some_and(|now| now < wanted) {
+        // Without it a very large fleet does not fit, and everything else works.
+        let _ = setrlimit(Resource::Nofile, Rlimit { current: Some(wanted), maximum });
     }
 }
 
@@ -129,12 +157,40 @@ async fn main() -> ExitCode {
 async fn alerts(task: Task) -> Result<bool, String> {
     let home = home()?;
     match task {
+        Task::Check => return watch::check(&home).await,
         Task::TestAlerts => return watch::test(&home).await,
-        Task::Install => println!("{}", watch::install(&home)?),
-        Task::Uninstall => println!("{}", watch::service::uninstall(&home)?),
-        Task::Watch | Task::Serve(_) => watch::run(&home, Limits::default(), stopped()).await?,
+        Task::Install => say(&watch::install(&home)?),
+        Task::Uninstall => say(&watch::service::uninstall(&home)?),
+        Task::Watch | Task::Serve(_) => keep_watching(&home).await?,
     }
     Ok(true)
+}
+
+/// Goes on as the new version when the installer replaces the program.
+async fn keep_watching(home: &Path) -> Result<(), String> {
+    let program = std::env::current_exe().map_err(|err| format!("this program cannot be found: {err}"))?;
+    let new = AtomicBool::new(false);
+    let stop = async {
+        tokio::select! {
+            _ = stopped() => {}
+            () = replaced(&program) => new.store(true, Relaxed),
+        }
+    };
+    watch::run(home, Limits::default(), stop).await?;
+    if new.load(Relaxed) {
+        say("The program was updated. Starting the new one.");
+        let err = std::process::Command::new(&program).arg("watch").exec();
+        return Err(format!("the new version cannot start: {err}"));
+    }
+    Ok(())
+}
+
+async fn replaced(program: &Path) {
+    let look = || std::fs::metadata(program).ok().map(|file| (file.ino(), file.mtime()));
+    let first = look();
+    while look().is_none_or(|now| Some(now) == first) {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+    }
 }
 
 fn home() -> Result<PathBuf, String> {
@@ -144,7 +200,11 @@ fn home() -> Result<PathBuf, String> {
 
 async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind(("127.0.0.1", options.port)).await.map_err(|err| {
-        format!("cannot use port {}: {err}. Is it already running? Try --port 0", options.port)
+        let hint = match err.kind() {
+            ErrorKind::AddrInUse => "Is it already running? Try --port 0",
+            _ => "Try --port 0",
+        };
+        format!("cannot use port {}: {err}. {hint}", options.port)
     })?;
     let session = Arc::new(Session::new(listener.local_addr()?.port())?);
     let fleet = Fleet::new(options.demo);
@@ -155,21 +215,19 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         tokio::spawn(demo::run(fleet.clone()));
     }
     let sources = Arc::new(Sources::new(sources));
-    let mut record = None;
     let nodes = if options.demo {
         None
     } else {
         let home = home()?;
-        record = Some(home.join(".haldir/dashboard-actions.jsonl"));
         Some(Arc::new(Nodes::open(&home, fleet.clone(), Arc::clone(&sources)).await?))
     };
     tokio::spawn(publish(fleet.clone()));
     let link = session.link();
-    println!("Haldir Dashboard is running. Open {link}\nPress Ctrl+C to stop.");
+    say(&format!("Haldir Dashboard is running. Open {link}\nPress Ctrl+C to stop."));
     if options.open {
         browser::open(&link);
     }
-    let engine = Arc::new(Engine::new(fleet.clone(), record));
+    let engine = Arc::new(Engine::new(fleet.clone(), nodes.as_ref().map(|n| n.home())));
     let app = App { fleet, session, sources, engine, nodes: nodes.clone() };
     // Live streams never end on their own, so stopping does not wait for them.
     let ended = tokio::select! {

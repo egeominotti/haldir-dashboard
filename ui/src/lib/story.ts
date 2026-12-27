@@ -10,8 +10,8 @@ export function steps(events: ThreatEvent[]): Step[] {
   const out: Step[] = [];
   for (const event of events) {
     const last = out.at(-1);
-    if (last && last.event.kind === event.kind && last.event.node === event.node && last.event.verdict === event.verdict && last.event.path === event.path) last.times += 1;
-    else out.push({ event, times: 1 });
+    if (last && last.event.kind === event.kind && last.event.node === event.node && last.event.verdict === event.verdict && last.event.path === event.path) last.times += event.count;
+    else out.push({ event, times: event.count });
   }
   return out;
 }

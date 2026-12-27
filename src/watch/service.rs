@@ -63,11 +63,34 @@ impl Manager {
             Self::Systemd => format!(
                 "[Unit]\nDescription=Haldir Dashboard alerts\nStartLimitIntervalSec=0\n\n\
                  [Service]\nExecStart={} watch\nEnvironment={}\nRestart=always\nRestartSec=30\n\
-                 NoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n",
+                 \n[Install]\nWantedBy=default.target\n",
                 unit(program).replace('$', "$$"),
                 unit(&format!("PATH={path}"))
             ),
         }
+    }
+
+    /// Tries every node the way the service will: without what only a terminal has, such as keys in an
+    /// agent. Returns what does not work.
+    fn check(self, program: &Path, home: &Path, path: &str) -> Option<String> {
+        let agent = match self {
+            Self::Launchd => read("launchctl", &["getenv", "SSH_AUTH_SOCK"]),
+            Self::Systemd => {
+                let all = read("systemctl", &["--user", "show-environment"]).unwrap_or_default();
+                all.lines().find_map(|l| l.strip_prefix("SSH_AUTH_SOCK=").map(ToOwned::to_owned))
+            }
+        };
+        let mut command = Command::new(program);
+        command.args(["watch", "--check"]).env_clear().env("HOME", home).env("PATH", path);
+        for name in ["USER", "LOGNAME"] {
+            command.envs(std::env::var_os(name).map(|value| (name, value)));
+        }
+        command
+            .envs(agent.map(|a| a.trim().to_owned()).filter(|a| !a.is_empty()).map(|a| ("SSH_AUTH_SOCK", a)));
+        let output = command.output().ok().filter(|output| !output.status.success())?;
+        let said = String::from_utf8_lossy(&output.stdout);
+        let wrong: Vec<&str> = said.lines().filter(|l| l.contains("cannot be watched")).collect();
+        (!wrong.is_empty()).then(|| wrong.join("\n"))
     }
 
     fn start(self, home: &Path, file: &Path) -> Result<(), String> {
@@ -117,13 +140,23 @@ pub fn install(home: &Path) -> Result<String, String> {
         )
     })?;
     let mut said = format!("Watching from now on, and at every login. Service: {}", file.display());
-    if manager == Manager::Systemd {
+    if manager == Manager::Systemd && !stays() {
         said.push_str(
             "\nIt stops when you log out. To keep it running, allow it once with:\n  \
              sudo loginctl enable-linger \"$USER\"",
         );
     }
+    if let Some(problems) = manager.check(&program, home, &path) {
+        said.push_str("\n\nTried from the background, where no terminal and no unlocked key helps:\n");
+        said.push_str(&problems);
+    }
     Ok(said)
+}
+
+/// Services of this user go on after they log out.
+fn stays() -> bool {
+    let user = std::env::var("USER").unwrap_or_default();
+    !user.is_empty() && !user.contains('/') && Path::new("/var/lib/systemd/linger").join(user).exists()
 }
 
 pub fn uninstall(home: &Path) -> Result<String, String> {
@@ -153,6 +186,11 @@ pub fn uninstall(home: &Path) -> Result<String, String> {
 fn domain(home: &Path) -> Result<String, String> {
     let owner = fs::metadata(home).map_err(|err| format!("cannot read {}: {err}", home.display()))?.uid();
     Ok(format!("gui/{owner}"))
+}
+
+fn read(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn run(program: &str, args: &[&str]) -> Result<(), String> {

@@ -15,9 +15,9 @@
   {#if data.error}<p class="bad">{data.error}</p>
   {:else if data.value?.length}
     <div class="scroll"><table>
-      <thead><tr><th>When</th><th>Node</th><th>Action</th><th>Outcome</th><th>Details</th></tr></thead>
+      <thead><tr><th>When</th><th>Outcome</th><th>Node</th><th>Action</th><th>Details</th></tr></thead>
       <tbody>{#each data.value as a, i (i)}
-        <tr><td>{stamp(a.ts, fleet.now)}</td><td>{a.node}</td><td class="ink">{a.title}</td><td class={{ bad: a.status !== 'done' }}>{STATUS_WORDS[a.status]}</td><td class="text">{a.text}</td></tr>
+        <tr><td>{stamp(a.ts, fleet.now)}</td><td class={{ bad: a.status !== 'done' }}>{STATUS_WORDS[a.status]}</td><td>{a.node}</td><td class="ink">{a.title}</td><td class="text">{a.text}</td></tr>
       {/each}</tbody>
     </table></div>
   {:else if data.value}<p class="note">Nothing yet.</p>{:else}<p class="note">Loading</p>{/if}

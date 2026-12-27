@@ -17,22 +17,31 @@ pub struct EventsQuery {
     verdict: Option<Verdict>,
     actor: Option<String>,
     q: Option<String>,
+    /// Separated by commas.
+    named: Option<String>,
     before: Option<u64>,
     limit: Option<usize>,
 }
 
+impl EventsQuery {
+    pub(super) fn filter(self, limit: usize) -> EventFilter {
+        EventFilter {
+            from: self.from,
+            to: self.to,
+            node: self.node,
+            verdict: self.verdict,
+            actor: self.actor,
+            text: self.q.filter(|text| !text.is_empty()),
+            named: self.named.iter().flat_map(|n| n.split(',')).take(100).map(str::to_owned).collect(),
+            before: self.before,
+            limit,
+        }
+    }
+}
+
 pub async fn events(State(app): State<App>, Query(q): Query<EventsQuery>) -> Json<EventPage> {
-    let filter = EventFilter {
-        from: q.from,
-        to: q.to,
-        node: q.node,
-        verdict: q.verdict,
-        actor: q.actor,
-        text: q.q.filter(|text| !text.is_empty()),
-        before: q.before,
-        limit: q.limit.unwrap_or(200).clamp(1, 500),
-    };
-    Json(query::events(&app.fleet, &filter))
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    Json(query::events(&app.fleet, &q.filter(limit)))
 }
 
 #[derive(Deserialize)]

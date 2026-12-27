@@ -32,8 +32,16 @@ impl Failure {
     }
 }
 
-/// Reads what `ssh` said before it gave up. `ssh` is the command that reaches the node by hand.
-pub fn from_ssh(said: &str, host: &str, ssh: &str) -> Failure {
+/// Reads what `ssh` said before it gave up. `ssh` is the command that reaches the node by hand, and
+/// `open` tells whether the login had worked: then the end is not about the login, whatever the
+/// server had written in its greeting.
+pub fn from_ssh(said: &str, host: &str, ssh: &str, open: bool) -> Failure {
+    if open {
+        return Failure::passing(format!(
+            "`{host}` cannot be reached: {}. Trying again.",
+            ending(said, true)
+        ));
+    }
     let find = |needle: &str| said.lines().find_map(|l| l.split_once(needle).map(|(_, rest)| rest));
     let has = |needle: &str| said.contains(needle);
     if has("HOST IDENTIFICATION HAS CHANGED") {
@@ -58,18 +66,13 @@ pub fn from_ssh(said: &str, host: &str, ssh: &str) -> Failure {
             "`{host}` refused the login. Run `{ssh}` to see why; if it asks for a passphrase, run `ssh-add`."
         ));
     }
-    let last = said
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with("debug") && !l.starts_with("Authenticated to"))
-        .map(|l| clean(l.trim_end_matches('.'), 200));
-    let last = last.unwrap_or_else(|| "the connection ended".into());
+    let last = ending(said, false);
     let mistake = [
         "Bad configuration option",
         "bad configuration options",
         "Bad owner or permissions",
         "no argument after",
+        "Too many recursive configuration includes",
     ]
     .iter()
     .any(|m| has(m));
@@ -77,6 +80,28 @@ pub fn from_ssh(said: &str, host: &str, ssh: &str) -> Failure {
         return Failure::person(format!("ssh cannot use its configuration: {last}. Run `{ssh}` to check."));
     }
     Failure::passing(format!("`{host}` cannot be reached: {last}. Trying again."))
+}
+
+/// The line that says why, without the noise around it.
+fn ending(said: &str, open: bool) -> String {
+    const NOISE: [&str; 5] =
+        ["debug", "Authenticated to", "Transferred:", "Bytes per second:", "stdio forwarding failed"];
+    // Through a jump host the last line names nobody, and the reason came before it.
+    let vague = |l: &str| l.contains("UNKNOWN port");
+    let refused = |l: &str| l.contains("open failed: ");
+    let reason =
+        |l: &str| refused(l) || l.contains("connect to host ") || l.contains("Could not resolve hostname");
+    let lines = || said.lines().rev().map(str::trim).filter(|l| !l.is_empty());
+    let told = || lines().find(|l| !NOISE.iter().any(|n| l.starts_with(n)) && !vague(l) && !refused(l));
+    let first = if open || !lines().any(vague) { None } else { lines().find(|l| reason(l)) };
+    let line = first.or_else(told).map(|l| match l.split_once("open failed: ") {
+        Some((_, why)) => {
+            let why = why.trim_start_matches("connect failed: ");
+            format!("the host in between says: {why}")
+        }
+        None => l.to_owned(),
+    });
+    line.map_or_else(|| "the connection ended".into(), |l| clean(l.trim_end_matches('.'), 200))
 }
 
 fn changed_key(said: &str, host: &str, ssh: &str) -> Failure {
@@ -114,7 +139,7 @@ mod tests {
     use super::*;
 
     fn read(said: &str) -> Failure {
-        from_ssh(said, "aurora", "ssh aurora")
+        from_ssh(said, "aurora", "ssh aurora", false)
     }
 
     #[test]
@@ -156,5 +181,39 @@ mod tests {
             assert!(failure.text.ends_with(". Trying again."), "{}", failure.text);
             assert!(!failure.text.contains("debug1"));
         }
+    }
+
+    #[test]
+    fn behind_a_jump_host_the_reason_is_still_told() {
+        let end = "stdio forwarding failed\nConnection closed by UNKNOWN port 65535\n";
+        for (said, reason) in [
+            (
+                "channel 0: open failed: connect failed: Connection refused\n",
+                "between says: Connection refused",
+            ),
+            (
+                "ssh: connect to host 203.0.113.7 port 22: Operation timed out\n",
+                "port 22: Operation timed out",
+            ),
+            ("", "the connection ended"),
+        ] {
+            let failure = read(&format!("{said}{end}"));
+            assert!(failure.text.contains(reason), "{}", failure.text);
+            assert!(!failure.text.contains("UNKNOWN"), "{}", failure.text);
+        }
+    }
+
+    #[test]
+    fn a_lost_connection_is_not_a_refused_login() {
+        let said = "Permission denied to all but friends of this server.\nAuthenticated to aurora.\n\
+            channel 3: open failed: connect failed: Connection refused\n\
+            Connection to 203.0.113.5 closed by remote host.\nTransferred: sent 1, received 2 bytes\n\
+            Bytes per second: sent 107.0, received 118.7\n";
+        let failure = from_ssh(said, "aurora", "ssh aurora", true);
+        assert_eq!(
+            failure.text,
+            "`aurora` cannot be reached: Connection to 203.0.113.5 closed by remote host. Trying again."
+        );
+        assert_eq!(failure.person, None);
     }
 }

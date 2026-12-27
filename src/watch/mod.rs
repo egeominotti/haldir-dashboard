@@ -4,34 +4,44 @@
 pub mod alert;
 pub mod decide;
 mod desktop;
+pub mod intruder;
 pub mod outbox;
 pub mod service;
 pub mod webhook;
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::future::Future;
+use std::io::Write as _;
 use std::path::Path;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use serde::Serialize;
+use tokio::sync::Notify;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
 use crate::api::Sources;
 use crate::config::{self, Alerts, Config};
 use crate::model::{Link, NodeView, now_ms};
-use crate::nodes::Nodes;
+use crate::nodes::{self, Nodes};
+use crate::parse;
 use crate::source::ReadCommand;
 use crate::state::Fleet;
-use alert::Problem;
+use alert::{Alert, Problem};
 use decide::{Limits, Seen};
 use outbox::{Memory, Message};
 use webhook::{Outcome, Service};
 
 const TICK: Duration = Duration::from_secs(2);
+/// Longer than a receiver usually takes.
+const LAST_WORDS: Duration = Duration::from_secs(5);
 /// Certificates change with days, not minutes.
 const CERTIFICATES_EVERY_MS: u64 = 6 * 3_600_000;
+/// What a usual hour looks like changes slowly, and takes a look at a whole day.
+const USUAL_EVERY_MS: u64 = 60_000;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const NOWHERE: &str = "There is nowhere to send alerts. Add this to ~/.haldir/dashboard.toml, with one or both \
     lines:\n\n[alerts]\nwebhook = \"https://...\"\ndesktop = true\n";
 
@@ -46,6 +56,8 @@ pub async fn run(home: &Path, limits: Limits, stop: impl Future) -> Result<(), S
     let mut memory = Memory::load(&dir.join("alerts.json"));
     memory.decider.limits = limits;
     let mut stop = pin!(stop);
+    // A mistake in the file must not end the watch: until it is repaired, these are used.
+    let mut good: Option<Config> = None;
     loop {
         let text = fs::read(&file).ok();
         let changed = async {
@@ -60,32 +72,71 @@ pub async fn run(home: &Path, limits: Limits, stop: impl Future) -> Result<(), S
                 () = changed => {}
             }
         };
-        match ready(&file) {
-            Ok(config) => watch(home, &config, &mut memory, until).await?,
-            Err(why) => {
-                println!("{why}\nWaiting for the file to change.");
+        let gone = text.is_none().then(|| format!("{} is gone.", file.display()));
+        match (ready(&file), &good) {
+            (Err(Unready::Nothing(why)), Some(config)) if gone.is_some() => {
+                let why = gone.unwrap_or(why);
+                say(&why);
+                watch(home, config, &mut memory, Some(&why), until).await?;
+            }
+            (Err(Unready::Mistake(why)), Some(config)) => {
+                say(&format!("{why} The previous settings stay in use."));
+                watch(home, config, &mut memory, Some(&why), until).await?;
+            }
+            (Err(Unready::Mistake(why) | Unready::Nothing(why)), _) => {
+                good = None;
+                say(&format!("{why}\nWaiting for the file to change."));
                 until.await;
+            }
+            (Ok(config), _) => {
+                watch(home, &config, &mut memory, None, until).await?;
+                good = Some(config);
             }
         }
         if stopped {
             return Ok(());
         }
-        println!("The settings changed.");
+        say("The settings changed.");
         memory.try_now();
     }
 }
 
+/// One line for the log, which on a Mac has no times of its own.
+fn say(text: &str) {
+    let time = parse::rfc3339(now_ms());
+    crate::say(&format!("{} {text}", time.get(..19).unwrap_or(&time).replace('T', " ")));
+}
+
+enum Unready {
+    /// The file cannot be understood.
+    Mistake(String),
+    /// It says that there is nothing to do.
+    Nothing(String),
+}
+
+impl Unready {
+    fn text(self) -> String {
+        match self {
+            Self::Mistake(why) | Self::Nothing(why) => why,
+        }
+    }
+}
+
 /// Settings that are good enough to start.
-fn ready(file: &Path) -> Result<Config, String> {
-    let config = config::load(file)?;
+fn ready(file: &Path) -> Result<Config, Unready> {
+    let config = config::load(file).map_err(Unready::Mistake)?;
     if config.nodes.is_empty() {
-        return Err("There are no nodes to watch. Run haldir-dashboard and pick some.".into());
+        let why = "There are no nodes to watch. Run haldir-dashboard and pick some.";
+        return Err(Unready::Nothing(why.into()));
     }
     if !config.alerts.any() {
-        return Err(NOWHERE.into());
+        return Err(Unready::Nothing(NOWHERE.into()));
     }
     if config.alerts.webhook.is_some() && config::others_can_read(file) {
-        println!("Others on this computer can read the webhook address. Run `chmod 600 {}`.", file.display());
+        say(&format!(
+            "Others on this computer can read the webhook address. Run `chmod 600 {}`.",
+            file.display()
+        ));
     }
     Ok(config)
 }
@@ -94,32 +145,55 @@ async fn watch(
     home: &Path,
     config: &Config,
     memory: &mut Memory,
+    mistake: Option<&str>,
     until: impl Future<Output = ()>,
 ) -> Result<(), String> {
     let fleet = Fleet::new(false);
     let sources = Arc::new(Sources::new(HashMap::new()));
-    let nodes = Nodes::open(home, fleet.clone(), Arc::clone(&sources)).await?;
+    let nodes = Nodes::with(config, home, fleet.clone(), Arc::clone(&sources)).await?;
     let count = config.nodes.len();
-    println!(
+    say(&format!(
         "Watching {count} node{}. Alerts go to {}.",
         if count == 1 { "" } else { "s" },
         names(&config.alerts)
-    );
+    ));
     let certificates = Certificates::default();
+    let ended = Notify::new();
     let mut tick = interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     if config.alerts.webhook.is_none() {
         memory.forget();
     }
+    // A message on its way is not cut off: the receiver may have it already, and it would be sent
+    // again at the next start.
+    let ending = async {
+        until.await;
+        ended.notify_one();
+        sleep(LAST_WORDS).await;
+    };
+    let began = now_ms();
+    let mut mistake = mistake.map(|why| Alert::BrokenSettings { why: why.to_owned() });
+    let mut attacks = config.alerts.attacks.then(Attacks::default);
     let look = async {
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                () = ended.notified() => break,
+            }
             let now = now_ms();
             let days = certificates.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            let seen: Vec<Seen> = fleet.nodes().iter().map(|n| seen(n, &days)).collect();
-            for alert in memory.decider.tick(now, &seen) {
+            let mut seen: Vec<Seen> = fleet.watched(now).iter().map(|n| seen(n, &days)).collect();
+            if let Some(attacks) = &mut attacks {
+                attacks.look(&fleet, now, &mut seen);
+            }
+            let mut alerts = memory.decider.tick(now, &seen);
+            // Not at once: whoever is writing the file may not be done.
+            if now.saturating_sub(began) >= memory.decider.limits.grace {
+                alerts.extend(mistake.take());
+            }
+            for alert in alerts {
                 let message = Message::new(&alert, now);
-                println!("{}", message.text(now));
+                say(&message.text(now));
                 if config.alerts.desktop {
                     let text = message.text(now);
                     tokio::spawn(async move { complain(desktop::notify(&text).await.err()) });
@@ -133,13 +207,13 @@ async fn watch(
             if let Some(webhook) = &config.alerts.webhook
                 && let Some(line) = memory.deliver(webhook, now).await
             {
-                println!("{line}");
+                say(&line);
             }
             complain(memory.save().err());
         }
     };
     tokio::select! {
-        () = until => {}
+        () = ending => {}
         () = look => {}
         () = ask_certificates(&fleet, &sources, &certificates) => {}
     }
@@ -149,7 +223,7 @@ async fn watch(
 
 fn complain(why: Option<String>) {
     if let Some(why) = why {
-        eprintln!("haldir-dashboard: {why}");
+        crate::complain(&why);
     }
 }
 
@@ -167,6 +241,34 @@ fn seen(node: &NodeView, days: &HashMap<String, i64>) -> Seen {
         dead_letters: node.dead_letters,
         shadow: node.shadow,
         certificate_days: days.get(&*node.id).copied(),
+        crashes: node.crashes,
+        disk_low: node.disk.filter(|d| d.low).map(|d| d.free),
+        log_refused: node.log_refused,
+        broken: node.broken.clone(),
+        ..Seen::default()
+    }
+}
+
+/// What attackers did, for those who want to hear about it.
+#[derive(Default)]
+struct Attacks {
+    usual: HashMap<String, Option<u32>>,
+    counted: u64,
+}
+
+impl Attacks {
+    fn look(&mut self, fleet: &Fleet, now: u64, seen: &mut [Seen]) {
+        if now.abs_diff(self.counted) >= USUAL_EVERY_MS {
+            self.counted = now;
+            self.usual = seen.iter().map(|s| (s.node.clone(), fleet.usual_hour(&s.node, now))).collect();
+        }
+        let mut signs = fleet.signs();
+        for (seen, node) in seen.iter_mut().zip(fleet.nodes()) {
+            let hour = node.hour;
+            seen.hour = hour.trapped.saturating_add(hour.dropped).saturating_add(hour.seen);
+            seen.usual = self.usual.get(&seen.node).copied().flatten();
+            seen.signs = signs.remove(&*seen.node).unwrap_or_default();
+        }
     }
 }
 
@@ -193,11 +295,14 @@ async fn ask_certificates(fleet: &Fleet, sources: &Sources, certificates: &Certi
 
 /// Held until the program ends, however it ends.
 fn alone(path: &Path) -> Result<File, String> {
-    let file = File::create(path).map_err(|err| format!("cannot create {}: {err}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(_) => Err("alerts are already running on this computer".into()),
+    let file = File::options().write(true).create(true).truncate(false).open(path);
+    let mut file = file.map_err(|err| format!("cannot create {}: {err}", path.display()))?;
+    if file.try_lock().is_err() {
+        return Err("alerts are already running on this computer".into());
     }
+    // For the page, which can be newer. Not worth ending for.
+    let _ = file.set_len(0).and_then(|()| file.write_all(VERSION.as_bytes()));
+    Ok(file)
 }
 
 fn names(alerts: &Alerts) -> String {
@@ -214,34 +319,89 @@ const fn service_name(service: Service) -> &'static str {
     }
 }
 
-/// Sends one message everywhere. False when some of them did not get it.
-pub async fn test(home: &Path) -> Result<bool, String> {
+/// Sends one message everywhere. For each destination, why it did not get it.
+pub async fn try_all(home: &Path) -> Result<Vec<(&'static str, Option<String>)>, String> {
     let alerts = config::load(&home.join(".haldir/dashboard.toml"))?.alerts;
     if !alerts.any() {
         return Err(NOWHERE.trim_end().into());
     }
     let now = now_ms();
     let message = Message::test(now);
-    let mut good = true;
-    let mut report = |name: &str, wrong: Option<String>| {
-        good &= wrong.is_none();
-        println!("{name}: {}", wrong.map_or_else(|| "sent".into(), |why| format!("not sent, {why}")));
-    };
+    let mut out = Vec::new();
     if let Some(webhook) = &alerts.webhook {
         let wrong = match webhook.send(&message, now).await {
             Outcome::Sent => None,
             Outcome::Later(why) | Outcome::Refused(why) => Some(why),
         };
-        report(service_name(webhook.service()), wrong);
+        out.push((service_name(webhook.service()), wrong));
     }
     if alerts.desktop {
-        report("this desktop", desktop::notify(&message.text(now)).await.err());
+        out.push(("this desktop", desktop::notify(&message.text(now)).await.err()));
     }
-    Ok(good)
+    Ok(out)
+}
+
+/// The same from the command line. False when some of them did not get it.
+pub async fn test(home: &Path) -> Result<bool, String> {
+    let tried = try_all(home).await?;
+    for (name, wrong) in &tried {
+        let how = wrong.as_ref().map_or_else(|| "sent".into(), |why| format!("not sent, {why}"));
+        crate::say(&format!("{name}: {how}"));
+    }
+    Ok(tried.iter().all(|(_, wrong)| wrong.is_none()))
+}
+
+/// Connects to every node once. False when some cannot be watched, which was then explained.
+pub async fn check(home: &Path) -> Result<bool, String> {
+    let config = config::load(&home.join(".haldir/dashboard.toml"))?;
+    let seen = nodes::check(&config, home).await?;
+    for (name, seen) in &seen {
+        match seen {
+            Ok(version) => crate::say(&format!("{name}: Haldir {version}")),
+            Err(why) => crate::say(&format!("{name}: cannot be watched. {why}")),
+        }
+    }
+    Ok(seen.iter().all(|(_, seen)| seen.is_ok()))
+}
+
+/// What the page shows about alerts. The address of the webhook is not part of it.
+#[derive(Debug, Serialize)]
+pub struct Settings {
+    pub webhook: Option<&'static str>,
+    pub desktop: bool,
+    /// Intruders and bursts of attacks are told too.
+    pub attacks: bool,
+    /// Why the last message did not arrive, and since when.
+    pub failed: Option<outbox::Failed>,
+    pub waiting: usize,
+    /// Starts at every login.
+    pub installed: bool,
+    /// Runs now, installed or started by hand.
+    pub running: bool,
+    /// What runs is another version than this one, which may not understand the settings.
+    pub outdated: bool,
+}
+
+pub fn settings(home: &Path) -> Result<Settings, String> {
+    let alerts = config::load(&home.join(".haldir/dashboard.toml"))?.alerts;
+    let lock = home.join(".haldir/watch.lock");
+    let running =
+        File::open(&lock).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
+    let memory = Memory::load(&home.join(".haldir/alerts.json"));
+    Ok(Settings {
+        attacks: alerts.attacks,
+        waiting: memory.waiting(),
+        failed: memory.failed,
+        webhook: alerts.webhook.as_ref().map(|w| service_name(w.service())),
+        desktop: alerts.desktop,
+        installed: service::Manager::here().file(home).is_file(),
+        running,
+        outdated: running && fs::read_to_string(&lock).is_ok_and(|version| version != VERSION),
+    })
 }
 
 /// Installs only what would work.
 pub fn install(home: &Path) -> Result<String, String> {
-    ready(&home.join(".haldir/dashboard.toml"))?;
+    ready(&home.join(".haldir/dashboard.toml")).map_err(Unready::text)?;
     service::install(home)
 }

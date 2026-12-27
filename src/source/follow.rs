@@ -1,6 +1,7 @@
 //! Follows `audit.jsonl` through `follow.sh` and turns its bytes into events, each exactly once.
 //! What was read is remembered across connections, so a new one continues where the last stopped.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::shell::quote;
@@ -13,6 +14,8 @@ const DAY_MS: u64 = 86_400_000;
 pub const BUDGET: u64 = 8 << 20;
 /// Haldir's lines are far shorter. Longer ones are skipped instead of kept in memory.
 const MAX_LINE: usize = 1 << 20;
+/// Lines among which a second one for the same request is looked for.
+const TWINS: usize = 16;
 
 /// Where reading stopped: always at the end of a line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +43,8 @@ pub enum Step {
     CaughtUp { from: Option<u64>, events: Vec<ThreatEvent> },
     /// Just logged.
     Live(Vec<ThreatEvent>),
+    /// The log is there and may not be read. Everything goes on from here once it can be.
+    Unreadable,
 }
 
 pub struct Tail {
@@ -48,6 +53,7 @@ pub struct Tail {
     start: Start,
     /// Read while catching up. Kept if the connection drops before the end.
     missed: Vec<ThreatEvent>,
+    recent: VecDeque<ThreatEvent>,
     partial: Vec<u8>,
     /// Inside a line longer than `MAX_LINE`.
     skipping: bool,
@@ -65,6 +71,7 @@ impl Tail {
             mark: None,
             start: Start::FirstLine(0),
             missed: Vec::new(),
+            recent: VecDeque::new(),
             partial: Vec::new(),
             skipping: false,
             placed: false,
@@ -111,7 +118,7 @@ impl Tail {
                 if !live.is_empty() {
                     steps.push(Step::Live(std::mem::take(&mut live)));
                 }
-                self.place(&String::from_utf8_lossy(place));
+                steps.extend(self.place(&String::from_utf8_lossy(place)));
             } else if self.placed {
                 self.advance(line.len() + 1);
                 let event = if self.skipping { None } else { self.read(&line) };
@@ -133,12 +140,16 @@ impl Tail {
         steps
     }
 
-    /// `<file> <offset> <size or -> <ok, gap or new>`
-    fn place(&mut self, text: &str) {
+    /// `<file> <offset> <size or -> <ok, gap, new or none>`
+    fn place(&mut self, text: &str) -> Option<Step> {
         let words: Vec<&str> = text.split(' ').collect();
         let [file, offset, size, flag] = *words.as_slice() else {
-            return;
+            return None;
         };
+        if flag == "none" {
+            (self.placed, self.caught_up) = (false, false);
+            return Some(Step::Unreadable);
+        }
         self.placed = true;
         self.until = size.parse().ok();
         self.mark = parse::rfc3339_ms(file)
@@ -147,6 +158,7 @@ impl Tail {
             self.caught_up = false;
             self.start = Start::FirstLine(0);
         }
+        None
     }
 
     const fn advance(&mut self, bytes: usize) {
@@ -168,7 +180,15 @@ impl Tail {
                 self.start = Start::At(ts);
             }
         }
-        parse::audit_line(&self.node, line)
+        let event = parse::audit_line(&self.node, line)?;
+        if self.recent.iter().any(|before| is_twin(before, &event)) {
+            return None;
+        }
+        self.recent.push_back(event.clone());
+        if self.recent.len() > TWINS {
+            self.recent.pop_front();
+        }
+        Some(event)
     }
 
     fn check_end(&mut self) -> Option<Step> {
@@ -186,24 +206,44 @@ impl Tail {
     }
 }
 
-/// Milliseconds to the shape of Haldir's timestamps, which sort as text.
+/// A node that only watches lets a request go on after recognising it, so another part of Haldir can
+/// recognise it again. It is still one request. The first line stays, unless the second did more.
+fn is_twin(first: &ThreatEvent, second: &ThreatEvent) -> bool {
+    first.layer != second.layer
+        && first.path.is_some()
+        && first.path == second.path
+        && first.actor == second.actor
+        && first.ts.abs_diff(second.ts) <= 5
+        && second.count == 1
+        && second.verdict <= first.verdict
+}
+
+/// In the shape of Haldir's timestamps, which sort as text.
 fn rfc3339(ms: u64) -> String {
-    let (days, rest) = (ms / DAY_MS, ms % DAY_MS);
-    // Civil date from days (Howard Hinnant).
-    let z = days + 719_468;
-    let (era, doe) = (z / 146_097, z % 146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    let (h, m, s) = (rest / 3_600_000, rest / 60_000 % 60, rest / 1000 % 60);
-    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{:03}000Z", rest % 1000)
+    parse::rfc3339(ms).replace('Z', "000Z")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_request_seen_twice_is_one_event() {
+        let mut tail = Tail::new("a");
+        tail.start = Start::Unchanged;
+        let line = |ms: u32, more: &str| {
+            format!(
+                "{{\"timestamp\":\"2026-12-24T13:20:48.{ms:03}Z\",\"client_ip\":\"203.0.113.9\",\"path\":\"/a\",{more}}}"
+            )
+        };
+        let trap = r#""event_kind":"security_audit","decision":"tarpit","reason":"exploit_trap:php_wrapper""#;
+        let waf = |mode: &str| format!(r#""event":"waf_detection","waf_kind":"x","waf_mode":"{mode}""#);
+        let mut read = |text: String| tail.read(text.as_bytes()).is_some();
+        assert!(read(line(10, &waf("detect"))));
+        assert!(read(line(11, trap)), "the second did more");
+        assert!(!read(line(12, &waf("detect"))));
+        assert!(read(line(400, &waf("detect"))), "another request");
+    }
 
     #[test]
     fn times_are_written_as_haldir_does() {

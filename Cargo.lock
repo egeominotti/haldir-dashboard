@@ -198,6 +198,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "rust-embed",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

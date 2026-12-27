@@ -19,28 +19,32 @@
   const screen = $derived(empty ? 'setup' : view.screen);
   const command = /Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘K' : 'Ctrl K';
 
+  $effect(() => {
+    if (fleet.phase === 'ready' && !empty) view.record();
+  });
+
   function onkeydown(e: KeyboardEvent) {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       view.palette = !view.palette;
       return;
     }
+    if (e.key === 'Escape' && doing.open && !view.palette) return doing.close();
     if (view.palette || e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement).matches('input:not([type=range]), select, textarea')) return;
-    const target = SCREENS[Number(e.key) - 1];
+    const target = /^\d$/.test(e.key) ? SCREENS[(Number(e.key) + 9) % 10] : undefined;
     if (target) view.go(target.id);
     else if (e.key === 'Escape') {
-      if (doing.open) doing.close();
-      else if (view.actor) view.back();
+      if (view.actor) view.back();
       else if (view.range) view.range = null;
       else view.sheet = false;
     }
   }
 </script>
 
-<svelte:window {onkeydown} />
+<svelte:window {onkeydown} onpopstate={() => view.follow()} />
 {#if fleet.phase === 'ready'}
   <div class="app">
-    <TopBar />
+    <TopBar {screen} />
     <main class={{ alone: empty }}>
       <div class="view">
         {#if screen === 'fleet'}<Fleet />{:else if screen === 'threats'}<Stream search />{:else if screen === 'trapped'}<Trapped />{:else if screen === 'analysis'}<Analysis />
@@ -49,10 +53,10 @@
       {#if !empty}<Inspector />{/if}
     </main>
     <footer>
-      {#if fleet.demo}<span class="bad">Demo: invented data, no server connected</span>{/if}
-      {#if !fleet.connected}<span class="bad">Lost the dashboard process, trying again</span>{/if}
+      {#if fleet.demo}<span class="bad">Demo<i>: invented data, no server connected</i></span>{/if}
+      {#if !fleet.connected}<span class="bad" role="status">Lost the dashboard process, trying again</span>{/if}
       <span>{fleet.live.length} of {fleet.nodes.length} nodes connected</span>
-      <span class="keys">1-{SCREENS.length} screens &nbsp; j k move &nbsp; Esc back &nbsp; {command} commands</span>
+      <span class="keys">0-9 screens &nbsp; {#if screen === 'fleet' || screen === 'threats'}j k move &nbsp;{/if} Esc back &nbsp; {command} commands</span>
     </footer>
   </div>
   <CommandBar />
@@ -65,8 +69,9 @@
   main { display: grid; grid-template-columns: minmax(0, 1fr) 408px; min-height: 0; }
   main.alone { grid-template-columns: minmax(0, 1fr); }
   .view { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-  footer { display: flex; gap: 22px; align-items: center; padding: 0 24px; border-top: 1px solid var(--line); color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; }
+  footer { display: flex; gap: 22px; align-items: center; padding: 0 24px; border-top: 1px solid var(--line); color: var(--dim); font-size: .75rem; white-space: nowrap; overflow: hidden; }
   .keys { margin-left: auto; }
+  i { font-style: normal; }
   @media (max-width: 1180px) { main { grid-template-columns: minmax(0, 1fr) 360px; } }
-  @media (max-width: 900px) { .app { grid-template-rows: auto minmax(0, 1fr) 28px; } main { grid-template-columns: minmax(0, 1fr); } .keys { display: none; } footer { padding: 0 16px; } }
+  @media (max-width: 900px) { .app { grid-template-rows: auto minmax(0, 1fr) 28px; } main { grid-template-columns: minmax(0, 1fr); } .keys, i { display: none; } footer { padding: 0 16px; gap: 14px; } }
 </style>

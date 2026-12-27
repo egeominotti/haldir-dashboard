@@ -103,7 +103,9 @@ async fn a_message_arrives_whole_and_its_address_stays_private() {
     });
     tokio::time::sleep(Duration::from_millis(700)).await;
     let list = Command::new("ps").args(["-axww", "-o", "command"]).output().unwrap();
-    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    // Other programs of this computer may well talk about the same words.
+    let list = String::from_utf8_lossy(&list.stdout);
+    let list = list.lines().filter(|l| l.starts_with("curl ")).collect::<Vec<_>>().join("\n");
     assert!(list.contains("curl -q -K -"), "curl was still running");
     assert!(!list.contains("SECRET") && !list.contains("aurora has been"), "nothing private in the list");
     assert_eq!(sending.await.unwrap(), Outcome::Sent);
@@ -143,7 +145,7 @@ async fn messages_wait_for_the_network_in_order_and_across_restarts() {
     let mut now = 200_000;
     memory.push(lost("aurora", ""));
     memory.push(lost("delta", ""));
-    assert!(memory.deliver(&hook, now).await.unwrap().contains("messages will wait"));
+    assert!(memory.deliver(&hook, now).await.unwrap().contains("so it waits"));
     assert_eq!(memory.deliver(&hook, now + 5_000).await, None, "not at every turn");
     memory.save().unwrap();
     assert!(!std::fs::read_to_string(&file).unwrap().contains("SECRET"));

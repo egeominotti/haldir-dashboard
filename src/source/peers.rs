@@ -33,11 +33,15 @@ impl Mesh {
         names.insert(status.local_node_id.clone(), name.to_owned());
     }
 
+    pub fn forget(&self, name: &str) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, known| known != name);
+    }
+
     /// One name per configured address: the node here, or the host when it is not one of them.
     pub fn names(&self, urls: &[String], known: &HashMap<String, String>) -> Vec<String> {
         let names = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let name = |url: &String| {
-            let node = known.get(url).and_then(|id| names.get(id));
+            let node = known.get(base(url)).and_then(|id| names.get(id));
             node.cloned().unwrap_or_else(|| clean(host(url), 253))
         };
         let mut out: Vec<String> = urls.iter().map(name).collect();
@@ -49,17 +53,43 @@ impl Mesh {
 
 impl PeerStatus {
     pub fn identified(self) -> impl Iterator<Item = (String, String)> {
-        self.peers.into_iter().filter_map(|p| Some((p.peer_url, p.node_id?)))
+        self.peers.into_iter().filter_map(|p| Some((base(&p.peer_url).to_owned(), p.node_id?)))
     }
 }
 
+/// Without the path: a configuration has it and `haldir peer status` leaves it out.
+pub fn base(url: &str) -> &str {
+    let start = url.find("://").map_or(0, |at| at + 3);
+    let end = url.get(start..).and_then(|rest| rest.find(['/', '?'])).map_or(url.len(), |at| start + at);
+    url.get(..end).unwrap_or(url)
+}
+
 /// `https://[2001:db8::1]:9092/path` to `2001:db8::1`
-fn host(url: &str) -> &str {
+pub fn host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?']).next().unwrap_or(rest);
     match authority.strip_prefix('[').and_then(|a| a.split_once(']')) {
         Some((v6, _)) => v6,
         None => authority.split(':').next().unwrap_or(authority),
+    }
+}
+
+/// Why a peer did not do its part, in place of the words of the network library.
+pub fn plain_reason(detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    let has = |sign: &str| lower.contains(sign);
+    if has("401") || has("403") || has("signature") {
+        "it refused our signature: the shared key differs".into()
+    } else if has("certificate") || has("tls") {
+        "its certificate was not accepted".into()
+    } else if has("timed out") || has("timeout") {
+        "it did not answer in time".into()
+    } else if has("transport") || has("sending request") || has("connect") {
+        "it cannot be reached".into()
+    } else if detail.trim().is_empty() {
+        "it does not answer".into()
+    } else {
+        crate::parse::without_addresses(&crate::parse::clean(detail.trim_end_matches('.'), 160))
     }
 }
 
@@ -78,7 +108,7 @@ mod tests {
         };
         let urls = ["https://203.0.113.7:9092/x", "https://[2001:db8::1]:9092/x", "https://far.example/x"]
             .map(String::from);
-        let borea = r#"{"peer_url":"https://203.0.113.7:9092/x","node_id":"b1"}"#;
+        let borea = r#"{"peer_url":"https://203.0.113.7:9092","node_id":"b1"}"#;
         let silent = r#"{"peer_url":"https://far.example/x","node_id":null}"#;
         let aurora = status("a1", &format!("{borea},{silent}"));
         mesh.introduce("aurora", &aurora);

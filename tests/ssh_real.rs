@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use haldir_dashboard::config::{self, Host, NodeConfig};
 use haldir_dashboard::model::Link;
 use haldir_dashboard::source::ReadCommand;
-use support::{Dashboard, Haldir, Sshd, configure, haldir_bin, temp_dir};
+use support::{Dashboard, Haldir, Sshd, configure, haldir_bin, temp_dir, version};
 
 fn numbers(to: usize) -> Vec<usize> {
     (0..to).collect()
@@ -28,7 +29,10 @@ async fn a_lost_connection_comes_back_without_losing_or_repeating_events() {
 
     let dashboard = Dashboard::open(dir.path()).await;
     let first = dashboard.live("aurora").await;
-    assert_eq!((first.version.as_deref(), first.mode.as_deref()), (Some("0.3.6"), Some("standalone")));
+    assert_eq!(
+        (first.version.as_deref(), first.mode.as_deref()),
+        (Some(&*version(&bin)), Some("standalone"))
+    );
     assert_eq!(dashboard.attacks(5).await, numbers(5), "what happened before is loaded");
     haldir.attack(5);
     assert_eq!(dashboard.attacks(6).await, numbers(6));
@@ -58,6 +62,53 @@ async fn a_lost_connection_comes_back_without_losing_or_repeating_events() {
     haldir.attack(70);
     assert_eq!(dashboard.attacks(71).await, numbers(71));
     dashboard.nodes.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_haldir_that_hangs_is_not_an_unreachable_server() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let haldir = Haldir::start(&bin, dir.path());
+    let _sshd = Sshd::start(dir.path());
+    configure(dir.path(), "aurora", &haldir);
+    let dashboard = Dashboard::open(dir.path()).await;
+    dashboard.live("aurora").await;
+    haldir.freeze(true);
+    let view = dashboard.wait("aurora", "hanging", 40, |n| n.stopped).await;
+    assert!(view.error.unwrap().starts_with("Haldir runs on `aurora` and does not answer. Look at"));
+    haldir.freeze(false);
+    assert!(!dashboard.live("aurora").await.stopped);
+    dashboard.nodes.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mistake_in_its_configuration_does_not_hide_a_node() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let mut haldir = Haldir::start(&bin, dir.path());
+    let _sshd = Sshd::start(dir.path());
+    configure(dir.path(), "aurora", &haldir);
+    haldir.attack(0);
+    let good = fs::read_to_string(&haldir.config).unwrap();
+    let line = good.lines().count() + 1;
+    for mistake in ["[storage", "nonsense = 3", "x = \"open"] {
+        fs::write(&haldir.config, format!("{}\n{mistake}\n", good.trim_end())).unwrap();
+        let dashboard = Dashboard::open(dir.path()).await;
+        let view = dashboard.live("aurora").await;
+        assert_eq!(view.broken, Some(format!("line {line}")), "{mistake}");
+        assert_eq!(view.mode.as_deref(), Some("standalone"));
+        assert!(view.disk.is_some_and(|d| d.free > 0) && view.live_events);
+        dashboard.attacks(1).await;
+        // The way out is the page itself.
+        let source = dashboard.source("aurora").await;
+        assert!(source.read_config().await.unwrap().contains(mistake));
+        haldir.stop();
+        let view = dashboard.wait("aurora", "stopped", 20, |n| n.stopped).await;
+        assert!(view.error.unwrap().contains(&format!("a mistake: line {line}. Repair it first.")));
+        dashboard.nodes.close().await;
+        fs::write(&haldir.config, &good).unwrap();
+        haldir.restart();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -123,19 +174,37 @@ async fn a_node_is_added_without_a_restart() {
     let dashboard = Dashboard::open(dir.path()).await;
     assert_eq!(dashboard.nodes.hosts().last().map(String::as_str), Some("aurora"));
     let probe = dashboard.nodes.probe("aurora").await.unwrap();
-    assert!(probe.error.unwrap().contains("no `haldir` service"));
+    // A computer can have a Haldir of its own, as a service.
+    let here = Command::new("systemctl").args(["show", "haldir", "-p", "LoadState"]).output();
+    if !here.is_ok_and(|said| said.stdout.starts_with(b"LoadState=loaded")) {
+        assert!(probe.error.unwrap().contains("no `haldir` service"));
+    }
     assert!(dashboard.nodes.probe("-oProxyCommand=x").await.is_err());
 
     let config = dir.path().join("ssh_config");
     let text = fs::read_to_string(&config).unwrap();
     fs::write(&config, text.replace("Host aurora", "Host aurora later")).unwrap();
     let probe = dashboard.nodes.probe("later").await.unwrap();
-    assert_eq!((probe.ok, probe.version.as_deref(), probe.shadow), (true, Some("0.3.6"), Some(false)));
+    assert_eq!(
+        (probe.ok, probe.version.as_deref(), probe.shadow),
+        (true, Some(&*version(&bin)), Some(false))
+    );
     assert!(dashboard.nodes.add(&["aurora".into(), "later".into()]).await.is_ok());
     dashboard.wait("later", "live", 10, |n| n.link == Link::Live).await;
     dashboard.wait("aurora", "an error", 10, |n| n.link == Link::Error).await;
     assert!(fs::read_to_string(&toml).unwrap().ends_with("[[nodes]]\nhost = \"aurora\"\n"));
     assert_eq!(fs::metadata(&toml).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // `aurora` learns where Haldir is, and `later` goes away with all it brought.
+    let node = config::load(&toml).unwrap().nodes.into_iter().find(|n| n.host.as_str() == "later").unwrap();
+    let moved = NodeConfig { host: Host::parse("aurora").unwrap(), ..node };
+    assert!(dashboard.nodes.update(&moved).await.is_ok());
+    dashboard.wait("aurora", "live", 10, |n| n.link == Link::Live).await;
+    let count = connections(dir.path());
+    assert!(dashboard.nodes.remove("later").await.is_ok() && dashboard.nodes.remove("-x").await.is_err());
+    assert!(!dashboard.fleet.has_node("later") && dashboard.fleet.has_node("aurora"));
+    assert_eq!(config::load(&toml).unwrap().nodes, [moved]);
+    wait("the connection of a removed node closes", || connections(dir.path()) < count);
 }
 
 struct Program(Child);

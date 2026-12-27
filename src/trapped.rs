@@ -14,6 +14,9 @@ const MAX: usize = 300;
 #[derive(Debug, Serialize)]
 pub struct Trapped {
     pub total: usize,
+    pub ai_agents: usize,
+    /// When the next one gets out.
+    pub next: Option<u64>,
     /// Most recently caught first.
     pub agents: Vec<Agent>,
     /// Nodes not included because they did not answer.
@@ -37,6 +40,10 @@ pub struct Place {
     pub node: Arc<str>,
     /// `None` when it never gets out.
     pub until: Option<u64>,
+}
+
+fn is_ai(agent: &Agent) -> bool {
+    &*agent.class == "ai_agent"
 }
 
 pub fn trapped(fleet: &Fleet) -> Trapped {
@@ -69,7 +76,16 @@ pub fn trapped(fleet: &Fleet) -> Trapped {
         .collect();
     let at = |a: &Agent| a.caught.as_ref().map(|e| e.ts);
     agents.sort_by(|a, b| at(b).cmp(&at(a)).then_with(|| a.actor.cmp(&b.actor)));
-    let total = agents.len();
-    agents.truncate(MAX);
-    Trapped { total, agents, missing }
+    let (total, ai_agents) = (agents.len(), agents.iter().filter(|a| is_ai(a)).count());
+    // One who is held on two nodes gets out with the last of them.
+    let out = |a: &Agent| a.places.iter().map(|p| p.until).collect::<Option<Vec<_>>>()?.into_iter().max();
+    let next = agents.iter().filter_map(out).min();
+    // The page can show AI agents alone, so none of the latest is left out.
+    let (mut ai, mut others) = (0, 0);
+    agents.retain(|a| {
+        let n = if is_ai(a) { &mut ai } else { &mut others };
+        *n += 1;
+        *n <= MAX
+    });
+    Trapped { total, ai_agents, next, agents, missing }
 }

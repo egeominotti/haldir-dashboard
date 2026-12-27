@@ -52,6 +52,8 @@ struct Enforce {
     firewall_dry_run: Option<bool>,
     ebpf_enabled: bool,
     peer_urls: Vec<String>,
+    alert_webhook_url: Option<String>,
+    alert_webhook_url_env: Option<String>,
 }
 
 impl Settings {
@@ -66,6 +68,11 @@ impl Settings {
         Ok(Self { shadow, sentinel: parsed.sentinel.enabled, text, parsed })
     }
 
+    /// A file with a mistake, read only to be replaced. Nothing is known about it.
+    pub fn broken(text: String) -> Self {
+        Self { shadow: false, sentinel: true, text, parsed: Parsed::default() }
+    }
+
     pub fn digest(&self) -> Digest {
         Digest::of(&self.text)
     }
@@ -77,6 +84,16 @@ impl Settings {
     /// Without its counters nobody can tell whether Haldir took a reload.
     pub fn is_counting(&self) -> bool {
         self.parsed.observability.metrics_enabled
+    }
+
+    /// Where Haldir sends its alerts is set.
+    pub fn has_alerts(&self) -> bool {
+        self.parsed.enforce.alert_webhook_url.is_some() || self.parsed.enforce.alert_webhook_url_env.is_some()
+    }
+
+    /// What refuses a blocked address on the whole server, not only on its sites.
+    pub fn walls(&self) -> Vec<String> {
+        self.destinations().into_iter().filter(|d| d.contains("firewall") || d.contains("kernel")).collect()
     }
 
     /// Places that keep a block when Haldir lifts its own.

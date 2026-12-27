@@ -97,8 +97,18 @@ impl DemoNode {
             return Err(SourceError::Unavailable(format!("{SILENT} is not answering.")));
         }
         let value = match command {
-            ReadCommand::Report => json!({ "coordinated_campaigns": [], "timelines": [] }),
-            ReadCommand::DeadLetters => json!([]),
+            ReadCommand::Report { .. } | ReadCommand::Kernel { .. } => json!({ "coordinated_campaigns": [], "timelines": [] }),
+            ReadCommand::DeadLetters => (0..self.spec.dead_letters)
+                .map(|n| {
+                    json!({
+                        "id": n + 1,
+                        "action_json": format!("{{\"type\":\"drop_ip\",\"ip\":\"203.0.113.{}\"}}", 40 + n),
+                        "attempts": 8,
+                        "last_error": "peer https://192.0.2.14:9092/sync did not answer in time",
+                        "updated_at_ms": now_ms().saturating_sub((n + 1) * 420_000),
+                    })
+                })
+                .collect(),
             ReadCommand::Canaries => CANARIES
                 .iter()
                 .map(|(id, kind, source, status)| json!({ "id_hex": id, "kind": kind, "source": source, "status": status, "created_at_ms": now - 9 * DAY_MS }))
@@ -116,7 +126,7 @@ impl DemoNode {
                 { "name": "files", "status": "ok", "detail": "sensitive files are private" },
                 { "name": "outbox", "status": if self.spec.dead_letters > 0 { "warn" } else { "ok" }, "detail": format!("{} failed deliveries", self.spec.dead_letters) },
             ] }),
-            ReadCommand::Check { .. } => {
+            ReadCommand::Check(_) => {
                 return Err(SourceError::Unavailable(
                     "This is a demo. Connect a node to try a request against its rules.".into(),
                 ));

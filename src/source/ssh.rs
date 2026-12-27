@@ -53,8 +53,9 @@ impl Ssh {
             "ControlPersist=no",
             "BatchMode=yes",
             "ConnectTimeout=10",
-            "ServerAliveInterval=15",
-            "ServerAliveCountMax=3",
+            // The node is read every two seconds, so silence for this long means that it is gone.
+            "ServerAliveInterval=5",
+            "ServerAliveCountMax=4",
             "Compression=yes",
             // What the user set up for their own sessions is not wanted here.
             "ClearAllForwardings=yes",
@@ -78,9 +79,12 @@ impl Ssh {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = command
-            .spawn()
-            .map_err(|err| Failure::person(format!("`ssh` cannot start: {err}. Install OpenSSH.")))?;
+        let mut child = command.spawn().map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => {
+                Failure::person("`ssh` is not installed on this computer. Install OpenSSH.".to_owned())
+            }
+            _ => Failure::passing(format!("`ssh` cannot start: {err}. Trying again.")),
+        })?;
         let said = Said::default();
         let reader = child.stderr.take().map(|pipe| tokio::spawn(listen(pipe, said.clone())));
         let by_hand = self.by_hand(host);
@@ -90,13 +94,16 @@ impl Ssh {
             control,
             said: said.clone(),
         };
-        let mut ending = Ending { host: host.clone(), by_hand, child, said, reader };
+        let mut ending = Ending { host: host.clone(), by_hand, child, said, reader, open: false };
         let ready = tokio::select! {
             failure = ending.wait() => return Err(failure),
             ready = tokio::time::timeout(LOGIN_LIMIT, connection.opened()) => ready,
         };
         match ready {
-            Ok(()) => Ok((connection, ending)),
+            Ok(()) => {
+                ending.open = true;
+                Ok((connection, ending))
+            }
             Err(_) => Err(Failure::passing(format!(
                 "`{}` took too long to log in. Trying again; `{}` shows where it stops.",
                 host.as_str(),
@@ -144,6 +151,8 @@ pub struct Ending {
     child: Child,
     said: Said,
     reader: Option<JoinHandle<()>>,
+    /// The login worked.
+    open: bool,
 }
 
 impl Ending {
@@ -155,7 +164,7 @@ impl Ending {
             let _ = tokio::time::timeout(Duration::from_secs(1), reader).await;
             self.reader = None;
         }
-        from_ssh(&self.said.text(), self.host.as_str(), &self.by_hand)
+        from_ssh(&self.said.text(), self.host.as_str(), &self.by_hand, self.open)
     }
 }
 

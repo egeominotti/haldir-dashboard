@@ -1,7 +1,7 @@
 //! Runs the real script in every shell found here, against a log written and rotated like Haldir's.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -74,7 +74,8 @@ impl Session {
 
 fn numbers(steps: &[Step]) -> Vec<u32> {
     let events = steps.iter().flat_map(|s| match s {
-        Step::CaughtUp { events, .. } | Step::Live(events) => events,
+        Step::CaughtUp { events, .. } | Step::Live(events) => events.as_slice(),
+        Step::Unreadable => &[],
     });
     events.map(|e| e.offense.unwrap()).collect()
 }
@@ -82,7 +83,7 @@ fn numbers(steps: &[Step]) -> Vec<u32> {
 fn from(steps: &[Step]) -> Option<u64> {
     let mut found = steps.iter().filter_map(|s| match s {
         Step::CaughtUp { from, .. } => Some(*from),
-        Step::Live(_) => None,
+        Step::Live(_) | Step::Unreadable => None,
     });
     let first = found.next().unwrap_or_else(|| panic!("never caught up"));
     assert_eq!(found.next(), None, "caught up once");
@@ -264,4 +265,114 @@ fn a_connection_lost_while_catching_up_delivers_later() {
     assert_eq!(numbers(&steps), range(1, 30));
     assert!(from(&steps).is_some());
     session.close();
+}
+
+#[test]
+fn a_log_whose_first_line_was_cut_is_read_all_the_same() {
+    everywhere(|shell, dir| {
+        let mut log = Log::new(dir, 100_000, 5);
+        log.append(5, 60_000);
+        // What a full disk or a careless hand leaves behind.
+        let text = fs::read_to_string(&log.path).unwrap();
+        fs::write(&log.path, text.get(30..).unwrap()).unwrap();
+        let mut tail = Tail::new("n");
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        assert_eq!(numbers(&session.read(&mut tail)), range(2, 5));
+        log.append(2, 0);
+        assert_eq!(numbers(&session.step(&mut tail)), [6, 7]);
+        session.close();
+        log.append(1, 0);
+        // A new connection finds its place again.
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        assert_eq!(numbers(&session.read(&mut tail)), [8]);
+        session.close();
+    });
+}
+
+#[test]
+fn an_empty_or_damaged_start_does_not_hide_the_log() {
+    everywhere(|shell, dir| {
+        let mut log = Log::new(dir, 100_000, 5);
+        log.append(3, 60_000);
+        let mut tail = Tail::new("n");
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        assert_eq!(numbers(&session.read(&mut tail)), range(1, 3));
+        for damage in ["\n", "{\"timest", "{\"timest\nnoise\n"] {
+            // Emptied in place, while it is being read.
+            fs::write(&log.path, damage).unwrap();
+            assert_eq!(numbers(&session.step(&mut tail)), [0; 0]);
+            log.append(2, 0);
+            log.append(1, 0);
+            let steps = session.step(&mut tail);
+            let last = *numbers(&steps).last().unwrap();
+            log.append(1, 0);
+            assert_eq!(numbers(&session.step(&mut tail)), [last + 1], "after {damage:?}");
+        }
+        session.close();
+    });
+}
+
+#[test]
+fn a_new_log_without_a_line_yet_is_already_up_to_date() {
+    everywhere(|shell, dir| {
+        let mut log = Log::new(dir, 100_000, 5);
+        log.append(3, 60_000);
+        log.rotate();
+        let mut tail = Tail::new("n");
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        let steps = session.read(&mut tail);
+        assert!(from(&steps).is_some(), "nothing more to wait for");
+        assert_eq!(numbers(&steps), range(1, 3));
+        log.append(1, 0);
+        assert_eq!(numbers(&session.step(&mut tail)), [4]);
+        session.close();
+    });
+}
+
+#[test]
+fn a_log_that_lost_its_end_is_read_again() {
+    everywhere(|shell, dir| {
+        let mut log = Log::new(dir, 100_000, 5);
+        log.append(10, 60_000);
+        let mut tail = Tail::new("n");
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        assert_eq!(numbers(&session.read(&mut tail)), range(1, 10));
+        session.close();
+        // The power went out before the last lines reached the disk.
+        let text = fs::read_to_string(&log.path).unwrap();
+        let kept: String = text.split_inclusive('\n').take(4).collect();
+        fs::write(&log.path, kept).unwrap();
+        log.append(2, 0);
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        let steps = session.read(&mut tail);
+        assert_eq!(numbers(&steps), [1, 2, 3, 4, 11, 12]);
+        assert!(from(&steps).is_some(), "what was known before is not claimed any more");
+        session.close();
+    });
+}
+
+#[test]
+fn a_log_that_may_not_be_read_says_so_and_goes_on_later() {
+    use std::os::unix::fs::PermissionsExt;
+    everywhere(|shell, dir| {
+        let mut log = Log::new(dir, 100_000, 5);
+        log.append(2, 60_000);
+        let mut tail = Tail::new("n");
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        assert_eq!(numbers(&session.read(&mut tail)), [1, 2]);
+        session.close();
+        log.append(2, 0);
+        let allow = |mode| fs::set_permissions(&log.path, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        if File::open(&log.path).is_ok() {
+            return; // root reads everything
+        }
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        assert_eq!(session.read(&mut tail), [Step::Unreadable]);
+        assert_eq!(session.step(&mut tail), []);
+        allow(0o600);
+        let steps = session.step(&mut tail);
+        assert_eq!((numbers(&steps), from(&steps)), (vec![3, 4], None));
+        session.close();
+    });
 }

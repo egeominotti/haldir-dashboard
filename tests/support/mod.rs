@@ -6,10 +6,12 @@ pub mod receiver;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use haldir_dashboard::api::Sources;
@@ -29,13 +31,31 @@ pub fn haldir_bin() -> Option<PathBuf> {
     found
 }
 
+/// What it says of itself, such as `0.3.8`.
+pub fn version(bin: &Path) -> String {
+    let out = Command::new(bin).arg("--version").output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().trim_start_matches("haldir ").to_owned()
+}
+
 /// Short, because socket paths are limited.
 pub fn temp_dir() -> TempDir {
     tempfile::Builder::new().prefix("hd").tempdir_in("/tmp").unwrap()
 }
 
+/// Below the ports that systems give to outgoing connections, or one of those could take it before
+/// the program that needs it starts.
+///
+/// It only knocks. On macOS a socket that listens, even for a moment, can pass to a program another
+/// test starts just then, and that program would keep the port.
 pub fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = std::process::id().wrapping_mul(97).wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = 20_000 + u16::try_from(n % 12_000).unwrap();
+        if TcpStream::connect(("127.0.0.1", port)).is_err() {
+            return port;
+        }
+    }
 }
 
 fn run(program: &str, args: &[&str]) {
@@ -43,12 +63,34 @@ fn run(program: &str, args: &[&str]) {
     assert!(out.status.success(), "{program}: {}", String::from_utf8_lossy(&out.stderr));
 }
 
-fn wait_for_port(port: u16) {
+/// A program, first, and all that it started.
+fn family(pid: u32) -> Vec<u32> {
+    let mut all = vec![pid];
+    let mut at = 0;
+    while let Some(pid) = all.get(at) {
+        let out = Command::new("pgrep").args(["-P", &pid.to_string()]).output().unwrap();
+        all.extend(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.parse::<u32>().ok()));
+        at += 1;
+    }
+    all
+}
+
+/// Starts a server and waits until it listens. When it does not, its own words say why.
+fn serve(command: &mut Command, port: u16, said: &Path) -> Child {
+    let log = fs::File::create(said).unwrap();
+    let mut child =
+        command.stdout(log.try_clone().unwrap()).stderr(log).stdin(Stdio::null()).spawn().unwrap();
     let end = Instant::now() + Duration::from_secs(15);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < end, "nothing listens on {port}");
+    while let Err(why) = TcpStream::connect(("127.0.0.1", port)) {
+        let ended = child.try_wait().unwrap();
+        assert!(
+            Instant::now() < end && ended.is_none(),
+            "nothing listens on {port}: {why}, {ended:?}: {}",
+            fs::read_to_string(said).unwrap()
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
+    child
 }
 
 pub struct Haldir {
@@ -86,8 +128,7 @@ impl Haldir {
         self.stop();
         let mut command = Command::new(&self.bin);
         command.args(["run", "--quiet", "--config"]).arg(&self.config);
-        self.child = Some(command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
-        wait_for_port(self.http);
+        self.child = Some(serve(&mut command, self.http, &self.config.with_extension("said")));
     }
 
     pub fn stop(&mut self) {
@@ -98,6 +139,13 @@ impl Haldir {
     }
 
     /// One attack. Its path tells it apart from the others.
+    /// Hangs it, or lets it go on.
+    pub fn freeze(&self, on: bool) {
+        let signal = if on { "-STOP" } else { "-CONT" };
+        let pid = self.child.as_ref().unwrap().id().to_string();
+        assert!(Command::new("kill").args([signal, &pid]).status().unwrap().success());
+    }
+
     pub fn attack(&self, number: usize) {
         self.visit(&format!("/hit-{number}?q=1%27%20OR%201=1--"), &format!("203.0.113.{}", number % 250 + 1));
     }
@@ -166,6 +214,21 @@ impl Sshd {
         sshd
     }
 
+    /// Puts programs of the test before those of the system, for whoever logs in.
+    pub fn programs(&mut self, all: &[(&str, &str)]) {
+        let dir = self.dir.join("programs");
+        fs::create_dir_all(&dir).unwrap();
+        for (name, script) in all {
+            fs::write(dir.join(name), format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let config = self.dir.join("sshd_config");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("{text}SetEnv PATH={}:/usr/bin:/bin:/usr/sbin:/sbin\n", dir.display()))
+            .unwrap();
+        self.restart();
+    }
+
     /// Makes the server a known host.
     pub fn trust(&self) {
         let key = fs::read_to_string(self.dir.join("host_key.pub")).unwrap();
@@ -179,23 +242,35 @@ impl Sshd {
     pub fn restart(&mut self) {
         self.stop();
         let mut command = Command::new("/usr/sbin/sshd");
-        command.arg("-D").arg("-f").arg(self.dir.join("sshd_config"));
-        self.child = Some(command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
-        wait_for_port(self.port);
+        command.arg("-De").arg("-f").arg(self.dir.join("sshd_config"));
+        self.child = Some(serve(&mut command, self.port, &self.dir.join("sshd.said")));
+    }
+
+    /// The server and its connections stay, but say nothing any more, as after a sleep.
+    pub fn freeze(&self) {
+        self.signal("-STOP");
+    }
+
+    /// They go on, and read what was sent to them meanwhile.
+    pub fn thaw(&self) {
+        self.signal("-CONT");
+    }
+
+    fn signal(&self, signal: &str) {
+        for pid in family(self.child.as_ref().unwrap().id()) {
+            let _ = Command::new("kill").args([signal, &pid.to_string()]).stderr(Stdio::null()).status();
+        }
+    }
+
+    /// Logins refused so far.
+    pub fn refused(&self) -> usize {
+        fs::read_to_string(self.dir.join("sshd.said")).unwrap().matches("authenticating user").count()
     }
 
     /// Ends the server and every connection it serves.
     pub fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let mut all = vec![child.id()];
-            let mut at = 0;
-            while let Some(pid) = all.get(at) {
-                let out = Command::new("pgrep").args(["-P", &pid.to_string()]).output().unwrap();
-                all.extend(
-                    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.parse::<u32>().ok()),
-                );
-                at += 1;
-            }
+            let all = family(child.id());
             let _ = child.kill();
             for pid in &all[1..] {
                 let _ = Command::new("kill").args(["-9", &pid.to_string()]).stderr(Stdio::null()).status();

@@ -20,7 +20,8 @@
     const [from, to] = window_(untrack(() => fleet.now) + 1000);
     return get<FlowLink[]>('/api/flow', { from, to }, signal);
   });
-  const H = 380;
+  /** Room for the name of every node. */
+  const H = $derived(Math.max(380, new Set(data.value?.map((l) => l.node)).size * 20));
   const narrow = $derived(width < 640);
   // Names decide the margins: 7.9 pixels a letter, plus the number beside them.
   const longest = $derived(Math.max(8, ...layoutFlow(data.value ?? [], 100, H).kinds.map((k) => k.label.length + String(k.count).length)));
@@ -31,7 +32,7 @@
   const finding = $derived.by(() => {
     if (!data.value) return 'Loading';
     const [kind, node] = [flow.kinds[0], flow.nodes[0]];
-    if (!kind || !node) return 'Nothing to show in this window.';
+    if (!kind || !node) return 'No events are known for this window.';
     const share = (b: Block) => `${Math.round((b.count / flow.total) * 100)}%`;
     return `Most common: ${kind.label} (${share(kind)}). ${node.label} received ${share(node)} of everything.`;
   });

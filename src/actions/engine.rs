@@ -1,7 +1,7 @@
 //! Holds prepared actions until a person confirms them, and runs them one at a time.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -11,9 +11,12 @@ use serde::Serialize;
 use super::journal::{Entry, Journal};
 use super::plan::{Step, Work, prepare, sentence};
 use super::{Action, Outcome, Status};
+use crate::keys::Keys;
+use crate::lookup::lookup;
+use crate::model::now_ms;
 use crate::source::Source;
 use crate::source::act::Ended;
-use crate::source::apply::Apply;
+use crate::source::bans::Reach;
 use crate::source::remote::Remote;
 use crate::source::trouble::Trouble;
 use crate::state::Fleet;
@@ -25,14 +28,43 @@ pub struct Engine {
     fleet: Fleet,
     prepared: Mutex<HashMap<String, Prepared>>,
     journal: Journal,
-    /// Two actions at once could undo each other.
-    turn: tokio::sync::Mutex<()>,
+    /// The keys of the mesh. `None` in a demo.
+    keys: Option<Keys>,
+    /// One for each node: two actions at once on it could undo each other, while an unblock must
+    /// never wait for another node.
+    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The keys of the mesh change with the nodes that are in it.
+    mesh: tokio::sync::Mutex<()>,
 }
 
 struct Prepared {
     action: Action,
     steps: Vec<Step>,
-    at: Instant,
+    at: Moment,
+}
+
+/// By two clocks. The steady one stands still while the computer sleeps, and the other one can be
+/// set: what one of them calls old is old.
+struct Moment {
+    steady: Instant,
+    clock: u64,
+}
+
+impl Moment {
+    fn now() -> Self {
+        Self { steady: Instant::now(), clock: now_ms() }
+    }
+
+    fn is_fresh(&self) -> bool {
+        self.steady.elapsed() < VALID && Duration::from_millis(now_ms().abs_diff(self.clock)) < VALID
+    }
+
+    /// The computer slept since then, for longer than what was read stays true. Waiting for other
+    /// nodes makes nothing old: somebody just confirmed it.
+    fn slept(&self) -> bool {
+        let clock = Duration::from_millis(now_ms().saturating_sub(self.clock));
+        clock.saturating_sub(self.steady.elapsed()) >= VALID
+    }
 }
 
 #[derive(Serialize)]
@@ -44,14 +76,21 @@ pub struct Plan<'a> {
 }
 
 impl Engine {
-    /// Without a file, activity is only kept while the dashboard runs.
-    pub fn new(fleet: Fleet, file: Option<PathBuf>) -> Self {
+    /// Without a home directory, activity is only kept while the dashboard runs.
+    pub fn new(fleet: Fleet, home: Option<&Path>) -> Self {
         Self {
             fleet,
             prepared: Mutex::default(),
-            journal: Journal::open(file),
-            turn: tokio::sync::Mutex::default(),
+            journal: Journal::open(home.map(|h| h.join(".haldir/dashboard-actions.jsonl"))),
+            keys: home.map(Keys::new),
+            turns: Mutex::default(),
+            mesh: tokio::sync::Mutex::default(),
         }
+    }
+
+    /// `None` in a demo.
+    pub const fn keys(&self) -> Option<&Keys> {
+        self.keys.as_ref()
     }
 
     pub fn activity(&self) -> Vec<Entry> {
@@ -66,15 +105,15 @@ impl Engine {
     ) -> Result<serde_json::Value, String> {
         let steps = nodes.into_iter().map(|(id, source)| {
             let (action, fleet) = (&action, &self.fleet);
-            async move { prepare(fleet, action, &id, source).await }
+            async move { prepare(fleet, self.keys.as_ref(), action, &id, source).await }
         });
         let steps = join_all(steps).await;
         let id = crate::session::random_hex().map_err(|_| "This computer cannot make random numbers.")?;
         let plan = Plan { id: &id, title: action.title(), valid_secs: VALID.as_secs(), steps: &steps };
         let shown = serde_json::to_value(plan).map_err(|_| "The plan cannot be shown.")?;
         let mut prepared = self.prepared.lock().unwrap_or_else(PoisonError::into_inner);
-        prepared.retain(|_, p| p.at.elapsed() < VALID);
-        prepared.insert(id, Prepared { action, steps, at: Instant::now() });
+        prepared.retain(|_, p| p.at.is_fresh());
+        prepared.insert(id, Prepared { action, steps, at: Moment::now() });
         Ok(shown)
     }
 
@@ -82,23 +121,30 @@ impl Engine {
     pub async fn run(self: &Arc<Self>, id: &str) -> Result<Vec<Outcome>, String> {
         let prepared = self.prepared.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
         let gone = "This confirmation expired or was already used. Start again.";
-        let prepared = prepared.filter(|p| p.at.elapsed() < VALID).ok_or(gone)?;
+        let prepared = prepared.filter(|p| p.at.is_fresh()).ok_or(gone)?;
         let engine = Arc::clone(self);
         let work = tokio::spawn(async move { engine.carry_out(prepared).await });
         work.await.map_err(|_| "The action stopped halfway. Look at the node before trying again.".into())
     }
 
     async fn carry_out(&self, prepared: Prepared) -> Vec<Outcome> {
-        let _turn = self.turn.lock().await;
-        let Prepared { action, steps, .. } = prepared;
+        let Prepared { action, steps, at } = prepared;
+        let _mesh = match action {
+            Action::Link { .. } | Action::Unlink { .. } => Some(self.mesh.lock().await),
+            _ => None,
+        };
         // Left out from the start, and said again at the end: nobody should think it was done there.
         let (steps, left): (Vec<Step>, Vec<Step>) = steps.into_iter().partition(|s| s.problem.is_none());
         let left = left
             .iter()
             .map(|s| Outcome::new(&s.node, Status::Skipped, s.problem.clone().unwrap_or_default()));
         if !action.is_careful() {
-            let ran = join_all(steps.iter().map(|step| self.step(&action, step))).await;
+            let ran = join_all(steps.iter().map(|step| self.step(&action, step, &at))).await;
             return ran.into_iter().chain(left).collect();
+        }
+        if let Err(why) = self.make_keys(&action).await {
+            let failed = |s: &Step| Outcome::new(&s.node, Status::Failed, sentence(why.clone()));
+            return steps.iter().map(failed).chain(left).collect();
         }
         let mut out: Vec<Outcome> = Vec::new();
         for step in &steps {
@@ -106,14 +152,96 @@ impl Engine {
                 let why = "Not tried, because of the problem before it.";
                 out.push(Outcome::new(&step.node, Status::Skipped, why));
             } else {
-                out.push(self.step(&action, step).await);
+                out.push(self.step(&action, step, &at).await);
             }
+        }
+        if out.iter().all(|o| o.status == Status::Done) {
+            self.finish(&action, &steps, &mut out).await;
         }
         out.extend(left);
         out
     }
 
-    async fn step(&self, action: &Action, step: &Step) -> Outcome {
+    /// Certificates are made once for everybody, before the first node changes.
+    async fn make_keys(&self, action: &Action) -> Result<(), String> {
+        match (action, &self.keys) {
+            (Action::Link { members, .. }, Some(keys)) => keys.make(members).await,
+            _ => Ok(()),
+        }
+    }
+
+    /// What can only be known, or done, after the last node.
+    async fn finish(&self, action: &Action, steps: &[Step], out: &mut [Outcome]) {
+        match action {
+            Action::Link { .. } => {
+                for (step, outcome) in steps.iter().zip(out) {
+                    let Some(node) = step.source.remote() else { continue };
+                    match node.sees_all(Duration::from_secs(20)).await {
+                        Ok(missing) if missing.is_empty() => {
+                            outcome.text =
+                                format!("It is in the mesh and reaches the others. {}", outcome.text);
+                        }
+                        Ok(missing) => {
+                            outcome.status = Status::Unconfirmed;
+                            outcome.text = format!(
+                                "Its configuration is ready, but it does not reach {}. Look at the firewall between them.",
+                                missing.join(", ")
+                            );
+                        }
+                        Err(why) => {
+                            outcome.status = Status::Unconfirmed;
+                            outcome.text = sentence(why.text());
+                        }
+                    }
+                    let _ = self.journal.add(&action.title(), outcome);
+                }
+            }
+            Action::Unlink { node, address } => {
+                if let Some(keys) = &self.keys
+                    && let Err(why) = keys.retire(&keys.name(&node.0, &address.0)).await
+                {
+                    crate::complain(&format!("the certificate of a node was not retired: {why}."));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn enrol(&self, node: &Remote, step: &Step) -> Result<(), Trouble> {
+        let (Some(join), Some(keys)) = (&step.join, &self.keys) else { return Ok(()) };
+        node.enrol(join, &keys.papers(node.id())?).await
+    }
+
+    /// The target of an unblock is on the list of who is never blocked there.
+    fn is_exempt(&self, node: &str, action: &Action) -> bool {
+        let Action::Lift { target, .. } = action else { return false };
+        let place = lookup(&self.fleet, *target).places.into_iter().find(|p| *p.node == *node);
+        place.is_some_and(|p| p.exempt.is_some())
+    }
+
+    fn turn(&self, node: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(turns.entry(node.to_owned()).or_default())
+    }
+
+    async fn begin(&self, action: &Action, step: &Step) -> Result<Outcome, Trouble> {
+        let node = match &*step.source {
+            Source::Demo(node) => return node.act(&self.fleet, action, &step.work).map_err(Trouble::from),
+            Source::Ssh(node) | Source::Local(node) => node,
+        };
+        self.enrol(node, step).await?;
+        match &step.kernel {
+            Some(load) => {
+                let (status, text) = node.watch_kernel(load, &step.work).await?;
+                Ok(Outcome::new(node.id(), status, text))
+            }
+            None => act(node, action, &step.work, self.is_exempt(&step.node, action)).await,
+        }
+    }
+
+    async fn step(&self, action: &Action, step: &Step, at: &Moment) -> Outcome {
+        let turn = self.turn(&step.node);
+        let _turn = turn.lock().await;
         let title = action.title();
         // Written first: if this computer dies halfway, the record says something was started.
         if let Err(why) = self.journal.add(&title, &Outcome::new(&step.node, Status::Started, "")) {
@@ -123,12 +251,9 @@ impl Engine {
                 format!("Not run, because it cannot be recorded: {why}."),
             );
         }
-        let outcome = match &*step.source {
-            Source::Demo(node) => node.act(&self.fleet, action, &step.work).map_err(Trouble::from),
-            Source::Ssh(node) | Source::Local(node) => match node.ready() {
-                Ok(_) => act(node, action, &step.work).await,
-                Err(_) => Err("the node is not connected. Nothing was done".into()),
-            },
+        let outcome = match can_begin(step, at).await {
+            Ok(()) => self.begin(action, step).await,
+            Err(why) => Err(format!("{why}. Nothing was done").into()),
         };
         // The list on screen follows at once, not at the next reading.
         if let Source::Ssh(node) | Source::Local(node) = &*step.source
@@ -158,20 +283,37 @@ impl Engine {
             kept.text = format!("{first}.");
         }
         if let Err(why) = self.journal.add(&title, &kept) {
-            eprintln!("haldir-dashboard: the outcome of an action was not recorded: {why}.");
+            crate::complain(&format!("the outcome of an action was not recorded: {why}."));
         }
         outcome
     }
 }
 
-async fn act(node: &Remote, action: &Action, work: &Work) -> Result<Outcome, Trouble> {
+/// Asked as late as possible: another action, the node before this one and a silent connection can
+/// each take a while.
+async fn can_begin(step: &Step, at: &Moment) -> Result<(), &'static str> {
+    if let Some(node) = step.source.remote() {
+        if node.ready().is_err() {
+            return Err("the node is not connected");
+        }
+        // A connection can be dead without anybody knowing yet.
+        if !node.answers().await {
+            return Err("the node does not answer");
+        }
+    }
+    if at.slept() { Err("this computer slept in the meantime, or its clock changed") } else { Ok(()) }
+}
+
+async fn act(node: &Remote, action: &Action, work: &Work, exempt: bool) -> Result<Outcome, Trouble> {
     let (status, text): Ended = match (action, work) {
-        (Action::Lift { target, mesh }, _) => node.lift(*target, *mesh).await?,
+        (Action::Lift { target, mesh, inside }, _) => {
+            node.lift(*target, Reach { mesh: *mesh, inside: *inside, exempt }).await?
+        }
         (Action::Ban { target, secs }, _) => node.ban(*target, secs.0).await?,
         (Action::Allow { target }, Work::Edit { old, new, how, shadow }) => {
             node.configure(old, new, *how, *shadow).await?;
             // The allowlist wins over any block that is left.
-            match node.lift(*target, false).await {
+            match node.lift(*target, Reach { exempt: true, ..Reach::default() }).await {
                 Ok((Status::Done, _)) => (Status::Done, format!("{target} is never blocked any more.")),
                 _ => (
                     Status::Done,
@@ -181,28 +323,57 @@ async fn act(node: &Remote, action: &Action, work: &Work) -> Result<Outcome, Tro
         }
         (_, Work::Edit { old, new, how, shadow }) => node.configure(old, new, *how, *shadow).await?,
         (Action::Reload, _) => {
-            let ready = node.ready()?;
-            node.apply(&ready, Apply::Reload).await?;
+            node.reload().await?;
             (Status::Done, "The configuration was read again.".into())
         }
-        (Action::Restart, _) => {
-            node.restart().await?;
-            (Status::Done, "It is running again.".into())
-        }
-        (Action::Update, Work::Version(to)) => {
-            node.change_version(&format!("--version {to}"), to, true).await?
-        }
-        (Action::Rollback, Work::Version(to)) => node.change_version("--rollback", to, false).await?,
-        (Action::RetryDeliveries, _) => simple(node, "bans requeue-dead-letters").await?,
-        (Action::TestAlert, _) => simple(node, "test-alert").await?,
+        (Action::Restart, _) => node.restart().await?,
+        (Action::Update, Work::Version(to)) => node.change_version(to, true).await?,
+        (Action::Rollback, Work::Version(to)) => node.change_version(to, false).await?,
+        (Action::RetryDeliveries, _) => node.retry_deliveries().await?,
+        (Action::TestAlert, _) => node.test_alert().await?,
         (Action::NewCanary { kind }, _) => return node.new_canary(*kind).await,
+        (Action::Plant { place }, _) => node.plant(*place).await?,
         (Action::RevokeCanary { id }, _) => node.revoke_canary(&id.0).await?,
         _ => return Err("this action was prepared in a way that cannot run".into()),
     };
     Ok(Outcome::new(node.id(), status, text))
 }
 
-async fn simple(node: &Remote, arguments: &str) -> Result<Ended, Trouble> {
-    let ran = node.haldir_once(arguments).await?;
-    if ran.ok() { Ok((Status::Done, sentence(ran.reason()))) } else { Err(ran.reason().into()) }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_from_before_a_sleep_is_old() {
+        let mut then = Moment::now();
+        assert!(then.is_fresh());
+        // An hour of sleep: only the clock on the wall went on.
+        then.clock -= 3_600_000;
+        assert!(!then.is_fresh());
+        then.clock += 7_200_000;
+        assert!(!then.is_fresh(), "a clock that was set back says nothing about its age");
+    }
+
+    /// Confirmed in time, but it had to wait, and the computer slept meanwhile.
+    #[tokio::test]
+    async fn nothing_begins_after_a_sleep() {
+        use crate::source::demo::{self, DemoNode};
+        let fleet = Fleet::new(true);
+        demo::fill(&fleet);
+        let engine = Engine::new(fleet.clone(), None);
+        let ban = r#"{"do": "ban", "target": "198.51.100.7", "secs": 600}"#;
+        let run = async |asleep: u64| {
+            let action: Action = serde_json::from_str(ban).unwrap();
+            let (_, node) = DemoNode::all().find(|(id, _)| *id == "delta").unwrap();
+            let step = prepare(&fleet, None, &action, "delta", Arc::new(Source::Demo(node))).await;
+            let mut at = Moment::now();
+            at.clock -= asleep;
+            engine.carry_out(Prepared { action, steps: vec![step], at }).await.remove(0)
+        };
+        let out = run(3_600_000).await;
+        assert_eq!(out.text, "This computer slept in the meantime, or its clock changed. Nothing was done.");
+        assert_eq!(out.status, Status::Failed);
+        assert!(!fleet.bans("delta").iter().any(|b| b.target.starts_with("198.51.100.7")));
+        assert_eq!(run(0).await.status, Status::Done);
+    }
 }
