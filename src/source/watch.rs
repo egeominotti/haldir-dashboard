@@ -23,7 +23,7 @@ use super::shell::Shell;
 use super::ssh::{Connection, Ssh};
 use super::taken::{Reloads, Taken};
 use crate::config::NodeConfig;
-use crate::model::{Link, now_ms};
+use crate::model::{Link, NodeView, now_ms};
 use crate::state::{Fleet, by_its_clock};
 
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
@@ -310,7 +310,7 @@ impl Watcher {
             n.allowlist.clone_from(&facts.allowlist);
             n.service_since = facts.service_since;
             n.dead_letters = facts.dead_letters;
-            n.clock_ahead = facts.clock_ahead;
+            set_clock(n, facts.clock_ahead, now_ms());
             n.broken.clone_from(&facts.broken);
             n.unread = facts.unread;
             n.disk = facts.disk;
@@ -383,6 +383,13 @@ fn beginning(known: Option<u64>, here: u64, ahead: Option<i64>) -> u64 {
     known.unwrap_or(there).min(there)
 }
 
+/// A clock that was ahead and is right again must not leave a past that begins later than the present:
+/// all that happens until then would seem to be from before it.
+fn set_clock(node: &mut NodeView, ahead: Option<i64>, here: u64) {
+    node.clock_ahead = ahead;
+    node.history_from = node.history_from.map(|from| beginning(Some(from), here, ahead));
+}
+
 pub(super) fn millis(time: Duration) -> u64 {
     u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
@@ -439,6 +446,12 @@ mod tests {
         assert_eq!(beginning(Some(u64::MAX), HERE, Some(-3600)), HERE - 3_600_000, "it starts now");
         assert_eq!(beginning(None, HERE, Some(3600)), HERE + 3_600_000);
         assert_eq!(beginning(Some(HERE + 5), HERE, Some(3600)), HERE + 5, "not known longer than that");
+        let mut node = NodeView::new("a");
+        set_clock(&mut node, Some(3600), HERE);
+        assert_eq!(node.history_from, None);
+        node.history_from = Some(HERE + 5);
+        set_clock(&mut node, None, HERE);
+        assert_eq!((node.clock_ahead, node.history_from), (None, Some(HERE)), "the clock was put right");
     }
 
     #[test]

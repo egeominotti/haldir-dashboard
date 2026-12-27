@@ -24,10 +24,10 @@
   });
   const known = $derived(covers(node, fleet.now));
   const clock = $derived(node.clock_ahead === null ? null : `Its clock is ${span(Math.abs(node.clock_ahead) * 1000)} ${node.clock_ahead > 0 ? 'ahead' : 'behind'}, so its threats show up at the wrong time.`);
-  // A check says how things were: it goes away when Haldir stops or starts.
+  // A check says how things were: it goes away when Haldir stops or starts, and after an action.
   const stopped = $derived(node.stopped);
   $effect(() => {
-    void stopped;
+    void [stopped, doing.done];
     doctor = {};
   });
   let met = $state(false);

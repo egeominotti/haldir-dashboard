@@ -91,15 +91,14 @@ pub async fn facts(shell: &Shell, at: &Installation, node: &NodeConfig) -> Resul
     };
     // Its lines are counted.
     let toml = toml.strip_prefix('\n').unwrap_or(toml);
-    let File { config, admin, left_out, whole } = read_config(toml);
+    let File { config, admin, left_out, knows_mode } = read_config(toml);
     let status = serde_json::from_str::<Status>(status).ok();
     // Haldir knows more mistakes than can be seen from here, such as a setting with a wrong name.
     let refused = status.is_none().then(|| output.error.split_once("configuration error")).flatten();
     let line = refused
         .and_then(|(_, why)| why.split_once(" at line ")?.1.split([',', '\n', ' ']).next()?.parse().ok());
-    // A line that was left out may be the one that says it.
-    let says = |line: &usize| toml.lines().nth(line.saturating_sub(1)).is_some_and(|l| l.contains("mode"));
-    let is_sure = whole && !left_out.iter().chain(&line).any(says);
+    let is_sure = knows_mode
+        && !line.and_then(|line: usize| toml.lines().nth(line.checked_sub(1)?)).is_some_and(says_mode);
     let line = line.or(left_out.first().copied());
     let broken = match (line, refused) {
         (Some(line), _) => Some(format!("line {line}")),
@@ -202,8 +201,15 @@ struct File {
     admin: SocketAddr,
     /// Lines with a mistake.
     left_out: Vec<usize>,
-    /// Everything outside of them was read.
-    whole: bool,
+    /// Nothing that was not read may be what says the mode.
+    knows_mode: bool,
+}
+
+/// Also when the line is only half written.
+fn says_mode(line: &str) -> bool {
+    let name = line.split('=').next().unwrap_or_default().trim();
+    line.contains("mode")
+        || !name.is_empty() && ["mode", "shadow_mode"].iter().any(|all| all.starts_with(name))
 }
 
 /// Reads what can be read. A file with a mistake must not hide the node: this is when somebody has to
@@ -213,6 +219,7 @@ fn read_config(text: &str) -> File {
     let mut lines: Vec<&str> = text.lines().collect();
     let mut left_out = Vec::new();
     let (mut config, mut whole) = (HaldirToml::default(), false);
+    let is_header = |line: &str| line.trim_start().starts_with('[');
     for _ in 0..MISTAKES {
         let text = lines.join("\n");
         let at = match toml::from_str(&text) {
@@ -225,7 +232,6 @@ fn read_config(text: &str) -> File {
         // Without this line the rest may still make sense.
         let Some((at, rest)) = at.and_then(|at| Some((at, lines.get_mut(at..)?))) else { break };
         let Some((line, below)) = rest.split_first_mut().filter(|(line, _)| !line.is_empty()) else { break };
-        let is_header = |line: &str| line.trim_start().starts_with('[');
         if is_header(line) {
             // What is below belongs to it, and would look like a part of what is above.
             below.iter_mut().take_while(|line| !is_header(line)).for_each(|line| *line = "");
@@ -233,6 +239,9 @@ fn read_config(text: &str) -> File {
         *line = "";
         left_out.push(at + 1);
     }
+    // It stands above the first part. The lines below a broken header were left out too.
+    let mut above = text.lines().zip(&lines).take_while(|(_, now)| !is_header(now));
+    let knows_mode = whole && !above.any(|(was, now)| was != *now && says_mode(was));
     if !whole && left_out.is_empty() {
         left_out.push(1);
     }
@@ -242,7 +251,7 @@ fn read_config(text: &str) -> File {
         let v4 = admin.is_ipv4();
         admin.set_ip(if v4 { Ipv4Addr::LOCALHOST.into() } else { Ipv6Addr::LOCALHOST.into() });
     }
-    File { config, admin, left_out, whole }
+    File { config, admin, left_out, knows_mode }
 }
 
 /// How `pgrep` finds the Haldir that works with this file. What starts it again and again, an editor or
@@ -318,13 +327,30 @@ mod tests {
         }
         assert_eq!(read_config(&"x\n".repeat(200)).left_out.first(), Some(&1), "it gives up at some point");
         // A part whose name cannot be read is not the part above it.
-        let File { config, left_out, whole, .. } =
+        let File { config, left_out, knows_mode, .. } =
             read_config("[enforce]\n\n[waf\nmode = \"detect\"\npeer_urls = [\"x\"]\n[observability]\n");
-        assert_eq!((config.mode.as_str(), left_out, whole), ("standalone", vec![3], true));
+        assert_eq!((config.mode.as_str(), left_out, knows_mode), ("standalone", vec![3], true));
         assert!(config.enforce.peer_urls.is_empty());
         let two =
             read_config("allowlist_cidrs = [\"10.0.0.0/8\"\nmode = \"inline\nshadow_mode = tru\n").left_out;
         assert!(two.contains(&2) && two.contains(&3), "{two:?}");
+    }
+
+    #[test]
+    fn a_mode_that_was_not_read_is_not_made_up() {
+        let good =
+            "# ours\nmode = \"inline\"\nshadow_mode = true\nallowlist_cidrs = []\n[http]\nenabled = true\n";
+        for (was, bad, knows) in [
+            ("# ours", "[# ours", false),
+            ("shadow_mode = true", "shadow_mo", false),
+            ("mode = \"inline\"", "mode = inline", false),
+            ("allowlist_cidrs = []", "allowlist_cidrs = [", true),
+            ("[http]", "[http", true),
+        ] {
+            let read = read_config(&good.replacen(was, bad, 1));
+            assert_eq!(read.knows_mode, knows, "{bad}");
+            assert!(!knows || read.config.mode == "inline" && read.config.shadow_mode == Some(true), "{bad}");
+        }
     }
 
     #[test]

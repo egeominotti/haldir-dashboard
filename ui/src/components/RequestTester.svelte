@@ -1,5 +1,6 @@
 <script lang="ts">
   import { explain, post } from '../lib/api';
+  import { doing } from '../lib/doing.svelte';
   import type { CheckResult, Verdict } from '../lib/types';
   import Mark from './Mark.svelte';
 
@@ -18,6 +19,11 @@
     if (!result || result.decision === 'allow') return 'allowed';
     if (result.shadow_mode) return 'seen';
     return result.decision === 'tarpit' ? 'trapped' : 'dropped';
+  });
+  // After an action the rules may be others.
+  $effect(() => {
+    void doing.done;
+    error = result = null;
   });
   async function submit(e: SubmitEvent) {
     e.preventDefault();

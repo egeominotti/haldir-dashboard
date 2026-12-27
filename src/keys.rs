@@ -137,12 +137,17 @@ impl Keys {
             if ledger.issued.get(name) == Some(&member.address) && self.papers(name).is_ok() {
                 continue;
             }
-            let was = ledger.issued.get(name).copied().filter(|ip| *ip != member.address);
+            // Who was away when it left still looks for it where it was.
+            let before = ledger
+                .gone
+                .remove(name)
+                .unwrap_or_default()
+                .into_iter()
+                .chain(ledger.issued.get(name).copied());
             let moved = ledger.moved.entry(name.to_owned()).or_default();
+            moved.extend(before);
             moved.retain(|ip| *ip != member.address);
-            moved.extend(was);
             ledger.moved.retain(|_, all| !all.is_empty());
-            ledger.gone.remove(name);
             if let Some(serial) = self.serial(name).await? {
                 ledger.replaced.entry(name.to_owned()).or_default().push(serial);
                 // Written first: afterwards nobody could tell the number any more.

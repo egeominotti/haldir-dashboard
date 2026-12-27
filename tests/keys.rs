@@ -56,6 +56,10 @@ async fn every_certificate_a_node_ever_had_is_known() {
     assert_eq!(keys.serials(&keys.name("192.0.2.2", "192.0.2.2")).await.unwrap(), Some(serials));
     assert_eq!(keys.addresses("aurora"), [there.address]);
     assert_eq!(keys.serials("stranger").await.unwrap(), None);
+    // It comes back elsewhere, and that member still looks for it where it was.
+    let back = member("192.0.2.9");
+    keys.make(std::slice::from_ref(&back)).await.unwrap();
+    assert_eq!(keys.addresses("aurora"), [there.address, back.address]);
 
     // A certificate whose number cannot be read could never be refused, so it is not replaced.
     let file = home.path().join(".haldir/mesh/borea.crt");

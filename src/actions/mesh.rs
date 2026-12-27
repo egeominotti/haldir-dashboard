@@ -190,12 +190,9 @@ impl Step {
         if !is_member(&values) {
             return Err("It is not in a mesh.".into());
         }
-        let (mut serials, mut old) = (None, Vec::from_iter(address.0.parse::<IpAddr>().ok()));
-        if let Some(keys) = keys {
-            let name = keys.name(&node.0, &address.0);
-            serials = keys.serials(&name).await.map_err(sentence)?;
-            old.extend(keys.addresses(&name));
-        }
+        let known = keys.map(|keys| (keys, keys.name(&node.0, &address.0)));
+        let mut old = Vec::from_iter(address.0.parse::<IpAddr>().ok());
+        old.extend(known.iter().flat_map(|(keys, name)| keys.addresses(name)));
         let mut left = texts(&values, "enforce.peer_urls");
         let mut nets = texts(&values, "http.peer_allowed_cidrs");
         left.retain(|url| crate::source::peers::host(url) != address.0 && !leads_to(url, &old));
@@ -219,6 +216,10 @@ impl Step {
                 changes.insert("http.peer_allowed_cidrs".into(), json!(nets));
             }
             self.says(format!("It forgets {} and shares nothing with it any more.", node.0));
+            let serials = match known {
+                Some((keys, name)) => keys.serials(&name).await.map_err(sentence)?,
+                None => None,
+            };
             match serials {
                 Some(serials) => {
                     let mut revoked = texts(&values, REVOKED);

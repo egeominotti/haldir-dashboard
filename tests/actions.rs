@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use haldir_dashboard::actions::engine::Engine;
 use haldir_dashboard::actions::{Action, Outcome, Status};
+use haldir_dashboard::keys::{Keys, Member};
 use haldir_dashboard::model::Link;
 use haldir_dashboard::source::apply::Apply;
 use haldir_dashboard::source::file::Digest;
@@ -620,5 +621,41 @@ async fn a_decoy_does_not_start_to_enforce_in_silence() {
     assert_eq!(out[0].status, Status::Done, "{}", out[0].text);
     // Long before the next look, which takes a minute.
     dashboard.wait("aurora", "enforcing", 10, |n| n.shadow == Some(false) && !n.unread).await;
+    dashboard.nodes.close().await;
+}
+
+/// After a break-in a node has to go at once, whatever is wrong with its certificate here. The others
+/// must refuse that certificate, so without its number they say what is missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_leaves_the_mesh_also_when_its_certificate_is_damaged() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let haldir = Haldir::start(&bin, dir.path());
+    let text = fs::read_to_string(&haldir.config).unwrap();
+    let peer = |n: u8| format!("\"https://192.0.2.{n}:9092/_haldir/ingest/peer-sync\"");
+    let urls = format!("[enforce]\npeer_urls = [{}, {}]\n", peer(3), peer(4));
+    fs::write(&haldir.config, text.replacen("[enforce]\n", &urls, 1)).unwrap();
+    let programs = dir.path().join(".haldir/bin");
+    fs::create_dir_all(&programs).unwrap();
+    std::os::unix::fs::symlink(fs::canonicalize(&bin).unwrap(), programs.join("haldir")).unwrap();
+    let member = |node: &str, n: u8| {
+        serde_json::from_value::<Member>(json!({"node": node, "address": format!("192.0.2.{n}")})).unwrap()
+    };
+    Keys::new(dir.path()).make(&[member("aurora", 2), member("cirrus", 3)]).await.unwrap();
+    for name in ["aurora", "cirrus"] {
+        fs::write(dir.path().join(format!(".haldir/mesh/{name}.crt")), "damaged").unwrap();
+    }
+    let _sshd = Sshd::start(dir.path());
+    let (dashboard, mut desk) = far_desk(dir.path(), &haldir).await;
+    desk.engine = Arc::new(Engine::new(dashboard.fleet.clone(), Some(dir.path())));
+    let step = async |node: &str, n: u8| {
+        let action = json!({"do": "unlink", "node": node, "address": format!("192.0.2.{n}")});
+        desk.plan(&["aurora"], action).await["steps"][0].clone()
+    };
+    let leaves = step("aurora", 2).await;
+    let says = leaves.to_string();
+    assert!(says.contains("It leaves the mesh") && !says.contains("the number of"), "{says}");
+    let stays = step("cirrus", 3).await;
+    assert!(stays["problem"].as_str().unwrap().contains("annot read the number of"), "{stays}");
     dashboard.nodes.close().await;
 }
