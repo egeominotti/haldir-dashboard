@@ -4,6 +4,8 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use serde::de::IgnoredAny;
+
 use super::shell::quote;
 use crate::model::{ThreatEvent, now_ms};
 use crate::parse;
@@ -39,12 +41,15 @@ enum Start {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Everything logged so far was read. `from` is set when the known period starts anew.
+    /// Everything logged so far was read. `from` is set when the known period starts anew, and is
+    /// `u64::MAX` when it starts now.
     CaughtUp { from: Option<u64>, events: Vec<ThreatEvent> },
     /// Just logged.
     Live(Vec<ThreatEvent>),
     /// The log is there and may not be read. Everything goes on from here once it can be.
     Unreadable,
+    /// The script ended, to be run anew: only from here it is known where to continue.
+    Again,
 }
 
 pub struct Tail {
@@ -59,6 +64,8 @@ pub struct Tail {
     skipping: bool,
     /// False until the script says which file the bytes belong to.
     placed: bool,
+    /// Bytes of the last line, with its end.
+    last: usize,
     /// Size the log had when it was opened.
     until: Option<u64>,
     caught_up: bool,
@@ -75,6 +82,7 @@ impl Tail {
             partial: Vec::new(),
             skipping: false,
             placed: false,
+            last: 0,
             until: None,
             caught_up: false,
         }
@@ -120,7 +128,8 @@ impl Tail {
                 }
                 steps.extend(self.place(&String::from_utf8_lossy(place)));
             } else if self.placed {
-                self.advance(line.len() + 1);
+                self.last = line.len() + 1;
+                self.advance(self.last);
                 let event = if self.skipping { None } else { self.read(&line) };
                 if self.caught_up { live.extend(event) } else { self.missed.extend(event) }
             }
@@ -140,15 +149,19 @@ impl Tail {
         steps
     }
 
-    /// `<file> <offset> <size or -> <ok, gap, new or none>`
+    /// `<file> <offset> <size or -> <ok, gap, new, none or again>`
     fn place(&mut self, text: &str) -> Option<Step> {
         let words: Vec<&str> = text.split(' ').collect();
         let [file, offset, size, flag] = *words.as_slice() else {
             return None;
         };
-        if flag == "none" {
+        if matches!(flag, "none" | "again") {
+            // The end of a line before this is not in the file. If it cut one, that is read again.
+            if let Some(mark) = self.mark.as_mut().filter(|_| self.placed) {
+                mark.offset = mark.offset.saturating_sub(self.last as u64);
+            }
             (self.placed, self.caught_up) = (false, false);
-            return Some(Step::Unreadable);
+            return Some(if flag == "none" { Step::Unreadable } else { Step::Again });
         }
         self.placed = true;
         self.until = size.parse().ok();
@@ -168,7 +181,7 @@ impl Tail {
     }
 
     fn read(&mut self, line: &[u8]) -> Option<ThreatEvent> {
-        let line = str::from_utf8(line).ok()?;
+        let line = whole(line)?;
         if let Start::FirstLine(floor) | Start::Since(floor) = self.start {
             let time = line.strip_prefix("{\"timestamp\":\"")?.split('"').next()?;
             let ts = parse::rfc3339_ms(time)?;
@@ -200,10 +213,20 @@ impl Tail {
         let from = match std::mem::replace(&mut self.start, Start::Unchanged) {
             Start::Unchanged => None,
             Start::At(ts) | Start::Since(ts) => Some(ts),
-            Start::FirstLine(_) => Some(now_ms()),
+            // The present, whatever the clock of the node says.
+            Start::FirstLine(_) => Some(u64::MAX),
         };
         Some(Step::CaughtUp { from, events: std::mem::take(&mut self.missed) })
     }
+}
+
+/// After a power cut or on a full disk a line can lack its end, and what comes next, zeros or
+/// another line, is right behind it.
+fn whole(line: &[u8]) -> Option<&str> {
+    const START: &[u8] = b"{\"timestamp\":\"";
+    let at = line.windows(START.len()).rposition(|bytes| bytes == START)?;
+    let is_part = at > 0 && serde_json::from_slice::<IgnoredAny>(line).is_ok();
+    str::from_utf8(line.get(if is_part { 0 } else { at }..)?).ok()
 }
 
 /// A node that only watches lets a request go on after recognising it, so another part of Haldir can
@@ -243,6 +266,19 @@ mod tests {
         assert!(read(line(11, trap)), "the second did more");
         assert!(!read(line(12, &waf("detect"))));
         assert!(read(line(400, &waf("detect"))), "another request");
+    }
+
+    #[test]
+    fn a_line_behind_one_without_an_end_is_not_lost() {
+        let good = r#"{"timestamp":"2026-12-24T13:20:48.062Z","path":"/{\"timestamp\":\"x"}"#;
+        for before in ["", "\0\0", r#"{"timestamp":"2026-12-24T13:2"#, "{\"timestamp\":\"2026-12-24\0\0"] {
+            assert_eq!(whole(format!("{before}{good}").as_bytes()), Some(good));
+        }
+        let nested = r#"{"timestamp":"2026-12-24T13:20:48.062Z","more":{"timestamp":"x"}}"#;
+        assert_eq!(whole(nested.as_bytes()), Some(nested));
+        let half = [&good.as_bytes()[..60], &[0xc3], good.as_bytes()].concat();
+        assert_eq!(whole(&half), Some(good), "cut inside a letter");
+        assert_eq!((whole(b""), whole(b"\0\0\0")), (None, None));
     }
 
     #[test]

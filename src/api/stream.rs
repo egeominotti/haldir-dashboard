@@ -1,13 +1,19 @@
 use std::convert::Infallible;
+use std::time::Duration;
 
 use axum::extract::State;
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::{Event, Sse};
 use futures_util::stream::{self, Stream};
 use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::time::timeout;
 
 use super::App;
+use crate::model::now_ms;
 use crate::state::Update;
+
+/// A page that hears nothing for longer than a few of these says that it lost this process.
+const BEAT: Duration = Duration::from_secs(5);
 
 /// Sends a snapshot, then differences. A reader too slow to keep up gets a new snapshot
 /// instead of silently missing events.
@@ -18,19 +24,20 @@ pub async fn stream(State(app): State<App>) -> Sse<impl Stream<Item = Result<Eve
         let event = if first {
             message("snapshot", &app.fleet.snapshot())
         } else {
-            match updates.recv().await {
-                Ok(Update::Nodes(nodes)) => message("nodes", &nodes),
-                Ok(Update::Events(events)) => message("events", &events),
-                Ok(Update::Reset) | Err(RecvError::Lagged(_)) => {
+            match timeout(BEAT, updates.recv()).await {
+                Err(_) => message("beat", &now_ms()),
+                Ok(Ok(Update::Nodes(nodes))) => message("nodes", &nodes),
+                Ok(Ok(Update::Events(events))) => message("events", &events),
+                Ok(Ok(Update::Reset) | Err(RecvError::Lagged(_))) => {
                     updates = updates.resubscribe();
                     message("snapshot", &app.fleet.snapshot())
                 }
-                Err(RecvError::Closed) => return None,
+                Ok(Err(RecvError::Closed)) => return None,
             }
         };
         Some((Ok(event), (app, updates, false)))
     });
-    Sse::new(body).keep_alive(KeepAlive::default())
+    Sse::new(body)
 }
 
 fn message<T: Serialize>(name: &str, value: &T) -> Event {

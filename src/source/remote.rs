@@ -104,8 +104,8 @@ impl Remote {
 
 fn arguments(command: &ReadCommand) -> String {
     match command {
-        ReadCommand::Report { hours } => {
-            format!("report --format json --since-hours {hours} --limit 5000")
+        ReadCommand::Report { hours, rows } => {
+            format!("report --format json --since-hours {hours} --limit {rows}")
         }
         // Haldir takes the last lines first and looks for the name after. Only a workload has a `/`.
         ReadCommand::Kernel { hours } => {

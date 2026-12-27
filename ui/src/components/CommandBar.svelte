@@ -2,7 +2,7 @@
   import { fleet, SCREENS, view } from '../lib/store.svelte';
   import { toggleTheme } from '../lib/theme.svelte';
   import { doing } from '../lib/doing.svelte';
-  import { addressIn, classWord } from '../lib/words';
+  import { addressIn, classWord, stance } from '../lib/words';
 
   type Command = { name: string; hint: string; run: () => void };
   let dialog: HTMLDialogElement;
@@ -16,7 +16,7 @@
     return [
       ...fleet.nodes.map((n) => ({
         name: `Open ${n.id}`,
-        hint: n.link !== 'live' ? 'not answering' : n.shadow ? 'observing' : 'enforcing',
+        hint: n.link !== 'live' ? 'not answering' : stance(n.shadow),
         run: () => { view.go('fleet'); view.selectNode(n.id); },
       })),
       ...SCREENS.map((s) => ({ name: `Go to ${s.name}`, hint: 'screen', run: () => view.go(s.id) })),

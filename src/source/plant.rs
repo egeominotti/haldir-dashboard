@@ -32,18 +32,16 @@ impl Remote {
         );
         let (run_as, script) = at.as_service(script);
         let ran = self.script(&run_as, &script, LIMIT).await?;
-        if !ran.ok() {
-            return Err(ran.reason().into());
-        }
         let texts: Vec<&str> = ran.text.split(MARK).skip(1).map(str::trim).collect();
-        if texts.len() != FILES.len() || texts.iter().any(|t| t.is_empty()) {
-            return Err("Haldir did not make the files".into());
+        let whole = texts.len() == FILES.len() && texts.iter().all(|t| !t.is_empty());
+        if !ran.ok() || !whole {
+            let why = if ran.ok() { "Haldir did not make the files".to_owned() } else { ran.reason() };
+            return Err(self.forget_all_but(&before, why).await);
         }
         // A second try would find the files of the first.
         let ran = self.manage(&write(place.dir(), &texts), LIMIT).await?;
         if !ran.ok() {
-            self.forget_all_but(&before).await;
-            return Err(ran.reason().into());
+            return Err(self.forget_all_but(&before, ran.reason()).await);
         }
         let look = format!("cd {} && ls -d {}", quote(place.dir()), FILES.join(" "));
         if !self.look(&look).await?.ok() {
@@ -65,11 +63,21 @@ impl Remote {
 }
 
 impl Remote {
-    /// Decoys without a file would stay on the list for ever.
-    async fn forget_all_but(&self, before: &[String]) {
-        let now = self.canaries("active").await.unwrap_or_default();
-        for id in now.iter().filter(|id| !before.contains(id) && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+    /// Haldir puts the decoys on its list before it makes the files. Without a file they would stay
+    /// there for ever.
+    async fn forget_all_but(&self, before: &[String], why: String) -> Trouble {
+        let new = |ids: Vec<String>| -> Vec<String> {
+            ids.into_iter()
+                .filter(|id| !before.contains(id) && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                .collect()
+        };
+        for id in self.canaries("active").await.map(new).unwrap_or_default() {
             let _ = self.haldir(&format!("canary revoke --id {id}")).await;
+        }
+        match self.canaries("active").await.map(new) {
+            Ok(left) if left.is_empty() => why.into(),
+            _ => format!("{why}. Haldir may have new decoys on its list that are in no file: revoke them")
+                .into(),
         }
     }
 }

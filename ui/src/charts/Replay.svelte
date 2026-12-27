@@ -80,16 +80,16 @@
 </div>
 
 <style>
-  .replay { display: flex; align-items: center; gap: 16px; padding: 0 24px 12px; }
-  .play { color: var(--ink); border: 1px solid var(--line2); padding: 5px 11px; width: 112px; text-align: center; flex: none; white-space: nowrap; }
+  .replay { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 0 24px 12px; }
+  .play { color: var(--ink); border: 1px solid var(--line2); padding: 5px 11px; width: 7rem; text-align: center; flex: none; white-space: nowrap; }
   .play:hover { background: var(--panel2); }
-  .strip { position: relative; flex: 1; min-width: 0; }
+  .strip { position: relative; flex: 1 1 8rem; min-width: 0; }
   svg { display: block; width: 100%; height: 40px; }
   .shade { position: absolute; inset: 0 0 0 auto; background: var(--bg); opacity: .72; }
   .cursor { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--ink); }
   input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: ew-resize; margin: 0; }
   .strip:has(input:focus-visible) { outline: 2px solid var(--ok); outline-offset: 3px; }
-  .when { flex: none; width: 168px; color: var(--muted); }
+  .when { flex: none; width: 10.5rem; color: var(--muted); }
   button.when:hover { color: var(--ink); }
-  @media (max-width: 900px) { .replay { padding: 12px 16px; flex-wrap: wrap; } .strip { order: 3; flex-basis: 100%; } .when { width: auto; } }
+  @media (max-width: 900px) { .replay { padding: 12px 16px; } .strip { order: 3; flex-basis: 100%; } .when { width: auto; } }
 </style>

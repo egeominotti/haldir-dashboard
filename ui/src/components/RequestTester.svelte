@@ -3,7 +3,7 @@
   import type { CheckResult, Verdict } from '../lib/types';
   import Mark from './Mark.svelte';
 
-  let { node }: { node: string } = $props();
+  let { node, here }: { node: string; here: boolean } = $props();
   const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
   let uri = $state('');
   let method = $state('GET');
@@ -40,7 +40,7 @@
   <p class="note">Checks it against the attack rules of {node}. Bans, limits and decoy pages are not counted. Nothing reaches the site.</p>
   <div class="line">
     <input class="field" bind:value={uri} placeholder="/search?q=1' OR 1=1" aria-label="Request path" spellcheck="false" autocomplete="off" required />
-    <button class="btn" disabled={busy}>{busy ? 'Trying' : 'Try'}</button>
+    <button class="btn" disabled={busy || !here}>{busy ? 'Trying' : 'Try'}</button>
   </div>
   <details>
     <summary>Method, headers and body</summary>

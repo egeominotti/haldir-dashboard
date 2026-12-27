@@ -87,6 +87,7 @@ pub type Ended = (Status, String);
 pub struct Health {
     pub online: bool,
     pub version: String,
+    /// What its file says, also when Haldir has not read it yet.
     pub shadow_mode: bool,
     pub outbox_dead_letter: u64,
     #[serde(default)]
@@ -122,6 +123,20 @@ impl Remote {
     pub async fn health(&self) -> Result<Health, Trouble> {
         let ran = self.haldir("status --json").await?;
         serde_json::from_str(&ran.text).map_err(|_| ran.reason().into())
+    }
+
+    /// Asked about a Haldir that was just seen running: that one question fails says nothing about it.
+    pub(super) async fn still_well(&self) -> Result<Health, Trouble> {
+        let end = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.health().await {
+                Err(Trouble::Refused(_)) if tokio::time::Instant::now() < end => sleep(LOOK).await,
+                Err(Trouble::Refused(why)) => {
+                    return Err(Trouble::Lost(format!("Haldir did not say how it is ({why})")));
+                }
+                other => return other,
+            }
+        }
     }
 
     pub(super) async fn admin(&self, path: &str) -> Result<String, AdminError> {

@@ -139,6 +139,14 @@ done
 "#;
 
 impl Installation {
+    /// Who runs Haldir.
+    pub(super) fn user(&self) -> &str {
+        match &self.run_as {
+            RunAs::Runuser(user) | RunAs::Sudo(user) => user.as_str(),
+            RunAs::Myself => &self.login,
+        }
+    }
+
     /// `haldir <arguments>`, where relative paths mean what they mean to the service. It ends a bit
     /// after nobody waits for it any more.
     pub(super) fn haldir(&self, arguments: &str) -> String {
@@ -153,11 +161,8 @@ impl Installation {
         if !self.variables {
             return (self.run_as.clone(), script);
         }
-        let user = match &self.run_as {
-            RunAs::Runuser(user) | RunAs::Sudo(user) => Some(user.as_str()),
-            RunAs::Myself if self.manage_as == RunAs::Myself => None,
-            RunAs::Myself => Some(self.login.as_str()),
-        };
+        let is_other = self.run_as != RunAs::Myself || self.manage_as != RunAs::Myself;
+        let user = is_other.then(|| self.user());
         let become_it = user.map(|user| format!("runuser -u {} -- ", quote(user))).unwrap_or_default();
         let script = format!(
             "p=$(systemctl show {} -p MainPID --value 2>/dev/null)\n\

@@ -13,7 +13,7 @@ export interface NodeView {
   id: string; link: 'connecting' | 'live' | 'stale' | 'error'; error: string | null; last_seen: number | null;
   version: string | null; mode: string | null; shadow: boolean | null; supported: boolean; stopped: boolean; service_since: number | null;
   landlock: boolean | null; dead_letters: number | null; bans: number | null; allowed_total: number | null; refused_total: number | null; trouble: Record<string, number>; maze_pages: number | null;
-  live_events: boolean; log_refused: boolean; history_from: number | null; clock_ahead: number | null; peers: string[]; allowlist: string[]; hour: Counts;
+  live_events: boolean; log_refused: boolean; history_from: number | null; unread: boolean; clock_ahead: number | null; peers: string[]; allowlist: string[]; hour: Counts;
   broken: string | null; disk: { free: number; low: boolean } | null; crashes: number;
 }
 export interface Snapshot { demo: boolean; version: string; now: number; nodes: NodeView[]; events: ThreatEvent[] }
@@ -80,7 +80,7 @@ export interface Lookup { target: string; places: Place[] }
 
 /** Mirrors `src/api/setup.rs` and `src/api/alerts.rs`. */
 export interface NodeConfig { host: string; config: string | null; binary: string | null; user: string | null; service: string | null }
-export interface Hosts { hosts: string[]; configured: string[]; nodes: NodeConfig[] }
+export interface Hosts { hosts: string[]; configured: string[]; nodes: NodeConfig[]; problem: string | null }
 export interface Probe { ok: boolean; version: string | null; mode: string | null; shadow: boolean | null; error: string | null }
 export interface AlertSettings {
   webhook: string | null; desktop: boolean; attacks: boolean; installed: boolean; running: boolean; outdated: boolean; waiting: number;

@@ -143,6 +143,21 @@ fn a_server_that_does_not_return_with_the_network_is_named() {
     assert_eq!(w.kinds(5 * MIN), ["node_back", "node_back"]);
 }
 
+/// This computer always reaches itself, which says nothing about its network.
+#[test]
+fn a_node_on_this_computer_does_not_hide_that_it_is_offline() {
+    let mut w = Watch::new(&["a", "b", "localhost"]);
+    w.nodes[2].local = true;
+    w.set("a", Some(Unreachable));
+    w.set("b", Some(Unreachable));
+    let told = w.pass(10 * MIN);
+    assert_eq!(told.iter().map(Alert::kind).collect::<Vec<_>>(), ["all_nodes_unreachable"]);
+    let text = told[0].text(w.now);
+    assert!(text.starts_with("a and b have been") && !text.contains("already lost"), "{text}");
+    w.set("*", None);
+    assert_eq!(w.kinds(10 * MIN), ["nodes_back"]);
+}
+
 #[test]
 fn nodes_lost_apart_are_not_blamed_on_this_computer() {
     let mut w = Watch::new(&["aurora", "delta"]);

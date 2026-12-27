@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -93,6 +93,8 @@ impl Nodes {
                 ssh: Arc::clone(&self.ssh),
                 mesh: Arc::clone(&self.mesh),
                 restarts: Mutex::default(),
+                recalled: AtomicU64::default(),
+                taken: Mutex::default(),
             };
             let task = self.tasks.lock().unwrap_or_else(PoisonError::into_inner).spawn(watcher.run());
             self.watched.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_owned(), task);
@@ -112,8 +114,8 @@ impl Nodes {
             Ok(facts) => Probe {
                 ok: true,
                 version: facts.version,
-                mode: Some(facts.mode),
-                shadow: Some(facts.shadow),
+                mode: facts.mode,
+                shadow: facts.shadow,
                 error: None,
             },
             Err(failure) => Probe { error: Some(failure.text), ..Probe::default() },

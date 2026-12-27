@@ -15,7 +15,7 @@ use crate::letters::{self, Letter};
 use crate::parse::clean;
 use crate::query::{self, Bans};
 use crate::source::peers::plain_reason;
-use crate::source::{Header, Method, ReadCommand, Request, SafeText, SafeUri, Source, SourceError};
+use crate::source::{Header, Method, ROWS, ReadCommand, Request, SafeText, SafeUri, Source, SourceError};
 use crate::trapped::{self, Trapped};
 
 pub async fn bans(State(app): State<App>) -> Json<Bans> {
@@ -120,7 +120,7 @@ pub async fn mesh_start(State(app): State<App>) -> Json<MeshStart> {
 }
 
 pub async fn campaigns(State(app): State<App>) -> Json<Vec<Answer>> {
-    let mut answers = ask_all(&app, &ReadCommand::Report { hours: 24 }).await;
+    let mut answers = ask_all(&app, &ReadCommand::Report { hours: 24, rows: ROWS }).await;
     for answer in &mut answers {
         answer.data = answer.data.as_mut().and_then(|d| d.get_mut("coordinated_campaigns")).map(Value::take);
     }

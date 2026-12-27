@@ -123,8 +123,12 @@ impl Engine {
         let gone = "This confirmation expired or was already used. Start again.";
         let prepared = prepared.filter(|p| p.at.is_fresh()).ok_or(gone)?;
         let engine = Arc::clone(self);
+        let nodes: Vec<String> = prepared.steps.iter().map(|step| step.node.clone()).collect();
         let work = tokio::spawn(async move { engine.carry_out(prepared).await });
-        work.await.map_err(|_| "The action stopped halfway. Look at the node before trying again.".into())
+        Ok(work.await.unwrap_or_else(|_| {
+            let why = "The action stopped halfway. Look at the node before trying again.";
+            nodes.iter().map(|node| Outcome::new(node, Status::Unconfirmed, why)).collect()
+        }))
     }
 
     async fn carry_out(&self, prepared: Prepared) -> Vec<Outcome> {

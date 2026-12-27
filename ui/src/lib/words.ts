@@ -114,6 +114,10 @@ const STAGES: Record<string, string> = {
 };
 export const stageWord = (name: string) => word(STAGES, name);
 
+/** What a node does with a threat. */
+export const stance = (shadow: boolean | null | undefined) =>
+  shadow === true ? 'observing' : shadow === false ? 'enforcing' : 'mode not known';
+
 export const VERDICT_WORDS: Record<Verdict, string> = {
   allowed: 'allowed', seen: 'seen only', trapped: 'trapped', dropped: 'dropped',
 };

@@ -4,7 +4,7 @@
   import SettingsForm from '../components/SettingsForm.svelte';
   import { doing } from '../lib/doing.svelte';
   import { drafts } from '../lib/drafts.svelte';
-  import { list } from '../lib/format';
+  import { clock, list } from '../lib/format';
   import { fleet, view } from '../lib/store.svelte';
 
   /** The file can be read, and fixed, also where Haldir does not start. */
@@ -18,10 +18,12 @@
 
   // Every time it is opened, comes back or was changed by an action: what is on the node now.
   $effect(() => {
-    void doing.done;
-    const now = draft;
-    if (here && now && !untrack(() => now.changed)) void untrack(() => now.read());
+    void [doing.done, fleet.epoch, draft, here];
+    untrack(fresh);
   });
+  function fresh() {
+    if (here && draft) void draft.refresh();
+  }
   const others = $derived((void doing.done, drafts.waiting.filter((n) => n !== id)));
   function look(what: typeof shown) {
     shown = what;
@@ -30,11 +32,14 @@
   }
   function review() {
     if (!id || !draft?.file || !draft.changed) return;
-    const [asked, typed] = [draft, draft.text];
-    doing.ask({ do: 'configure', text: asked.sent, base: draft.file.base }, [id], () => asked.read(typed));
+    const asked = draft;
+    asked.tried = asked.text;
+    doing.ask({ do: 'configure', text: asked.sent, base: draft.file.base }, [id], () => asked.refresh());
   }
 </script>
 
+<!-- Another window may have changed it. -->
+<svelte:window onfocus={fresh} />
 <div class="page config">
   <div class="head">
     <div><h1>Configuration</h1><p class="note">Haldir checks every change before it replaces the file, and the old one comes back if anything goes wrong.</p></div>
@@ -57,7 +62,7 @@
         <button class="btn go" disabled={!draft.changed || !here} onclick={review}>Review the change</button>
         <button class="btn" disabled={!draft.changed || !here} onclick={() => draft.read()}>Discard</button>
         {#if draft.changed && draft.values && here}<button class="btn" onclick={() => draft.again()} title="If the file changed on the node, your settings are set again on the new one">Read it again, keep my settings</button>{/if}
-        <span class="note">{draft.changed ? 'Not applied yet.' : `haldir.toml on ${id}, as it is now.`}{others.length ? ` Also waiting: ${list(others)}.` : ''}</span>
+        <span class="note">{draft.changed ? `Not applied yet.${draft.outdated ? ` The file on ${id} changed since you opened it.` : ''}` : `haldir.toml on ${id}, as it was at ${clock(draft.at)}.`}{others.length ? ` Also waiting: ${list(others)}.` : ''}</span>
       </div>
     {:else if here && !draft.error}<p class="note">Reading the file on {id}</p>{/if}
   {/if}

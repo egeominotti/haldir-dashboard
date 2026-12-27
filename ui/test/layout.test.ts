@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { arrange, SIZE } from '../src/lib/arrange';
 import { layoutFlow, OTHER } from '../src/lib/flow';
-import { pause, span } from '../src/lib/format';
+import { few, pause, span } from '../src/lib/format';
 import { gapPosition } from '../src/lib/gaps';
 import { iso } from '../src/lib/iso';
 import { ground, inside, outline } from '../src/lib/skyline';
@@ -103,4 +104,34 @@ describe('skyline', () => {
     expect(inside(shape, x, y)).toBe(true);
     expect(inside(shape, x + 80, y)).toBe(false);
   });
+});
+
+describe('fleet map', () => {
+  /** Centre of each name on screen, and how large its letters are. */
+  const names = (count: number, across: number, down: number) => {
+    const g = arrange(count, across, down);
+    const at = g.at.map(([x, y]) => iso(x + SIZE, y + SIZE).map((v) => v * g.scale) as [number, number]);
+    return { ...g, names: at, letters: 13 * Math.min(1.7, Math.max(1, 1 / g.scale)) * g.scale };
+  };
+  it('keeps every name readable and apart, however many there are', () => {
+    for (const count of [1, 5, 12, 24, 40, 60, 120, 240]) {
+      for (const [across, down] of [[870, 300], [1500, 480], [560, 260]] as const) {
+        const g = names(count, across, down);
+        const what = `${count} on ${across}x${down}`;
+        expect(g.at, what).toHaveLength(count);
+        expect(g.letters, what).toBeGreaterThan(9);
+        // Nothing sticks out at the sides, and what does not fit below can be scrolled to.
+        expect(g.frame.width * g.scale, what).toBeLessThanOrEqual(across + 0.5);
+        if (!g.scrolls) expect(g.frame.height * g.scale, what).toBeLessThanOrEqual(down + 0.5);
+        g.names.forEach(([x, y], i) => g.names.slice(i + 1).forEach(([a, b]) => expect(Math.abs(x - a) > 60 || Math.abs(y - b) > 24, what).toBe(true)));
+      }
+    }
+  });
+  it('waits for its size without breaking', () => {
+    expect(arrange(3, 0, 0).at).toHaveLength(3);
+  });
+});
+
+it('names a few of many', () => {
+  expect([few(['a']), few(['a', 'b', 'c', 'd']), few(['a', 'b', 'c', 'd', 'e'])]).toEqual(['a', 'a, b, c and d', 'a, b, c and 2 more']);
 });

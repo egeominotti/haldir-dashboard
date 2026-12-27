@@ -28,6 +28,8 @@ const SERVER_LIMIT: Duration = Duration::from_secs(10);
 enum Down {
     Stopped,
     Hangs,
+    /// The service runs, and nobody listens where its file says.
+    Elsewhere,
 }
 
 impl Watcher {
@@ -43,7 +45,7 @@ impl Watcher {
         let mut last = None;
         let (mut round, mut bans_at) = (0_usize, 0_usize);
         let mut note = None;
-        let mut silent = 0;
+        let (mut silent, mut was_down) = (0, false);
         loop {
             let result = self.metrics(&mut admin, signs).await;
             if result.is_ok() && round >= bans_at {
@@ -68,7 +70,11 @@ impl Watcher {
             silent = if matches!(result, Err(AdminError::Silent)) { silent + 1 } else { 0 };
             match result {
                 Ok(()) => {
-                    signs.answering.store(true, Relaxed);
+                    // It starts with the file of now, and what is known is from before.
+                    if !signs.answering.swap(true, Relaxed) && was_down {
+                        self.remote.changed.notify_one();
+                    }
+                    was_down = false;
                     self.look_alive(signs, note.as_deref());
                 }
                 Err(AdminError::Silent) => {
@@ -77,12 +83,14 @@ impl Watcher {
                         return Err(Failure::passing(format!("`{id}` stopped answering. Trying again.")));
                     }
                     if silent >= HANGS {
+                        was_down = true;
                         self.went_down(signs);
                         (round, bans_at) = (0, 0);
                         self.show_down(Down::Hangs);
                     }
                 }
                 Err(AdminError::Closed | AdminError::Refused(_)) => {
+                    was_down = true;
                     self.went_down(signs);
                     (round, bans_at) = (0, 0);
                     if said.as_ref().is_some_and(Said::forwarding_forbidden) {
@@ -91,7 +99,8 @@ impl Watcher {
                              in its sshd_config."
                         )));
                     }
-                    self.show_down(Down::Stopped);
+                    let runs = signs.running.load(Relaxed);
+                    self.show_down(if runs { Down::Elsewhere } else { Down::Stopped });
                 }
             }
             sleep(EVERY).await;
@@ -101,6 +110,7 @@ impl Watcher {
     /// The first time, the facts are read again at once: a mistake in its file is the usual reason.
     fn went_down(&self, signs: &Signs) {
         if signs.answering.swap(false, Relaxed) {
+            signs.running.store(false, Relaxed);
             self.remote.changed.notify_one();
         }
     }
@@ -158,6 +168,7 @@ impl Watcher {
             let what = match down {
                 Down::Stopped => format!("Haldir is not running on `{id}`"),
                 Down::Hangs => format!("Haldir runs on `{id}` and does not answer"),
+                Down::Elsewhere => format!("Haldir runs on `{id}` and does not answer where its file says"),
             };
             n.error = Some(match &n.broken {
                 Some(at) => format!("{what}. Its configuration has a mistake: {at}. Repair it first."),

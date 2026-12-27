@@ -11,7 +11,7 @@
     phone.addEventListener('change', change);
     return () => phone.removeEventListener('change', change);
   });
-  const open = $derived(view.sheet || doing.open);
+  const open = $derived(view.sheet || doing.deed !== null);
   let close = $state<HTMLElement>();
   let before: Element | null = null;
   /** On a phone the panel covers the page, so the keyboard goes in with it and comes back after. */
@@ -25,14 +25,17 @@
   const node = $derived(fleet.node(view.node) ?? fleet.nodes[0]);
 </script>
 
-<svelte:window onkeydown={(e) => e.key === 'Escape' && covers && view.sheet && !doing.open && !view.actor && (view.sheet = false)} />
+<svelte:window onkeydown={(e) => e.key === 'Escape' && covers && view.sheet && !doing.deed && !view.actor && (view.sheet = false)} />
 <aside class={{ open }} aria-label="Details" role={covers ? 'dialog' : undefined} aria-modal={covers && open ? 'true' : undefined}>
   <button class="close" bind:this={close} onclick={() => { view.sheet = false; doing.close(); }}>Close</button>
-  {#if doing.open}<ActionPanel />
-  {:else if view.actor}
-    <button class="back" onclick={() => view.back()}>Back to {node?.id ?? 'the node'}</button>
-    {#key view.actor}<ActorPanel id={view.actor} />{/key}
-  {:else if node}{#key node.id}<NodePanel {node} />{/key}{/if}
+  {#if doing.deed}{#key doing.deed}<ActionPanel deed={doing.deed} />{/key}{/if}
+  <!-- What was typed here is still there after an action. -->
+  <div hidden={doing.deed !== null}>
+    {#if view.actor}
+      <button class="back" onclick={() => view.back()}>Back to {node?.id ?? 'the node'}</button>
+      {#key view.actor}<ActorPanel id={view.actor} />{/key}
+    {:else if node}{#key node.id}<NodePanel {node} />{/key}{/if}
+  </div>
 </aside>
 
 <style>

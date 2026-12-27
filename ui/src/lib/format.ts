@@ -43,5 +43,8 @@ export function pause(ms: number): string {
   return span(ms);
 }
 
+/** Names of nodes, as many as a sentence can hold. */
+export const few = (items: string[], most = 3) =>
+  items.length <= most + 1 ? list(items) : `${items.slice(0, most).join(', ')} and ${items.length - most} more`;
 export const list = (items: string[]) =>
   items.length < 2 ? (items[0] ?? '') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`;

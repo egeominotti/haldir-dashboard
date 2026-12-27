@@ -2,8 +2,8 @@
   /** Live list of threats. Only the visible rows exist, whatever the length of the list. */
   import { tick, untrack } from 'svelte';
   import { explain, get, save } from '../lib/api';
-  import { clock, count, list as names, plural, stamp } from '../lib/format';
-  import { merge } from '../lib/events';
+  import { clock, count, few, plural, stamp } from '../lib/format';
+  import { isAfter, merge, within } from '../lib/events';
   import { fleet, view } from '../lib/store.svelte';
   import type { ThreatEvent, Verdict } from '../lib/types';
   import { classWord, kindWord, named } from '../lib/words';
@@ -39,7 +39,8 @@
   const unit = parseFloat(getComputedStyle(document.documentElement).fontSize) / 16 || 1;
   // Next to the panel the list can be narrow in a wide window.
   const tall = $derived(small || (width > 0 && width < 720 * unit));
-  const ROW = $derived(Math.round((tall ? 58 : 28) * unit));
+  const tiny = $derived(width > 0 && width < 288 * unit);
+  const ROW = $derived(Math.round((tiny ? 80 : tall ? 58 : 28) * unit));
   const node = $derived(only ? (view.node ?? fleet.nodes[0]?.id ?? null) : null);
   const first = $derived(Math.max(0, Math.floor(top / ROW) - 6));
   const visible = $derived(rows.slice(first, first + Math.ceil(height / ROW) + 12));
@@ -54,10 +55,15 @@
     return e.verdict !== 'allowed' && (!verdict || e.verdict === verdict) && (!node || e.node === node)
       && (!q || [e.actor, e.kind, e.class, e.node, e.path ?? '', e.clue ?? ''].some((t) => t.toLowerCase().includes(q)) || [e.kind, e.class].some((t) => params.named.split(',').includes(t)));
   };
-  let shown = untrack(() => fleet.epoch);
+  let [shown, process] = untrack(() => [fleet.epoch, fleet.process]);
   $effect(() => {
     if (fleet.epoch === shown) return;
     shown = fleet.epoch;
+    if (process !== fleet.process) {
+      // The numbers of these rows belong to other threats by now.
+      process = fleet.process;
+      rows = waiting = [];
+    }
     // Nobody is thrown back to the top because a node returned.
     if (untrack(() => top > 6 && rows.length > 0)) stale = true;
     else again();
@@ -73,14 +79,26 @@
   });
   type Page = { events: ThreatEvent[]; more: boolean };
   const threats = (events: ThreatEvent[]) => events.filter((e) => e.verdict !== 'allowed');
+  /** Threats that arrive while a page is on its way, which may be older than they are. */
+  const heard = new Set<ThreatEvent[]>();
+  async function page(params: Parameters<typeof get>[1], signal?: AbortSignal) {
+    const news: ThreatEvent[] = [];
+    heard.add(news);
+    try {
+      const page = await get<Page>('/api/events', params, signal);
+      return { found: threats(page.events), more: page.more, news };
+    } finally {
+      heard.delete(news);
+    }
+  }
   async function read(asked: typeof params, signal: AbortSignal) {
     try {
-      const page = await get<Page>('/api/events', { ...asked, limit: 300 }, signal);
+      const { found, news, ...rest } = await page({ ...asked, limit: 300 }, signal);
       if (signal.aborted) return;
-      rows = threats(page.events);
+      rows = merge(found, within(found, news, rest.more));
       waiting = [];
       stale = false;
-      more = page.more;
+      more = rest.more;
       error = null;
       list?.scrollTo(0, 0);
     } catch (err) {
@@ -93,10 +111,11 @@
     loading = true;
     const asked = params;
     try {
-      const page = await get<Page>('/api/events', { ...asked, before: last.id, limit: 500 });
-      if (asked === params) {
-        rows = rows.concat(threats(page.events));
-        more = page.more;
+      const { found, news, ...rest } = await page({ ...asked, before: last.id, limit: 500 });
+      if (asked === params && rows.at(-1)?.id === last.id) {
+        const all = rows.concat(found);
+        rows = merge(all, within(all, news.filter((e) => isAfter(e, last)), rest.more));
+        more = rest.more;
       }
     } catch (err) {
       error = explain(err);
@@ -107,9 +126,11 @@
     const known = new Set(rows.map((e) => e.id));
     const [again, news] = [events.filter((e) => known.has(e.id)), events.filter((e) => matches(e) && !known.has(e.id))];
     if (again.length) rows = merge(rows, again);
-    if (!news.length) return;
-    if (top > 6) waiting = merge(waiting, news).slice(0, MAX);
-    else add(news);
+    for (const list of heard) list.push(...news);
+    const here = within(rows, news, more);
+    if (!here.length) return;
+    if (top > 6) waiting = merge(waiting, here).slice(0, MAX);
+    else add(here);
   })));
   function add(news: ThreatEvent[]) {
     fresh = new Set(news.map((e) => e.id));
@@ -146,7 +167,7 @@
 </script>
 
 <svelte:window {onkeydown} />
-<section class={['stream', { tall, small }]} bind:clientWidth={width}>
+<section class={['stream', { tall, small, tiny }]} bind:clientWidth={width}>
   <div class="bar">
     <svelte:element this={search ? 'h1' : 'h2'} class="title">Threats</svelte:element>
     {#each FILTERS as [id, name] (name)}<button aria-pressed={verdict === id} onclick={() => (verdict = id)}>{name}</button>{/each}
@@ -154,9 +175,9 @@
     {#if search}<input bind:value={text} placeholder="Address, path or attack" aria-label="Search threats" spellcheck="false" autocomplete="off" />{/if}
     {#if stale || waiting.length}<button class="new" onclick={() => list?.scrollTo(0, 0)}>{stale ? 'the list changed, show it' : plural(waiting.length, 'new event')}</button>{/if}
     {#if search && rows.length}<span class="keep">Save as <button onclick={() => keep('csv')}>CSV</button><button onclick={() => keep('json')}>JSON</button></span>{/if}
-    <span class={['end', { bad: error || !fleet.connected || silent.length }]}>{error ?? (!fleet.connected ? 'reconnecting' : silent.length ? `without ${names(silent)}` : 'live')}</span>
+    <span class={['end', { bad: error || !fleet.connected || silent.length }]}>{error ?? (!fleet.connected ? 'reconnecting' : silent.length ? `without ${few(silent)}` : 'live')}</span>
   </div>
-  {#if small && (error || silent.length)}<p class="bad say" role="status">{error ?? `${names(silent)} ${silent.length === 1 ? 'is' : 'are'} not answering, so new threats there are missing.`}</p>{/if}
+  {#if small && (error || silent.length)}<p class="bad say" role="status">{error ?? `${few(silent)} ${silent.length === 1 ? 'is' : 'are'} not answering, so new threats there are missing.`}</p>{/if}
   <div class="rows" bind:this={list} bind:clientHeight={height} {onscroll}>
     {#if rows.length}
       <div class="all" style:height="{rows.length * ROW}px">
@@ -213,4 +234,10 @@
   .tall .r { order: 3; grid-column: 1 / -1; color: var(--muted); }
   .tall .n { display: none; }
   .tall .r::after { content: ' on ' attr(data-node); color: var(--dim); }
+  /* Large text on a phone: the address has a line of its own, and the node comes first. */
+  .tiny .row { grid-template-columns: minmax(0, 1fr) auto; }
+  .tiny .t { order: 0; }
+  .tiny .a { grid-column: 1 / -1; }
+  .tiny .r::after { content: none; }
+  .tiny .r::before { content: attr(data-node) ' '; color: var(--ink); }
 </style>

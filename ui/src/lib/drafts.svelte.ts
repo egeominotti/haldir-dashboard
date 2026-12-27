@@ -8,11 +8,17 @@ import type { ConfigFile, Form, SettingValue } from './types';
 export class Draft {
   /** The file as it was read, or `null` when there is nothing yet. */
   file = $state.raw<ConfigFile | null>(null);
+  /** When it was read, by the clock of the browser. */
+  at = $state(0);
   text = $state('');
   values = $state.raw<Record<string, SettingValue> | null>(null);
   /** Why the text cannot be shown as settings. */
   problem = $state<string | null>(null);
   error = $state<string | null>(null);
+  /** The node has another file by now than the one these changes were made on. */
+  outdated = $state(false);
+  /** The text sent to the node last: finding it there is no news. */
+  tried: string | null = null;
   #turn = 0;
   #last: Promise<void> = Promise.resolve();
 
@@ -30,12 +36,22 @@ export class Draft {
     try {
       const file = await get<ConfigFile>(`/api/nodes/${encodeURIComponent(this.node)}/config`);
       if (turn !== this.#turn) return;
+      const text = plain(file.text);
+      const mine = this.text !== was && this.text !== text;
+      // Typed on the file from before: applied to the new one it would undo what somebody else did.
+      this.outdated = mine && this.file !== null && this.file.base !== file.base && text !== was && text !== this.tried;
+      if (this.outdated) return;
       // Windows line ends: the browser drops them, `sent` puts them back.
-      this.file = { ...file, text: plain(file.text), crlf: file.text.includes('\r\n') };
-      if (this.text === was) this.#show(file);
+      this.file = { ...file, text, crlf: file.text.includes('\r\n') };
+      this.at = Date.now();
+      if (!mine) this.#show(file);
     } catch (err) {
       if (turn === this.#turn) this.error = explain(err);
     }
+  }
+  /** Looks at the file again. Changes that were not applied stay, unless the node has them already. */
+  refresh() {
+    return this.read(this.file?.text);
   }
 
   /** Changes settings, or only reads the text again when there are none. */

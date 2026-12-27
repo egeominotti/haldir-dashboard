@@ -4,6 +4,7 @@
   import { ApiError, explain, get, post } from '../lib/api';
   import { fleet, view } from '../lib/store.svelte';
   import type { Hosts, Probe } from '../lib/types';
+  import { stance } from '../lib/words';
 
   let hosts = $state<Hosts | null>(null);
   let problem = $state<string | null>(null);
@@ -14,6 +15,7 @@
   let saving = $state(false);
 
   async function read() {
+    problem = null;
     try {
       hosts = await get<Hosts>('/api/setup/hosts');
     } catch (err) {
@@ -78,6 +80,13 @@
     <h1>Setup</h1>
     <p class="bad">This is a demo with invented nodes. Start haldir-dashboard without --demo to connect real ones.</p>
   {:else}
+    {#if hosts?.problem}
+      <h1>Your settings have a mistake</h1>
+      <p class="bad" role="alert">{hosts.problem}</p>
+      <p>{hosts.configured.length ? 'The nodes that were there when the dashboard started are still watched. ' : ''}Nothing can be changed here until the file is repaired.</p>
+      {#if problem}<p class="bad" role="alert">{problem}</p>{/if}
+      <button class="btn" onclick={read}>Read it again</button>
+    {:else}
     {#if hosts?.nodes.length}
       <h1>Your nodes</h1>
       <p>Haldir is found by itself where it runs as a service. Open a node to say where it is, or to stop watching it.</p>
@@ -94,7 +103,7 @@
           <li>
             <label><input type="checkbox" checked={picked[host] ?? false} onchange={(e) => toggle(host, e.currentTarget.checked)} />{host}</label>
             {#if p === 'busy'}<span class="note">connecting</span>
-            {:else if p?.ok}<span>Haldir {p.version}, {p.shadow ? 'observing' : 'enforcing'}</span>
+            {:else if p?.ok}<span>Haldir {p.version}, {stance(p.shadow)}</span>
             {:else if p}<span class="bad">{p.error}</span> <button class="word" onclick={() => probe(host)}>Try again</button>{/if}
           </li>
         {:else}<li class="note">{others.length ? 'No name matches.' : 'No other names in ~/.ssh/config. Add one below.'}</li>{/each}
@@ -103,6 +112,7 @@
       <button class="btn go watch" onclick={save} disabled={saving || !chosen.length}>{saving ? 'Saving' : `Watch ${chosen.length || ''} ${chosen.length === 1 ? 'node' : 'nodes'}`}</button>
     {:else if !problem}<p class="note">Reading your SSH configuration</p>{/if}
     {#if hosts?.nodes.length}<Alerts />{/if}
+    {/if}
   {/if}
 </div>
 

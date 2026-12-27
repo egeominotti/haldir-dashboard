@@ -138,14 +138,38 @@ impl Haldir {
         }
     }
 
-    /// One attack. Its path tells it apart from the others.
     /// Hangs it, or lets it go on.
     pub fn freeze(&self, on: bool) {
-        let signal = if on { "-STOP" } else { "-CONT" };
+        self.signal(if on { "-STOP" } else { "-CONT" });
+    }
+
+    /// Makes it read its file again.
+    pub fn reload(&self) {
+        self.signal("-HUP");
+    }
+
+    /// The same, and waits until it has said what it thinks of the file.
+    pub fn reload_and_wait(&self) {
+        let said =
+            || fs::read_to_string(self.config.with_extension("said")).unwrap().matches("reload").count();
+        let (before, end) = (said(), Instant::now() + Duration::from_secs(10));
+        self.reload();
+        while said() == before {
+            assert!(Instant::now() < end, "it never read its file again");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn signal(&self, signal: &str) {
         let pid = self.child.as_ref().unwrap().id().to_string();
         assert!(Command::new("kill").args([signal, &pid]).status().unwrap().success());
     }
 
+    pub fn http(&self) -> u16 {
+        self.http
+    }
+
+    /// One attack. Its path tells it apart from the others.
     pub fn attack(&self, number: usize) {
         self.visit(&format!("/hit-{number}?q=1%27%20OR%201=1--"), &format!("203.0.113.{}", number % 250 + 1));
     }

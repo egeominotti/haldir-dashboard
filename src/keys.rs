@@ -15,6 +15,7 @@ use tokio::process::Command;
 
 use crate::config::{self, Host};
 use crate::parse::clean;
+use crate::session::random_hex;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -46,6 +47,12 @@ struct Ledger {
     issued: BTreeMap<String, IpAddr>,
     /// Serial numbers of the certificates of nodes that left.
     retired: Vec<String>,
+    /// Those a node had before its present one. It may still use them, until it leaves.
+    replaced: BTreeMap<String, Vec<String>>,
+    /// Where a node was before. The others may still look for it there, until it leaves.
+    moved: BTreeMap<String, Vec<IpAddr>>,
+    /// Where those that left were, for a member that was away at that moment.
+    gone: BTreeMap<String, Vec<IpAddr>>,
 }
 
 impl Keys {
@@ -86,14 +93,34 @@ impl Keys {
 
     /// The name a certificate was made for. A node that is gone may be known only by its address.
     pub fn name(&self, node: &str, address: &str) -> String {
-        let issued = self.ledger().issued;
-        let at = || issued.iter().find(|(_, ip)| ip.to_string() == address).map(|(name, _)| name.clone());
-        if issued.contains_key(node) { node.to_owned() } else { at().unwrap_or_else(|| node.to_owned()) }
+        let Ledger { issued, gone, .. } = self.ledger();
+        if issued.contains_key(node) {
+            return node.to_owned();
+        }
+        let is = |ip: &IpAddr| ip.to_string() == address;
+        let now = issued.iter().find(|(_, ip)| is(ip)).map(|(name, _)| name);
+        let before = || gone.iter().find(|(_, all)| all.iter().any(is)).map(|(name, _)| name);
+        now.or_else(before).map_or(node, String::as_str).to_owned()
+    }
+
+    /// Every address this node ever had, but for those where another member is now.
+    pub fn addresses(&self, node: &str) -> Vec<IpAddr> {
+        let ledger = self.ledger();
+        let before = [ledger.moved.get(node), ledger.gone.get(node)];
+        let all = before.into_iter().flatten().flatten().chain(ledger.issued.get(node));
+        all.filter(|ip| !ledger.issued.iter().any(|(name, at)| name != node && at == *ip)).copied().collect()
     }
 
     /// Certificates that no member may accept any more.
     pub fn retired(&self) -> Vec<String> {
         self.ledger().retired
+    }
+
+    /// Whether this is the certificate that was made for this member at this address.
+    pub fn is_current(&self, member: &Member, certificate: &str) -> bool {
+        let name = member.node.as_str();
+        self.ledger().issued.get(name) == Some(&member.address)
+            && self.papers(name).is_ok_and(|papers| papers.certificate.trim() == certificate.trim())
     }
 
     /// Makes what is missing: the authority the first time, and a certificate for each member that
@@ -109,6 +136,17 @@ impl Keys {
             let (name, address) = (member.node.as_str(), member.address.to_string());
             if ledger.issued.get(name) == Some(&member.address) && self.papers(name).is_ok() {
                 continue;
+            }
+            let was = ledger.issued.get(name).copied().filter(|ip| *ip != member.address);
+            let moved = ledger.moved.entry(name.to_owned()).or_default();
+            moved.retain(|ip| *ip != member.address);
+            moved.extend(was);
+            ledger.moved.retain(|_, all| !all.is_empty());
+            ledger.gone.remove(name);
+            if let Some(serial) = self.serial(name).await? {
+                ledger.replaced.entry(name.to_owned()).or_default().push(serial);
+                // Written first: afterwards nobody could tell the number any more.
+                self.write(&ledger)?;
             }
             if self.authority().is_none() {
                 self.haldir(&["peer", "init-tls", "--out-dir", text, "--node", &format!("{name}={address}")])
@@ -137,28 +175,52 @@ impl Keys {
         })
     }
 
-    /// The serial number of a certificate made here. Haldir reads it while revoking, so it is asked
-    /// to revoke it in an empty configuration that is thrown away.
-    pub async fn serial(&self, node: &str) -> Option<String> {
+    /// The serial numbers of all certificates a node ever got, to refuse them, along with those of
+    /// everybody who left. `None` when no certificate of it is known here.
+    pub async fn serials(&self, node: &str) -> Result<Option<Vec<String>>, String> {
+        let mut ledger = self.ledger();
+        let now = self.serial(node).await?;
+        if now.is_none() && !ledger.gone.contains_key(node) {
+            return Ok(None);
+        }
+        let before = ledger.replaced.remove(node).unwrap_or_default();
+        Ok(Some(now.into_iter().chain(before).chain(ledger.retired).collect()))
+    }
+
+    /// The serial number of a certificate made here, if there is one. Haldir reads it while revoking,
+    /// so it is asked to revoke it in an empty configuration that is thrown away. Several nodes are
+    /// asked about at once, so that has a name of its own.
+    async fn serial(&self, node: &str) -> Result<Option<String>, String> {
         let certificate = self.dir().join(format!("{node}.crt"));
-        let scratch = self.dir().join(format!(".serial-{node}.toml"));
-        config::replace(&scratch, "").ok()?;
-        let args =
-            ["peer", "revoke", "--json", "--cert", certificate.to_str()?, "--config", scratch.to_str()?];
-        let said = self.haldir(&args).await;
+        if !certificate.is_file() {
+            return Ok(None);
+        }
+        let own = random_hex().map_err(|_| "this computer cannot make random numbers")?;
+        let scratch = self.dir().join(format!(".serial-{own}.toml"));
+        let unknown = |why: &str| format!("cannot read the number of {}: {why}", certificate.display());
+        config::replace(&scratch, "").map_err(|err| unknown(&err.to_string()))?;
+        let (file, empty) = (certificate.to_string_lossy(), scratch.to_string_lossy());
+        let said = self.haldir(&["peer", "revoke", "--json", "--cert", &file, "--config", &empty]).await;
         let _ = fs::remove_file(&scratch);
-        let said: serde_json::Value = serde_json::from_str(&said.ok()?).ok()?;
-        said["added_serials"][0].as_str().map(str::to_owned)
+        let said = said.map_err(|why| unknown(&why))?;
+        let said: serde_json::Value = serde_json::from_str(&said).unwrap_or_default();
+        let serial = said["added_serials"][0].as_str().map(str::to_owned);
+        serial.map(Some).ok_or_else(|| unknown("haldir did not say it"))
     }
 
     /// After a node is out, its certificate must not be handed out again, nor accepted.
     pub async fn retire(&self, node: &str) -> Result<(), String> {
         let mut ledger = self.ledger();
-        if ledger.issued.remove(node).is_none() {
-            return Ok(());
+        let Some(address) = ledger.issued.remove(node) else { return Ok(()) };
+        let mut places = ledger.moved.remove(node).unwrap_or_default();
+        places.push(address);
+        ledger.gone.insert(node.to_owned(), places);
+        let serials = self.serial(node).await?.into_iter();
+        for serial in serials.chain(ledger.replaced.remove(node).unwrap_or_default()) {
+            if !ledger.retired.contains(&serial) {
+                ledger.retired.push(serial);
+            }
         }
-        let serial = self.serial(node).await;
-        ledger.retired.extend(serial.into_iter().filter(|s| !ledger.retired.contains(s)).collect::<Vec<_>>());
         self.write(&ledger)?;
         for end in ["crt", "key"] {
             let _ = fs::remove_file(self.dir().join(format!("{node}.{end}")));

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -320,6 +321,32 @@ async fn setup_refuses_bad_hosts_and_never_touches_a_file_it_cannot_read() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], json!(config::load(&toml).unwrap_err()));
     assert_eq!(std::fs::read_to_string(&toml).unwrap(), "[[nodes]\n");
+    // The page must not take it for an empty list.
+    let (_, setup) = get(&router, "/api/setup/hosts", &cookie).await;
+    assert_eq!((&setup["problem"], &setup["nodes"]), (&body["error"], &json!([])));
+    std::fs::write(&toml, "[[nodes]]\nhost = \"aurora\"\n").unwrap();
+    let (_, setup) = get(&router, "/api/setup/hosts", &cookie).await;
+    assert_eq!((&setup["problem"], &setup["nodes"][0]["host"]), (&Value::Null, &json!("aurora")));
+}
+
+/// Without it a page could not tell a fleet where nothing happens from a program that hangs.
+#[tokio::test]
+async fn a_quiet_stream_still_gives_signs_of_life() {
+    let app = app();
+    let (router, cookie) = (router(app.clone()), cookie(&app));
+    let (cookie, token) = cookie.split_once('|').unwrap();
+    let request = Request::get("/api/stream").header("host", HOST).header("cookie", cookie);
+    let request = request.header("x-haldir-token", token).body(Body::empty()).unwrap();
+    let mut body = router.oneshot(request).await.unwrap().into_body();
+    let mut next = async || {
+        let frame = tokio::time::timeout(Duration::from_secs(8), body.frame()).await.expect("silence");
+        String::from_utf8(frame.unwrap().unwrap().into_data().unwrap().to_vec()).unwrap()
+    };
+    assert!(next().await.starts_with("event: snapshot\n"));
+    assert!(next().await.starts_with("event: beat\n"));
+    app.fleet.update_node("delta", |n| n.crashes = 1);
+    app.fleet.publish_nodes();
+    assert!(next().await.starts_with("event: nodes\n"));
 }
 
 #[tokio::test]

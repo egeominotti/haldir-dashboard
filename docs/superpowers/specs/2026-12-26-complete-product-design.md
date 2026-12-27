@@ -65,6 +65,24 @@ Haldir is now at 0.3.8. The dashboard supports every 0.3 release from 0.3.6 on, 
   another is waited for, up to three minutes. An order whose arrival nobody saw is never told as undone.
 - **A refusal and a lost connection** are told apart by the exit number of `ssh`, never by words, which differ from server
   to server. An action that waits does not repeat a refused login: many in a row get this computer blocked.
+- **What a node does, not what its file says.** Haldir reads its file when it starts, and part of it again when it is told to.
+  The state on the page changes only with another run of Haldir or another count of reloads; a file that says something else
+  is pointed out as not read yet. Which run it is gets read before the file, so that a restart in between is noticed the next
+  time. Where Haldir cannot tell, the file is believed.
+- **The log is followed by file, not by name.** The script on the node keeps the file open, so what was written before a
+  rotation is still read after it. A log that was copied and emptied, compressed at once, or that a power cut filled with
+  zeros is recognized. What cannot be read is told as a gap, with the time it began; the database fills in what it knows, and
+  when the log tells the same later, it takes that place. Of a day with more than 35,000 events the database tells the newest.
+- **A node with a wrong clock** is measured by its own clock: its last hour, its usual hour and the news about it.
+- **One order at a time on a node.** The lock next to `haldir.toml` is a link to the number of the process that holds it, as in
+  0.1.0. One left by a crash or from before the last start of the server is taken over. An order that arrives after the node
+  has said that it knows nothing of it does nothing.
+- **A member of the mesh that moves** gets a certificate for its new address. The others look for it there and forget the old
+  address, and when it leaves every certificate it ever had is refused.
+- **The page and the program behind it.** The stream carries a sign of life every 5 seconds: after 15 without one the page says
+  that it lost the program. After a restart the person signs in again in any tab, and what they had typed is still there. An
+  answer that never came is told as not known, never as a failure. Actions on different nodes run side by side.
+- **Comments in `dashboard.toml`** outlive every change made from the page. A file with a mistake is shown, never taken for empty.
 - **Settings the dashboard does not know** stay in the file untouched, and the form says how many there are.
 - **Secrets** in the configuration are masked in the form. The file view shows the file as it is.
 
@@ -77,7 +95,7 @@ proxies, installing Haldir on a server that does not have it.
 
 Six audits, one per area, on five throwaway virtual machines (enforcing, observing, a normal user with `sudo`, two and
 three nodes in a mesh), with real Haldir, a real mesh and invented attackers. Every defect found is reproduced, fixed, and tried
-again on the same machines. The tests run against real Haldir 0.3.6 and 0.3.8.
+again on the same machines. Independent reviews then read the whole, and their findings went the same way. The tests run against real Haldir 0.3.6 and 0.3.8.
 
 A Linux machine was really put to sleep (S3), with attacks, a stopped Haldir and changes in the middle. The service at login
 and the notifications were tried on a clean macOS 26. Every action was also run

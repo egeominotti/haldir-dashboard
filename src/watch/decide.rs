@@ -46,6 +46,8 @@ impl Default for Limits {
 #[derive(Debug, Clone, Default)]
 pub struct Seen {
     pub node: String,
+    /// It is this computer, which answers itself without a network.
+    pub local: bool,
     /// `None` while it answers.
     pub problem: Option<Problem>,
     /// What the watcher says about the problem.
@@ -191,7 +193,8 @@ impl Decider {
         if self.offline.is_some() {
             return;
         }
-        let open = || self.nodes.iter().filter(|(_, t)| t.told.is_none());
+        let far = |name: &String| !seen.iter().any(|s| s.local && s.node == *name);
+        let open = || self.nodes.iter().filter(|(name, t)| t.told.is_none() && far(name));
         let since: Vec<u64> = open()
             .filter(|(_, t)| t.problem == Some(Problem::Unreachable))
             .filter_map(|(_, t)| t.bad_since)
@@ -213,7 +216,8 @@ impl Decider {
                 track.told = Some(Problem::Unreachable);
             }
         }
-        out.push(Alert::AllLost { nodes: nodes.clone(), others: seen.len() - nodes.len(), since: first });
+        let others = seen.iter().filter(|s| !s.local).count().saturating_sub(nodes.len());
+        out.push(Alert::AllLost { nodes: nodes.clone(), others, since: first });
         self.offline = Some(Offline { since: first, nodes, over_since: None });
     }
 

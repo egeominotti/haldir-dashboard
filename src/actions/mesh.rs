@@ -66,6 +66,10 @@ fn texts(values: &Values, name: &str) -> Vec<String> {
     list.filter_map(Json::as_str).map(str::to_owned).collect()
 }
 
+fn leads_to(url: &str, addresses: &[IpAddr]) -> bool {
+    crate::source::peers::host(url).parse().is_ok_and(|ip| addresses.contains(&ip))
+}
+
 fn is_member(values: &Values) -> bool {
     values.contains_key("http.peer_listen_addr") || !texts(values, "enforce.peer_urls").is_empty()
 }
@@ -92,22 +96,38 @@ impl Step {
         let mut nets = texts(&values, "http.peer_allowed_cidrs");
         let mut met = Vec::new();
         for other in members.iter().filter(|m| m.node != me.node) {
+            let mut old = keys.addresses(other.node.as_str());
+            old.retain(|ip| members.iter().all(|m| m.address != *ip));
+            let knew = urls.len();
+            // Where it calls from may still be the old one, and its certificate decides anyway.
+            urls.retain(|url| !leads_to(url, &old));
+            let moved = urls.len() < knew;
+            if moved {
+                self.says(format!("From now on it looks for {} at {}.", other.node.as_str(), other.address));
+            }
             if !urls.contains(&url(other.address, port)) {
-                // Its address may have changed, but only the person can say what the old one was.
                 urls.push(url(other.address, port));
-                met.push(other.node.as_str());
+                if !moved {
+                    met.push(other.node.as_str());
+                }
             }
             if !nets.contains(&net(other.address)) {
                 nets.push(net(other.address));
             }
         }
-        if is_member(&values) {
-            let path = values.get("http.peer_tls_client_ca_path").and_then(Json::as_str).unwrap_or_default();
-            let authority = self.source.read_file(path).await.map_err(sentence)?;
+        let enters = !is_member(&values);
+        let mut renews = false;
+        if !enters {
+            let file = |name: &str| values.get(name).and_then(Json::as_str).unwrap_or_default();
+            let authority = self.source.read_file(file("http.peer_tls_client_ca_path")).await;
+            let authority = authority.map_err(sentence)?;
             if keys.authority().is_none_or(|ours| ours.trim() != authority.trim()) {
                 return Err("It is in a mesh that was not made from this computer. Take it out first.".into());
             }
-        } else {
+            let certificate = self.source.read_file(file("http.peer_tls_cert_path")).await;
+            renews = !keys.is_current(me, &certificate.map_err(sentence)?);
+        }
+        if enters || renews {
             let (config, data) = self.source.places(&settings.text)?;
             let id = crate::session::random_hex().map_err(|_| "This computer cannot make random numbers.")?;
             let dir = format!("{}/peer-pki/{}", parent(&config), id.get(..8).unwrap_or_default());
@@ -121,10 +141,18 @@ impl Step {
             ] {
                 changes.insert(name.into(), json!(format!("{dir}/{file}")));
             }
+            self.join = Some(Join { dir, shared: format!("{data}/haldir-peer.key") });
+        }
+        if renews {
+            self.says(format!(
+                "It gets a new certificate, made on this computer for {}: the others refuse one for another address.",
+                me.address
+            ));
+        }
+        if enters {
             let any = if me.address.is_ipv4() { "0.0.0.0".to_owned() } else { "[::]".to_owned() };
             changes.insert("http.peer_listen_addr".into(), json!(format!("{any}:{port}")));
             changes.insert("enforce.peer_secret_env".into(), json!("HALDIR_PEER_SECRET"));
-            self.join = Some(Join { dir, shared: format!("{data}/haldir-peer.key") });
             self.says("It gets a certificate of its own, made on this computer. The authority that signs it stays here.");
             self.warns(format!(
                 "The others must reach {} on TCP port {port}. If a firewall is in front of it, open that port to them only.",
@@ -156,16 +184,22 @@ impl Step {
         settings: &Settings,
         node: &PeerHost,
         address: &PeerHost,
-        serial: Option<&str>,
+        keys: Option<&Keys>,
     ) -> Result<(), Problem> {
         let values = form::values(&settings.text)?;
         if !is_member(&values) {
             return Err("It is not in a mesh.".into());
         }
-        let left: Vec<String> = texts(&values, "enforce.peer_urls")
-            .into_iter()
-            .filter(|url| crate::source::peers::host(url) != address.0)
-            .collect();
+        let (mut serials, mut old) = (None, Vec::from_iter(address.0.parse::<IpAddr>().ok()));
+        if let Some(keys) = keys {
+            let name = keys.name(&node.0, &address.0);
+            serials = keys.serials(&name).await.map_err(sentence)?;
+            old.extend(keys.addresses(&name));
+        }
+        let mut left = texts(&values, "enforce.peer_urls");
+        let mut nets = texts(&values, "http.peer_allowed_cidrs");
+        left.retain(|url| crate::source::peers::host(url) != address.0 && !leads_to(url, &old));
+        nets.retain(|allowed| !old.iter().any(|ip| *allowed == net(*ip)));
         let mut changes = Values::new();
         if node.0 == self.node || left.is_empty() {
             changes.extend(MESH.iter().map(|name| ((*name).to_owned(), Json::Null)));
@@ -180,20 +214,18 @@ impl Step {
                 return Err(format!("It is not linked with {}.", node.0));
             }
             changes.insert("enforce.peer_urls".into(), json!(left));
-            if let Ok(ip) = address.0.parse::<IpAddr>() {
-                let nets = texts(&values, "http.peer_allowed_cidrs");
-                let nets: Vec<String> = nets.into_iter().filter(|n| *n != net(ip)).collect();
-                // An empty list would let everybody in.
-                if !nets.is_empty() {
-                    changes.insert("http.peer_allowed_cidrs".into(), json!(nets));
-                }
+            // An empty list would let everybody in.
+            if !nets.is_empty() {
+                changes.insert("http.peer_allowed_cidrs".into(), json!(nets));
             }
             self.says(format!("It forgets {} and shares nothing with it any more.", node.0));
-            match serial {
-                Some(serial) => {
+            match serials {
+                Some(serials) => {
                     let mut revoked = texts(&values, REVOKED);
-                    if !revoked.iter().any(|s| s.eq_ignore_ascii_case(serial)) {
-                        revoked.push(serial.to_owned());
+                    for serial in serials {
+                        if !revoked.iter().any(|s| s.eq_ignore_ascii_case(&serial)) {
+                            revoked.push(serial);
+                        }
                     }
                     changes.insert(REVOKED.into(), json!(revoked));
                     self.says("The certificate of that node is refused from now on.");
@@ -221,6 +253,7 @@ mod tests {
             (net(v6), net("192.0.2.1".parse().unwrap())),
             ("2001:db8::1/128".into(), "192.0.2.1/32".into())
         );
+        assert!(leads_to(&url(v6, 9093), &[v6]) && !leads_to("https://b.example/", &[v6]));
         assert!(PeerHost::try_from("a b".to_owned()).is_err());
         assert_eq!(PeerHost::try_from("2001:DB8::1".to_owned()).unwrap().0, "2001:db8::1");
     }

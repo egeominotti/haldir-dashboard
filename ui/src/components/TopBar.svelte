@@ -22,7 +22,7 @@
     {/each}
   </nav>
   <div class="end">
-    <button aria-label="Search or run" onclick={() => (view.palette = true)}><span>Search or run </span><kbd>{command}</kbd></button>
+    <button aria-label="Search or run" onclick={() => (view.palette = true)}><span>Search or run</span><kbd>{command}</kbd></button>
     <button onclick={toggleTheme}>{theme.name === 'dark' ? 'Light' : 'Dark'}</button>
   </div>
 </header>
@@ -38,11 +38,13 @@
   .end { margin-left: auto; display: flex; }
   .end button { padding: 0 16px; border-left: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
   .end button:hover { color: var(--ink); background: var(--panel); }
+  .end span + kbd { margin-left: 1ch; }
   /* All the names fit from 900 pixels up. */
   @media (min-width: 900.02px) and (max-width: 1180px) {
     .brand { padding: 0 16px; }
     nav button { padding: 0 clamp(6px, (100vw - 780px) / 20, 14px); }
     .end span { display: none; }
+    .end span + kbd { margin: 0; }
   }
   @media (max-width: 900px) {
     header { flex-wrap: wrap; }

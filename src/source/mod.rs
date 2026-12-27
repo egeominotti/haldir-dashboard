@@ -21,6 +21,7 @@ pub mod remote;
 pub mod run_dir;
 mod shell;
 pub mod ssh;
+mod taken;
 pub mod text;
 pub mod trouble;
 pub mod version;
@@ -33,12 +34,16 @@ use std::sync::Arc;
 use remote::Remote;
 use serde::Deserialize;
 
+/// Rows of its database that are enough for a day of most nodes.
+pub const ROWS: u32 = 5_000;
+
 /// A question a node answers with a Haldir command. None of them changes anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadCommand {
-    /// The last hours, from its database.
+    /// The last hours, from its database. Of more than so many rows it leaves out the oldest.
     Report {
         hours: u32,
+        rows: u32,
     },
     /// The same, only for what happened inside the server. It looks further back, because many
     /// visitors can come in the meantime.

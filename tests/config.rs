@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use haldir_dashboard::config::{self, Host, NodeConfig, RemotePath, UserName};
+use haldir_dashboard::config::{self, Host, NodeConfig, RemotePath, UnitName, UserName};
 use haldir_dashboard::setup;
 use tempfile::TempDir;
 
@@ -137,6 +137,36 @@ fn a_node_can_leave_or_move() {
     assert!(config::remove(&path, &host("borea")).unwrap().nodes.is_empty());
     config::add(&path, &[host("delta")]).unwrap();
     assert_eq!(config::load(&path).unwrap().nodes.len(), 1);
+}
+
+/// What a person wrote around the settings is theirs.
+#[test]
+fn comments_and_line_ends_outlive_every_change() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("dashboard.toml");
+    let before = "# Our fleet\n# Ask Anna first\n\n# the web server\n[[nodes]]\nhost = \"aurora\"\nservice = \"haldir\" # \
+                  not the usual one\n\n# the database\n[[nodes]]\nhost = \"borea\"\n\n# at night too\n[alerts]\n# on \
+                  this Mac\ndesktop = true # and nowhere else\n";
+    for ends in ["\n", "\r\n"] {
+        let on_disk = |text: &str| text.replace('\n', ends);
+        fs::write(&path, on_disk(before)).unwrap();
+        let mut node = NodeConfig::new(host("aurora"));
+        node.service = Some(UnitName::parse("other").unwrap());
+        config::update(&path, &node).unwrap();
+        config::set_alerts(&path, None, false, None).unwrap();
+        let changed = before.replace("\"haldir\"", "\"other\"").replace("= true", "= false");
+        assert_eq!(fs::read_to_string(&path).unwrap(), on_disk(&changed));
+        config::remove(&path, &host("aurora")).unwrap();
+        let (_, rest) = changed.split_once("# the database").unwrap();
+        let left = format!("# Our fleet\n# Ask Anna first\n\n# the database{rest}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), on_disk(&left));
+        config::add(&path, &[host("cirrus")]).unwrap();
+        let more = format!("{left}\n[[nodes]]\nhost = \"cirrus\"\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), on_disk(&more));
+    }
+    fs::write(&path, "# Our fleet\n[[nodes]]\nhost = \"aurora\"\n").unwrap();
+    config::remove(&path, &host("aurora")).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# Our fleet\n\n");
 }
 
 #[test]

@@ -11,6 +11,8 @@ use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpStream, UnixStream};
 
+use super::taken::Reloads;
+
 const LIMIT: Duration = Duration::from_secs(8);
 pub const BANS: &str = "/_haldir/admin/bans";
 /// Many bans take several megabytes, and a connection can be slow.
@@ -59,6 +61,15 @@ impl Admin {
             self.open = None;
         }
         result
+    }
+
+    pub(super) async fn reloads(&mut self) -> Reloads {
+        match self.get("/metrics").await {
+            // Counted from the first one on.
+            Ok(text) => Reloads::Count(crate::parse::metrics(&text).reloads.unwrap_or(0)),
+            Err(AdminError::Refused(_)) => Reloads::Hidden,
+            Err(AdminError::Closed | AdminError::Silent) => Reloads::Unknown,
+        }
     }
 
     async fn ask(&mut self, path: &str) -> Result<String, AdminError> {

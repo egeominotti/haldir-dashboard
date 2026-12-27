@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
 use super::ReadCommand;
-use super::admin::Endpoint;
+use super::admin::{Admin, Endpoint};
 use super::discover::{Installation, discover};
 use super::failure::Failure;
 use super::follow::{BUDGET, Step, Tail};
@@ -21,9 +21,10 @@ use super::probe::{Facts, facts};
 use super::remote::{Ready, Remote};
 use super::shell::Shell;
 use super::ssh::{Connection, Ssh};
+use super::taken::{Reloads, Taken};
 use crate::config::NodeConfig;
 use crate::model::{Link, now_ms};
-use crate::state::Fleet;
+use crate::state::{Fleet, by_its_clock};
 
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LAST_PAUSE: Duration = Duration::from_secs(60);
@@ -49,6 +50,10 @@ pub struct Watcher {
     pub ssh: Arc<Ssh>,
     pub mesh: Arc<Mesh>,
     pub restarts: Mutex<Restarts>,
+    /// Until when the database of the node was asked, in milliseconds here.
+    pub recalled: AtomicU64,
+    /// What Haldir there works with, kept from one connection to the next.
+    pub taken: Mutex<Option<Taken>>,
 }
 
 /// How often Haldir was started again by itself, from a counter that is read about once a minute.
@@ -84,6 +89,8 @@ impl Restarts {
 pub(super) struct Signs {
     pub caught_up: AtomicBool,
     pub answering: AtomicBool,
+    /// Its service is active, as far as was seen since it last answered.
+    pub running: AtomicBool,
     /// How often the kernel saw something, as far as Haldir counted. What it saw is in the database.
     /// `u64::MAX` before the first look.
     pub trips: AtomicU64,
@@ -93,7 +100,8 @@ pub(super) struct Signs {
 impl Default for Signs {
     fn default() -> Self {
         let no = || AtomicBool::new(false);
-        Self { caught_up: no(), answering: no(), trips: AtomicU64::new(u64::MAX), trip: Notify::new() }
+        let (trips, trip) = (AtomicU64::new(u64::MAX), Notify::new());
+        Self { caught_up: no(), answering: no(), running: no(), trips, trip }
     }
 }
 
@@ -160,7 +168,7 @@ impl Watcher {
         let node = &self.remote.node;
         let at = discover(&shell, node).await?;
         let first = facts(&shell, &at, node).await?;
-        self.show_facts(&first);
+        let first = self.show_facts(first, Reloads::Unknown, signs);
         let ready = |endpoint| Ok(Ready { shell: shell.clone(), at: at.clone(), endpoint });
         self.remote.set(ready(None));
         let (endpoint, said) = match connection {
@@ -170,8 +178,8 @@ impl Watcher {
         self.remote.set(ready(Some(endpoint.clone())));
         tokio::select! {
             result = self.follow(&shell, &at, first.audit.as_deref(), tail, signs) => result,
-            result = self.poll(&shell, endpoint, said, signs) => result,
-            result = self.refresh(&shell, &at, &first) => result,
+            result = self.poll(&shell, endpoint.clone(), said, signs) => result,
+            result = self.refresh(&shell, &at, endpoint, &first, signs) => result,
             result = self.recall(signs) => result,
             failure = sleeping() => Err(failure),
         }
@@ -196,6 +204,21 @@ impl Watcher {
             });
             return std::future::pending().await;
         };
+        loop {
+            self.read_log(shell, at, log, tail, signs).await?;
+        }
+    }
+
+    /// Ends well only when it has to be run again at once.
+    async fn read_log(
+        &self,
+        shell: &Shell,
+        at: &Installation,
+        log: &str,
+        tail: &mut Tail,
+        signs: &Signs,
+    ) -> Result<(), Failure> {
+        let id = self.remote.id();
         let stopped = || Failure::passing(format!("Reading the events of `{id}` stopped. Trying again."));
         let mut child = shell.spawn(&at.run_as).map_err(|_| stopped())?;
         let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
@@ -212,6 +235,9 @@ impl Watcher {
                 read = stdout.read(&mut buffer) => {
                     let bytes = read.ok().and_then(|n| buffer.get(..n)).filter(|b| !b.is_empty());
                     for step in tail.feed(bytes.ok_or_else(stopped)?) {
+                        if step == Step::Again {
+                            return Ok(());
+                        }
                         self.deliver(step, signs);
                     }
                 }
@@ -224,10 +250,12 @@ impl Watcher {
         let id = self.remote.id();
         match step {
             Step::Live(events) => self.fleet.push_events(events),
+            Step::Again => {}
             Step::Unreadable => {
                 self.fleet.update_node(id, |n| {
                     n.live_events = false;
                     n.log_refused = true;
+                    n.blind_since.get_or_insert(now_ms());
                 });
                 signs.caught_up.store(true, Relaxed);
                 self.look_alive(signs, None);
@@ -237,12 +265,16 @@ impl Watcher {
                 self.fleet.update_node(id, |n| {
                     n.live_events = true;
                     n.log_refused = false;
+                    n.blind_since = None;
                     // The fleet may have moved it, to make room for newer events.
                     start = Some(beginning(from.or(n.history_from), now_ms(), n.clock_ahead));
                     n.history_from = start;
                 });
-                if !events.is_empty() {
-                    self.fleet.load_history(id, start, events);
+                match from {
+                    _ if events.is_empty() => {}
+                    // The known past starts anew: some of it may have been here before.
+                    Some(_) => self.fleet.read_again(id, start.unwrap_or(0), events),
+                    None => self.fleet.load_history(id, start, events),
                 }
                 signs.caught_up.store(true, Relaxed);
                 self.look_alive(signs, None);
@@ -261,28 +293,43 @@ impl Watcher {
         }
     }
 
-    fn show_facts(&self, facts: &Facts) {
+    /// Returns them as they are for the Haldir that runs.
+    fn show_facts(&self, read: Facts, reloads: Reloads, signs: &Signs) -> Facts {
+        let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        let facts = Taken::settle(&mut taken, read, reloads);
+        drop(taken);
+        signs.running.store(facts.service_since.is_some(), Relaxed);
         let mut restarts = self.restarts.lock().unwrap_or_else(PoisonError::into_inner);
         let crashes = restarts.in_an_hour(now_ms(), facts.restarts);
         drop(restarts);
         self.fleet.update_node(self.remote.id(), |n| {
             n.version.clone_from(&facts.version);
             n.supported = facts.supported;
-            n.mode = Some(facts.mode.clone());
-            n.shadow = Some(facts.shadow);
+            n.mode.clone_from(&facts.mode);
+            n.shadow = facts.shadow;
             n.allowlist.clone_from(&facts.allowlist);
             n.service_since = facts.service_since;
             n.dead_letters = facts.dead_letters;
             n.clock_ahead = facts.clock_ahead;
             n.broken.clone_from(&facts.broken);
+            n.unread = facts.unread;
             n.disk = facts.disk;
             n.crashes = crashes;
         });
+        facts
     }
 
     /// Facts about once a minute, and who the peers are.
-    async fn refresh(&self, shell: &Shell, at: &Installation, first: &Facts) -> Forever {
+    async fn refresh(
+        &self,
+        shell: &Shell,
+        at: &Installation,
+        endpoint: Endpoint,
+        first: &Facts,
+        signs: &Signs,
+    ) -> Forever {
         let id = self.remote.id();
+        let mut admin = Admin::new(endpoint);
         let mut now = first.clone();
         let mut known = HashMap::new();
         let mut missed = 0;
@@ -299,12 +346,17 @@ impl Watcher {
             for _ in 0..FACTS_EVERY {
                 let peers = self.mesh.names(&now.peer_urls, &known);
                 self.fleet.update_node(id, |n| n.peers = peers);
+                // The first ones were read before Haldir could be asked if it works with them.
+                if round == 0 {
+                    break;
+                }
                 tokio::select! {
                     () = sleep(NAMES_EVERY) => {}
                     () = self.remote.changed.notified() => break,
                 }
             }
             // The rest goes on without these, so a mode that is no longer true could stay for ever.
+            let reloads = admin.reloads().await;
             let facts = match facts(shell, at, &self.remote.node).await {
                 Ok(facts) => facts,
                 Err(failure) if missed + 1 >= FACTS_MISSED => return Err(failure),
@@ -314,23 +366,20 @@ impl Watcher {
                 }
             };
             missed = 0;
-            {
-                if facts.admin != first.admin || facts.audit != first.audit {
-                    let text = format!("Haldir on `{id}` changed its configuration. Connecting again.");
-                    return Err(Failure::passing(text));
-                }
-                self.show_facts(&facts);
-                now = facts;
+            now = self.show_facts(facts, reloads, signs);
+            if now.admin != first.admin || now.audit != first.audit {
+                let text = format!("Haldir on `{id}` changed its configuration. Connecting again.");
+                return Err(Failure::passing(text));
             }
         }
         std::future::pending().await
     }
 }
 
-/// Where the known past of a node begins. Its events have the time of its own clock, so with one
-/// that is behind the past cannot begin later than its present.
+/// Where the known past of a node begins: not later than its present. Its events have the time of
+/// its own clock.
 fn beginning(known: Option<u64>, here: u64, ahead: Option<i64>) -> u64 {
-    let there = here.saturating_add_signed(ahead.unwrap_or(0).min(0).saturating_mul(1000));
+    let there = by_its_clock(here, ahead);
     known.unwrap_or(there).min(there)
 }
 
@@ -387,7 +436,9 @@ mod tests {
         assert_eq!(beginning(None, HERE, Some(-3600)), HERE - 3_600_000, "an empty log, a clock behind");
         assert_eq!(beginning(Some(HERE), HERE, Some(-3600)), HERE - 3_600_000);
         assert_eq!(beginning(Some(5), HERE, Some(-3600)), 5);
-        assert_eq!(beginning(None, HERE, Some(3600)), HERE);
+        assert_eq!(beginning(Some(u64::MAX), HERE, Some(-3600)), HERE - 3_600_000, "it starts now");
+        assert_eq!(beginning(None, HERE, Some(3600)), HERE + 3_600_000);
+        assert_eq!(beginning(Some(HERE + 5), HERE, Some(3600)), HERE + 5, "not known longer than that");
     }
 
     #[test]

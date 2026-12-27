@@ -9,8 +9,9 @@ use tokio::time::{Instant, sleep};
 use super::act::complaint;
 use super::apply::Apply;
 use super::remote::{Ready, Remote};
-use super::shell::{LIMITED, RunAs, quote};
-use super::trouble::{LOOK, Trouble};
+use super::shell::{LIMITED, quote};
+use super::trouble::{AWAY, LOOK, Trouble};
+use crate::model::now_ms;
 use crate::session::random_hex;
 
 pub(super) const CHANGED: i32 = 3;
@@ -25,6 +26,8 @@ const SHORT_PATIENCE: u32 = 10;
 const DEADLINE: u32 = 20;
 /// Older copies of the configuration are deleted: they can hold old secrets.
 const BACKUPS: u32 = 20;
+
+const GOES_ON: &str = "The node finishes by itself: if Haldir does not run with the change, it goes back";
 
 /// How a job ended on the node.
 #[derive(Debug)]
@@ -61,6 +64,7 @@ impl Remote {
         };
         let untouched = |why: &str| Report { end: End::Untouched(why.into()), backup: None };
         let mut started = false;
+        let sent = now_ms();
         match self.manage(&launch(ready, work, &id), Duration::from_secs(60)).await {
             Ok(ran) => match ran.code {
                 0 => started = true,
@@ -82,22 +86,28 @@ impl Remote {
             Err(why) => return Err(why),
         }
         let end = Instant::now() + limit;
-        let mut missing = 0;
+        let mut unclear: Option<Instant> = None;
         while Instant::now() < end {
             let said = match self.look(&ask(ready, &id)).await {
                 Ok(ran) if ran.ok() => ran.text,
                 // Another dashboard has its turn, so nobody knows yet.
                 Ok(ran) if ran.code == BUSY => continue,
-                Ok(ran) => return Err(ran.reason().into()),
-                Err(Trouble::Lost(why)) => {
-                    return Err(Trouble::Lost(format!(
-                        "{why}. The node finishes by itself: if Haldir does not run with the change, it goes back"
-                    )));
+                Err(Trouble::Lost(why)) => return Err(Trouble::Lost(format!("{why}. {GOES_ON}"))),
+                // The job goes on, whatever one question ran into.
+                other => {
+                    if unclear.get_or_insert_with(Instant::now).elapsed() > AWAY {
+                        let why = other.map_or_else(Trouble::text, |ran| ran.reason());
+                        let text = format!("the node does not say how the change ended: {why}. {GOES_ON}");
+                        return Err(Trouble::Lost(text));
+                    }
+                    sleep(LOOK).await;
+                    continue;
                 }
-                Err(why) => return Err(why),
             };
+            unclear = None;
             let mut parts = said.splitn(3, '\n');
             let state = parts.next().unwrap_or_default().trim();
+            let (state, running) = state.split_once(' ').unwrap_or((state, ""));
             let backup = parts.next().map(str::trim).filter(|b| !b.is_empty()).map(str::to_owned);
             let log = parts.next().unwrap_or_default();
             let why = || complaint(log).unwrap_or_else(|| "its log does not say why".into());
@@ -107,18 +117,11 @@ impl Remote {
                 "down" => End::Down(why()),
                 "changed" => End::Untouched("the configuration on the node changed in the meantime".into()),
                 "refused" => End::Untouched(why()),
-                "nothing" if started => {
+                "nothing" if started || is_newer(running, now_ms().saturating_sub(sent)) => {
                     let why = "the node forgot how the change ended, as after a restart of the server";
                     return Err(Trouble::Lost(why.into()));
                 }
-                "nothing" => {
-                    missing += 1;
-                    if missing > 1 {
-                        End::Untouched("the connection was lost before the node got the change".into())
-                    } else {
-                        continue;
-                    }
-                }
+                "nothing" => End::Untouched("the connection was lost before the node got the change".into()),
                 _ => {
                     sleep(LOOK).await;
                     continue;
@@ -130,14 +133,18 @@ impl Remote {
     }
 }
 
+/// Whether the server started after the change was sent, which erases what a job said.
+fn is_newer(running_secs: &str, sent_ms_ago: u64) -> bool {
+    running_secs.parse::<u64>().is_ok_and(|secs| secs * 1000 < sent_ms_ago)
+}
+
 /// `haldir` as the user that runs it, from the shell that manages it.
 fn as_service(ready: &Ready) -> String {
     let binary = quote(ready.at.binary.as_str());
-    match &ready.at.run_as {
-        RunAs::Runuser(user) | RunAs::Sudo(user) if ready.at.run_as != ready.at.manage_as => {
-            format!("runuser -u {} -- {binary}", user.as_str())
-        }
-        _ => binary,
+    if ready.at.run_as == ready.at.manage_as {
+        binary
+    } else {
+        format!("runuser -u {} -- {binary}", quote(ready.at.user()))
     }
 }
 
@@ -157,15 +164,28 @@ fn place(id: &str) -> String {
 }
 
 /// Finds the file and waits its turn: another dashboard may be changing it. The lock is a link to
-/// the number of the process that holds it, so one left behind by a crash is recognised.
+/// the number of the process that holds it, so one left behind by a crash is recognised. After a
+/// restart of the server that number can belong to anybody, but who holds it is always a shell. Its
+/// date would not tell: a clock can jump. The same form as in 0.1.0, which may be in use on another
+/// computer.
 fn turn(ready: &Ready, patience: u32) -> String {
     format!(
         "f=$(readlink -f {config}) && [ -f \"$f\" ] || exit 4\n\
          l=\"$f.haldir-dashboard\"\n\
-         n=0\n\
+         held() {{\n\
+           kill -0 \"$1\" 2>/dev/null || [ -d \"/proc/$1\" ] || return 1\n\
+           case $(cat \"/proc/$1/comm\" 2>/dev/null) in ''|sh) ;; *) return 1;; esac\n\
+         }}\n\
+         closed() {{ echo \"nothing can be written next to $f\" >&2; exit 4; }}\n\
+         n=0 free=0\n\
          until ln -s $$ \"$l\" 2>/dev/null; do\n\
            p=$(readlink \"$l\") || p=\n\
-           if [ -n \"$p\" ] && ! kill -0 \"$p\" 2>/dev/null; then rm -f \"$l\"; continue; fi\n\
+           if [ -z \"$p\" ]; then\n\
+             free=$((free + 1)); [ $free -lt 4 ] || closed\n\
+           elif ! held \"$p\"; then\n\
+             [ \"$(readlink \"$l\")\" != \"$p\" ] || rm -f \"$l\" 2>/dev/null || closed\n\
+             continue\n\
+           fi\n\
            n=$((n + 1)); [ $n -lt {patience} ] || exit {BUSY}\n\
            sleep 1\n\
          done\n",
@@ -175,7 +195,8 @@ fn turn(ready: &Ready, patience: u32) -> String {
 
 /// Prepares everything, starts the job and hands the lock over to it. The job is a file: systemd
 /// reads the `$` in a command line in its own way. From its first line on the node can say that a
-/// change is on its way, also while it waits for its turn.
+/// change is on its way, also while it waits for its turn. One that arrives after the node said
+/// `nothing` does nothing.
 fn launch(ready: &Ready, work: &Work<'_>, id: &str) -> String {
     let (prepare, body) = match work {
         Work::Configure { old, new, how } => (copies(ready, old, new), configure(ready, *how)),
@@ -186,16 +207,20 @@ fn launch(ready: &Ready, work: &Work<'_>, id: &str) -> String {
     format!(
         "{place}find \"$d\" -type f -mmin +60 -exec rm -f {{}} + 2>/dev/null\n\
          start=$(date +%s)\n\
-         t= mine=\n\
+         t= mine= late=\n\
+         (set -C; echo \"waiting $$\" > \"$r\") 2>/dev/null || {{\n\
+           [ \"$(head -n 1 \"$r\" 2>/dev/null)\" != nothing ] || exit {BUSY}\n\
+           rm -f \"$r\"; echo \"nothing can be written in $d\" >&2; exit 4\n\
+         }}\n\
          trap 'if [ -z \"$mine\" ] || [ \"$(readlink \"$l\")\" = $$ ]; then\n\
-           rm -f \"$r\" \"$r.job\" \"$r.of\"\n\
+           [ -n \"$late\" ] || rm -f \"$r\" \"$r.job\" \"$r.of\"\n\
            [ -z \"$t\" ] || rm -f \"$t\"\n\
            [ -z \"$mine\" ] || rm -f \"$l\"\n\
          fi' EXIT\n\
          trap 'exit {BUSY}' HUP INT TERM PIPE\n\
-         echo \"waiting $$\" > \"$r\" || exit 4\n\
          {turn}\
          mine=1\n\
+         [ \"$(head -n 1 \"$r\")\" = \"waiting $$\" ] || {{ late=1; exit {BUSY}; }}\n\
          {prepare}\
          [ $(($(date +%s) - start)) -lt {DEADLINE} ] || exit {BUSY}\n\
          printf '%s\\n' \"$f\" \"$l\" \"$t\" \"$b\" > \"$r.of\" && printf %s {job} > \"$r.job\" || exit 4\n\
@@ -217,7 +242,8 @@ fn launch(ready: &Ready, work: &Work<'_>, id: &str) -> String {
     )
 }
 
-/// Asks how a job is doing, and waits a little for news.
+/// Asks how a job is doing, and waits a little for news. `nothing` is final, and comes with the
+/// seconds since the server started.
 fn ask(ready: &Ready, id: &str) -> String {
     format!(
         "{place}n=0\n\
@@ -226,15 +252,16 @@ fn ask(ready: &Ready, id: &str) -> String {
            case $s in\n\
              working) ;;\n\
              'waiting '*) kill -0 \"${{s#waiting }}\" 2>/dev/null || break;;\n\
-             '') break;;\n\
+             ''|nothing) break;;\n\
              *) cat \"$r\"; exit 0;;\n\
            esac\n\
            n=$((n + 1)); [ $n -lt 40 ] || {{ echo working; exit 0; }}\n\
            sleep 0.25\n\
          done\n\
-         {turn}rm -f \"$l\"\n\
+         {turn}trap 'rm -f \"$l\"' EXIT\n\
          case $(head -n 1 \"$r\" 2>/dev/null) in\n\
-           ''|waiting*) echo nothing;;\n\
+           ''|waiting*|nothing)\n\
+             echo nothing > \"$r\" && echo \"nothing $(cut -d. -f1 /proc/uptime 2>/dev/null)\";;\n\
            *) cat \"$r\";;\n\
          esac",
         place = place(id),
@@ -259,7 +286,7 @@ fn copies(ready: &Ready, old: &str, new: &str) -> String {
          cp -p \"$f\" \"$b\" && printf %s {old} | cmp -s - \"$b\" || {{ rm -f \"$b\"; exit 4; }}\n\
          n='[0-9][0-9][0-9][0-9]'\n\
          set -- \"$f\".$n$n-$n[0-9][0-9]*.bak\n\
-         while [ $# -gt {BACKUPS} ]; do rm -f \"$1\"; shift; done\n",
+         while [ $# -gt {BACKUPS} ]; do [ \"$1\" = \"$b\" ] || rm -f \"$1\"; shift; done\n",
         dir = quote(ready.at.dir.as_str()),
         haldir = as_service(ready),
     )
@@ -305,37 +332,28 @@ fn common(ready: &Ready) -> String {
 }
 
 fn configure(ready: &Ready, how: Apply) -> String {
-    let unit = quote(ready.at.unit.as_str());
+    // Asked before anything changes: a Haldir that nobody can signal never stopped running.
+    const KNOWN: &str = "if deaf; then w=$(one 2>&1) || { tell refused \"$w\"; exit; }; fi\n";
+    // Haldir says in its log whether it took the file.
+    const LISTEN: &str = "n=0\n\
+        while [ $n -lt 12 ]; do\n\
+          case $(heard) in\n\
+            *'reload rejected'*) return 1;;\n\
+            *'hot-reloaded haldir'*|*'hot-reloaded policy'*) return 0;;\n\
+          esac\n\
+          n=$((n + 1)); sleep 0.25\n\
+        done\n";
     let take = match how {
         Apply::Restart => "take() { begin; }\n".to_owned(),
-        Apply::Reload if !ready.at.service => {
-            format!("take() {{ h=$({{ {}; }} 2>&1); }}\nheard() {{ echo \"$h\"; }}\n", hang_up(ready))
-        }
-        // Haldir says in its log whether it took the file.
         Apply::Reload => format!(
-            "take() {{\n\
-               mark\n\
-               systemctl reload {unit} || return 1\n\
-               n=0\n\
-               while [ $n -lt 12 ]; do\n\
-                 case $(heard) in\n\
-                   *'reload rejected'*) return 1;;\n\
-                   *'hot-reloaded haldir'*|*'hot-reloaded policy'*) return 0;;\n\
-                 esac\n\
-                 n=$((n + 1)); sleep 0.25\n\
-               done\n\
-             }}\n"
+            "{}take() {{\nmark\nfails=$(wake 2>&1) || {{ fails=${{fails:-it gave no reason}}; return 1; }}\nfails=\n{}}}\n{KNOWN}",
+            wake(ready),
+            if ready.at.service { LISTEN } else { "" },
         ),
-    };
-    // Asked before anything changes: a Haldir that nobody can signal never stopped running.
-    let known = if ready.at.service {
-        String::new()
-    } else {
-        format!("{}w=$(one 2>&1) || {{ tell refused \"$w\"; exit; }}\n", one(ready))
     };
     // The way back is a rename: it works on a full disk too.
     format!(
-        "{take}{known}\
+        "fails=\n{take}\
          cmp -s \"$b\" \"$f\" || {{ tell changed ''; exit; }}\n\
          mv -f \"$t\" \"$f\" || {{ tell refused 'error: the file cannot be replaced'; exit; }}\n\
          t=\n\
@@ -343,6 +361,7 @@ fn configure(ready: &Ready, how: Apply) -> String {
          w=$(heard)\n\
          mv -f \"$b\" \"$f\"\n\
          b=\n\
+         [ -z \"$fails\" ] || {{ tell refused \"error: Haldir could not be told to read its file again: ${{fails#error: }}\"; exit; }}\n\
          if take; then tell back \"$w\"; else tell down \"$w\"; fi"
     )
 }
@@ -398,7 +417,7 @@ fn rollback(ready: &Ready) -> String {
 
 /// `haldir reload` signals the first Haldir it finds, which can be another one. This one is told
 /// by its configuration. Of `sudo haldir run` and what it started only the last is Haldir.
-pub(super) fn one(ready: &Ready) -> String {
+fn one(ready: &Ready) -> String {
     format!(
         "one() {{\n\
            set -- $(ps -axo pid=,ppid=,args= | H={} awk '\n\
@@ -412,8 +431,20 @@ pub(super) fn one(ready: &Ready) -> String {
     )
 }
 
-pub(super) fn hang_up(ready: &Ready) -> String {
-    format!("{}one=$(one) && kill -HUP \"$one\"", one(ready))
+/// `wake` makes Haldir read its file again. A service written by hand often says nothing about how
+/// (it is `deaf`), and without a service nobody does: then Haldir gets the signal itself.
+pub(super) fn wake(ready: &Ready) -> String {
+    let unit = quote(ready.at.unit.as_str());
+    let deaf = if ready.at.service {
+        format!("case $(systemctl show {unit} -p CanReload) in *=no*) ;; *) return 1;; esac")
+    } else {
+        ":".to_owned()
+    };
+    format!(
+        "{}deaf() {{ {deaf}; }}\n\
+         wake() {{ if deaf; then set -- \"$(one)\" && [ -n \"$1\" ] && kill -HUP \"$1\"; else systemctl reload {unit}; fi; }}\n",
+        one(ready)
+    )
 }
 
 #[cfg(test)]

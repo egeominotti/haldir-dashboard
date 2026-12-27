@@ -1,6 +1,6 @@
 /** One copy of the fleet, one time window, one selection. Every screen reads these. */
 import { canonical, isStep, read, write } from './address';
-import { ApiError, get, openSession, token } from './api';
+import { ApiError, get, isSession, openSession, token } from './api';
 import { merge } from './events';
 import { DAY, HOUR } from './format';
 import type { NodeView, Snapshot, ThreatEvent } from './types';
@@ -8,6 +8,8 @@ import type { NodeView, Snapshot, ThreatEvent } from './types';
 const KEEP = 500;
 /** A tab hidden for a moment is only being switched. */
 const AWAY = 10_000;
+/** The dashboard process says something every five seconds. */
+const SILENCE = 15_000;
 type Phase = 'opening' | 'locked' | 'ready';
 export type Screen = 'fleet' | 'threats' | 'trapped' | 'analysis' | 'bans' | 'canaries' | 'mesh' | 'config' | 'activity' | 'setup';
 export const SCREENS: { id: Screen; name: string }[] = [
@@ -33,7 +35,12 @@ class Fleet {
   epoch = $state(0);
   /** Grows when events arrive; charts refresh at their own pace. */
   arrivals = $state(0);
+  /** Grows with every new process, which numbers its events from the start. */
+  process = $state(0);
+  #pass = '';
   #skew = 0;
+  /** When the process last said something. */
+  #heard = 0;
   #source: EventSource | null = null;
   #listeners = new Set<(events: ThreatEvent[]) => void>();
 
@@ -51,20 +58,30 @@ class Fleet {
   }
 
   async open() {
-    setInterval(() => (this.now = Date.now() + this.#skew), 1000);
+    setInterval(() => {
+      this.now = Date.now() + this.#skew;
+      if (performance.now() - this.#heard > SILENCE) this.connected = false;
+    }, 1000);
+    // A browser opens six connections to one address for all its tabs. Those nobody looks at let go of
+    // theirs, and get everything again when they are back.
+    let leaving: ReturnType<typeof setTimeout> | undefined;
+    document.addEventListener('visibilitychange', () => {
+      clearTimeout(leaving);
+      if (document.hidden) leaving = setTimeout(() => (this.#source?.close(), (this.#source = null)), AWAY);
+      else if (!this.#source && this.phase === 'ready') this.#listen();
+    });
+    // Signed in again from another tab.
+    addEventListener('storage', (e) => void (isSession(e.key) && this.phase === 'locked' && this.enter()));
+    await this.enter();
+  }
+
+  /** With the code in the address, or as whoever signed in before. What is on screen stays. */
+  async enter() {
     try {
       // A link opened twice is refused, and the browser may be signed in all the same.
       const refused = await openSession().then(() => null, (err: unknown) => err);
       await get('/api/bans').catch((err: unknown) => Promise.reject(refused ?? err));
       this.#listen();
-      // A browser opens six connections to one address for all its tabs. Those nobody looks at let
-      // go of theirs, and get everything again when they are back.
-      let leaving: ReturnType<typeof setTimeout> | undefined;
-      document.addEventListener('visibilitychange', () => {
-        clearTimeout(leaving);
-        if (document.hidden) leaving = setTimeout(() => (this.#source?.close(), (this.#source = null)), AWAY);
-        else if (!this.#source && this.phase === 'ready') this.#listen();
-      });
     } catch (err) {
       this.problem = err instanceof Error ? err.message : String(err);
       this.phase = 'locked';
@@ -72,10 +89,16 @@ class Fleet {
   }
 
   #listen() {
-    const source = new EventSource(`/api/stream?token=${token()}`);
+    this.#source?.close();
+    const pass = token();
+    const source = new EventSource(`/api/stream?token=${pass}`);
     this.#source = source;
     const on = <T>(name: string, handle: (value: T) => void) =>
-      source.addEventListener(name, (e) => handle(JSON.parse((e as MessageEvent<string>).data) as T));
+      source.addEventListener(name, (e) => {
+        this.#heard = performance.now();
+        this.connected = true;
+        handle(JSON.parse((e as MessageEvent<string>).data) as T);
+      });
     on<Snapshot>('snapshot', (s) => {
       this.#skew = s.now - Date.now();
       this.now = s.now;
@@ -83,13 +106,19 @@ class Fleet {
       this.version = s.version;
       this.nodes = s.nodes;
       this.events = s.events;
+      if (pass !== this.#pass) {
+        this.#pass = pass;
+        this.process += 1;
+        view.event = null;
+      }
       this.epoch += 1;
-      this.connected = true;
       const busiest = s.nodes.toSorted((a, b) => Number(b.link === 'live') - Number(a.link === 'live') || b.hour.trapped + b.hour.dropped - a.hour.trapped - a.hour.dropped)[0];
       if (!this.node(view.node)) view.node = busiest?.id ?? null;
       this.phase = 'ready';
     });
     on<NodeView[]>('nodes', (nodes) => (this.nodes = nodes));
+    // Only to show that it is there, with its clock.
+    on<number>('beat', (now) => (this.#skew = now - Date.now()));
     // A burst can bring hundreds of messages: apply them once per frame.
     let queue: ThreatEvent[] = [];
     on<ThreatEvent[]>('events', (events) => {
@@ -107,14 +136,17 @@ class Fleet {
     source.onerror = () => {
       this.connected = false;
       // A restarted dashboard has a new session: retrying alone would never work.
-      get('/api/bans').catch((err: unknown) => {
-        if (err instanceof ApiError && err.status === 401) {
+      get('/api/bans').then(
+        // Another tab signed in meanwhile: this stream has the old pass, and the browser gave it up.
+        () => void (this.#source === source && source.readyState === EventSource.CLOSED && this.#listen()),
+        (err: unknown) => {
+          if (this.#source !== source || !(err instanceof ApiError) || err.status !== 401) return;
           source.close();
           this.#source = null;
           this.problem = err.message;
           this.phase = 'locked';
-        }
-      });
+        },
+      );
     };
   }
 }
@@ -159,7 +191,7 @@ class View {
   /** Follows the address bar, for example after the back button. */
   follow() {
     // A new link pasted in an old tab changes only this part, and the browser does not load the page.
-    if (location.hash.startsWith('#code=')) return location.reload();
+    if (location.hash.startsWith('#code=')) return void fleet.enter();
     const place = read(location.hash, PLACES);
     if (!place) return;
     if (place.actor !== this.actor) this.event = null;

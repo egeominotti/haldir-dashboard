@@ -3,7 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
@@ -20,6 +20,9 @@ use log::Log;
 const SHELLS: [&[&str]; 4] = [&["/bin/sh"], &["dash"], &["bash", "--posix"], &["busybox", "sh"]];
 
 struct Session {
+    shell: Vec<String>,
+    path: PathBuf,
+    budget: u64,
     child: Child,
     stdin: ChildStdin,
     bytes: Receiver<Vec<u8>>,
@@ -27,11 +30,16 @@ struct Session {
 
 impl Session {
     fn open(shell: &[&str], tail: &mut Tail, log: &Log, budget: u64) -> Self {
-        let mut command = Command::new(shell[0]);
+        let shell = shell.iter().map(|word| (*word).to_owned()).collect();
+        Self::start(shell, tail, log.path.clone(), budget)
+    }
+
+    fn start(shell: Vec<String>, tail: &mut Tail, path: PathBuf, budget: u64) -> Self {
+        let mut command = Command::new(&shell[0]);
         command.args(&shell[1..]).stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = command.spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(tail.begin(log.path.to_str().unwrap(), budget).as_bytes()).unwrap();
+        stdin.write_all(tail.begin(path.to_str().unwrap(), budget).as_bytes()).unwrap();
         let mut stdout = child.stdout.take().unwrap();
         let (send, bytes) = channel();
         std::thread::spawn(move || {
@@ -43,7 +51,7 @@ impl Session {
                 }
             }
         });
-        Self { child, stdin, bytes }
+        Self { shell, path, budget, child, stdin, bytes }
     }
 
     fn poke(&mut self) {
@@ -55,8 +63,16 @@ impl Session {
         let mut steps = Vec::new();
         let mut wait = Duration::from_secs(5);
         while let Ok(bytes) = self.bytes.recv_timeout(wait) {
-            steps.extend(tail.feed(&bytes));
             wait = Duration::from_millis(150);
+            for step in tail.feed(&bytes) {
+                if step == Step::Again {
+                    assert!(self.child.wait().unwrap().success());
+                    *self = Self::start(self.shell.clone(), tail, self.path.clone(), self.budget);
+                    wait = Duration::from_secs(5);
+                    break;
+                }
+                steps.push(step);
+            }
         }
         steps
     }
@@ -75,7 +91,7 @@ impl Session {
 fn numbers(steps: &[Step]) -> Vec<u32> {
     let events = steps.iter().flat_map(|s| match s {
         Step::CaughtUp { events, .. } | Step::Live(events) => events.as_slice(),
-        Step::Unreadable => &[],
+        Step::Unreadable | Step::Again => &[],
     });
     events.map(|e| e.offense.unwrap()).collect()
 }
@@ -83,7 +99,7 @@ fn numbers(steps: &[Step]) -> Vec<u32> {
 fn from(steps: &[Step]) -> Option<u64> {
     let mut found = steps.iter().filter_map(|s| match s {
         Step::CaughtUp { from, .. } => Some(*from),
-        Step::Live(_) | Step::Unreadable => None,
+        Step::Live(_) | Step::Unreadable | Step::Again => None,
     });
     let first = found.next().unwrap_or_else(|| panic!("never caught up"));
     assert_eq!(found.next(), None, "caught up once");
@@ -101,6 +117,10 @@ fn everywhere(test: impl Fn(&[&str], &Path)) {
             test(shell, TempDir::new().unwrap().path());
         }
     }
+}
+
+fn empty(log: &Log) {
+    File::options().write(true).open(&log.path).unwrap().set_len(0).unwrap();
 }
 
 fn range(from: u32, to: u32) -> Vec<u32> {
@@ -241,7 +261,7 @@ fn a_log_that_does_not_exist_yet_is_followed_once_it_does() {
         let mut session = Session::open(shell, &mut tail, &log, BUDGET);
         let steps = session.read(&mut tail);
         assert!(numbers(&steps).is_empty());
-        assert!(from(&steps).unwrap().abs_diff(now_ms()) < 10_000);
+        assert!(from(&steps) == Some(u64::MAX));
         log.append(2, 0);
         let steps = session.step(&mut tail);
         assert_eq!(numbers(&steps), [1, 2]);
@@ -373,6 +393,146 @@ fn a_log_that_may_not_be_read_says_so_and_goes_on_later() {
         allow(0o600);
         let steps = session.step(&mut tail);
         assert_eq!((numbers(&steps), from(&steps)), (vec![3, 4], None));
+        session.close();
+    });
+}
+
+/// The way back is not where the reading stopped: more than one log may have come and gone.
+#[test]
+fn what_was_written_while_nobody_could_read_is_not_claimed() {
+    use std::os::unix::fs::PermissionsExt;
+    everywhere(|shell, dir| {
+        let mut log = Log::new(dir, u64::MAX, 5);
+        log.append(2, 60_000);
+        let mut tail = Tail::new("n");
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        assert_eq!(numbers(&session.read(&mut tail)), [1, 2]);
+        let one = format!("{}.1", log.path.display());
+        let compress = |name: &str| fs::rename(&one, dir.join(name)).unwrap();
+        log.rotate();
+        compress("a.gz");
+        log.append(3, 30_000);
+        fs::set_permissions(&log.path, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&log.path).is_ok() {
+            return; // root reads everything
+        }
+        assert_eq!(session.step(&mut tail), [Step::Unreadable]);
+        log.rotate();
+        compress("b.gz");
+        log.append(1, 0);
+        let steps = session.step(&mut tail);
+        assert_eq!(numbers(&steps), [6]);
+        assert!(from(&steps).is_some(), "3 to 5 are missing");
+        session.close();
+    });
+}
+
+/// As `logrotate` does with `copytruncate`.
+#[test]
+fn a_log_that_is_copied_and_emptied_loses_nothing() {
+    everywhere(|shell, dir| {
+        let mut log = Log::new(dir, u64::MAX, 5);
+        log.append(3, 60_000);
+        let mut tail = Tail::new("n");
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        assert_eq!(numbers(&session.read(&mut tail)), [1, 2, 3]);
+        for round in 0..2 {
+            // Written after the last look.
+            log.append(2, 0);
+            fs::copy(&log.path, format!("{}.1", log.path.display())).unwrap();
+            empty(&log);
+            // At once, and not when the next one comes.
+            let steps = session.step(&mut tail);
+            let first = 4 + 3 * round;
+            assert_eq!((numbers(&steps), from(&steps)), (vec![first, first + 1], None));
+            assert_eq!(session.step(&mut tail), []);
+            log.append(1, 0);
+            let steps = session.step(&mut tail);
+            assert_eq!(numbers(&steps), [first + 2]);
+            assert!(is_live(&steps), "{steps:?}");
+        }
+        log.append(1, 0);
+        assert_eq!(numbers(&session.step(&mut tail)), [10]);
+        // Without a copy nobody knows if anything is missing.
+        fs::remove_file(format!("{}.1", log.path.display())).unwrap();
+        empty(&log);
+        assert_eq!(from(&session.step(&mut tail)), Some(u64::MAX));
+        assert_eq!(session.step(&mut tail), []);
+        log.append(1, 0);
+        assert_eq!(numbers(&session.step(&mut tail)), [11]);
+        session.close();
+    });
+}
+
+#[test]
+fn a_rotated_log_that_is_compressed_at_once_was_read_all_the_same() {
+    everywhere(|shell, dir| {
+        let mut log = Log::new(dir, u64::MAX, 5);
+        log.append(2, 60_000);
+        log.rotate();
+        log.append(2, 60_000);
+        let mut tail = Tail::new("n");
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        assert_eq!(numbers(&session.read(&mut tail)), range(1, 4));
+        log.append(1, 0);
+        log.rotate();
+        let one = format!("{}.1", log.path.display());
+        fs::rename(&one, format!("{one}.gz")).unwrap();
+        fs::rename(format!("{}.2", log.path.display()), &one).unwrap();
+        log.append(1, 0);
+        let steps = session.step(&mut tail);
+        assert_eq!(numbers(&steps), [5, 6]);
+        assert!(is_live(&steps), "nothing is missing: {steps:?}");
+        session.close();
+    });
+}
+
+#[test]
+fn zeros_left_by_a_power_cut_do_not_stop_the_reading() {
+    everywhere(|shell, dir| {
+        let mut log = Log::new(dir, u64::MAX, 5);
+        log.append(3, 60_000);
+        let mut tail = Tail::new("n");
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        assert_eq!(numbers(&session.read(&mut tail)), [1, 2, 3]);
+        session.close();
+        log.raw(&[0; 2000]);
+        log.append(2, 0);
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        let steps = session.read(&mut tail);
+        assert_eq!((numbers(&steps), from(&steps)), (vec![4, 5], None));
+        session.close();
+        // Where it stopped is known to the byte.
+        log.append(1, 0);
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        let steps = session.read(&mut tail);
+        assert_eq!((numbers(&steps), from(&steps)), (vec![6], None));
+        session.close();
+    });
+}
+
+#[test]
+fn a_new_log_that_may_not_be_read_is_noticed() {
+    use std::os::unix::fs::PermissionsExt;
+    everywhere(|shell, dir| {
+        let mut log = Log::new(dir, u64::MAX, 5);
+        log.append(2, 60_000);
+        let mut tail = Tail::new("n");
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        assert_eq!(numbers(&session.read(&mut tail)), [1, 2]);
+        log.append(1, 0);
+        log.rotate();
+        log.append(1, 0);
+        let allow = |mode| fs::set_permissions(&log.path, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        if File::open(&log.path).is_ok() {
+            return; // root reads everything
+        }
+        let steps = session.step(&mut tail);
+        assert_eq!((numbers(&steps), steps.last()), (vec![3], Some(&Step::Unreadable)));
+        allow(0o600);
+        let steps = session.step(&mut tail);
+        assert_eq!((numbers(&steps), from(&steps)), (vec![4], None));
         session.close();
     });
 }

@@ -13,6 +13,7 @@ impl Step {
             return Err("Nothing changes.".into());
         }
         let next = Settings::read(new)?;
+        next.is_seen()?;
         if next.sentinel && !next.shadow && (!old.sentinel || old.shadow) {
             return Err(
                 "Sentinel is experimental. The dashboard does not run it on an enforcing node.".into()
@@ -43,17 +44,20 @@ impl Step {
         let reload = restart.is_empty() && !self.stopped;
         // Without its counters nobody can tell whether Haldir took a reload, and a restart can be seen.
         let blind = reload && self.counts(old).is_err() && self.source.is_service();
-        let how = if reload && !blind { Apply::Reload } else { Apply::Restart };
-        if how == Apply::Reload {
+        let mut deaf = false;
+        if reload && !blind {
             self.counts(old)?;
-            if let Some(node) = self.source.remote() {
-                node.can_reload().await.map_err(|why| sentence(why.text()))?;
-            }
+            deaf = self.is_deaf().await?;
         }
+        let how = if reload && !blind && !deaf { Apply::Reload } else { Apply::Restart };
         if how == Apply::Restart {
             self.needs_service()?;
             if blind {
                 self.says("Haldir starts again: its metrics are off, so nobody could tell whether it took the change while running.");
+            } else if deaf {
+                self.says(
+                    "Haldir starts again: its service has no way to make it read its file while it runs.",
+                );
             } else if !self.stopped {
                 self.says(format!("Haldir has to start again, because of: {}.", restart.join(", ")));
             }
@@ -63,6 +67,16 @@ impl Step {
         self.diff = toml_edit::diff(&old.text, &next.text);
         self.work = Work::Edit { old: old.text.clone(), shadow: next.shadow, new: next.text, how };
         Ok(())
+    }
+
+    /// Nothing can make Haldir read its file while it runs, but it can be started again.
+    async fn is_deaf(&self) -> Result<bool, Problem> {
+        let Some(node) = self.source.remote() else { return Ok(false) };
+        match node.can_reload().await.map_err(|why| sentence(why.text()))? {
+            Ok(()) => Ok(false),
+            Err(_) if self.source.is_service() => Ok(true),
+            Err(why) => Err(sentence(why)),
+        }
     }
 
     pub(super) fn needs_service(&self) -> Result<(), Problem> {
@@ -86,6 +100,8 @@ impl Step {
         self.needs_service()?;
         if !self.stopped {
             self.would_start().await?;
+        } else if let Ok(settings) = self.settings().await {
+            settings.is_seen()?;
         }
         let (from, to) = self.source.other_version(up).await.map_err(sentence)?;
         if up {

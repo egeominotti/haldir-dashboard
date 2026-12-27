@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use haldir_dashboard::config::{self, Host, NodeConfig};
-use haldir_dashboard::model::Link;
+use haldir_dashboard::model::{Link, NodeView};
 use haldir_dashboard::source::ReadCommand;
 use support::{Dashboard, Haldir, Sshd, configure, haldir_bin, temp_dir, version};
 
@@ -109,6 +109,129 @@ async fn a_mistake_in_its_configuration_does_not_hide_a_node() {
         fs::write(&haldir.config, &good).unwrap();
         haldir.restart();
     }
+}
+
+/// The file of a Haldir tells what it would do if it read it now, not what it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_only_written_is_not_shown_as_done() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let mut haldir = Haldir::start(&bin, dir.path());
+    let mut sshd = Sshd::start(dir.path());
+    configure(dir.path(), "aurora", &haldir);
+    let dashboard = Dashboard::open(dir.path()).await;
+    let first = dashboard.live("aurora").await;
+    assert_eq!((first.shadow, first.unread), (Some(false), false));
+    let good = fs::read_to_string(&haldir.config).unwrap();
+    let port = support::free_port();
+    let line = good.lines().find(|line| line.trim().starts_with("admin_listen_addr")).unwrap();
+    let changed = good
+        .replace(line, &format!("admin_listen_addr = \"127.0.0.1:{port}\""))
+        .replace("shadow_mode = false", "shadow_mode = true");
+    assert!(changed.contains("shadow_mode = true"));
+    // A new connection looks at once.
+    let mut look = async |what: &str, ok: fn(&NodeView) -> bool| {
+        sshd.stop();
+        dashboard.wait("aurora", "stale", 20, |n| n.link == Link::Stale).await;
+        sshd.restart();
+        dashboard.wait("aurora", what, 20, |n| n.link == Link::Live && ok(n)).await
+    };
+    fs::write(&haldir.config, &changed).unwrap();
+    assert_eq!(look("told apart", |n| n.unread).await.shadow, Some(false));
+    let mistake = changed.replace("shadow_mode = true", "shadow_mode = perhaps");
+    fs::write(&haldir.config, mistake).unwrap();
+    let view = look("broken", |n| n.broken.is_some()).await;
+    assert_eq!((view.shadow, view.mode.as_deref()), (Some(false), Some("standalone")));
+    haldir.reload_and_wait();
+    fs::write(&haldir.config, &changed).unwrap();
+    assert_eq!(look("told apart again", |n| n.unread).await.shadow, Some(false));
+
+    haldir.reload();
+    let view = look("reloaded", |n| n.shadow == Some(true)).await;
+    assert!(view.unread, "where it listens needs a restart");
+    haldir.restart();
+    dashboard.wait("aurora", "restarted", 30, |n| n.link == Link::Live && !n.unread).await;
+    dashboard.nodes.close().await;
+
+    // Nothing better is known than a file with a mistake.
+    fs::write(&haldir.config, changed.replace("shadow_mode = true", "shadow_mode = perhaps")).unwrap();
+    let dashboard = Dashboard::open(dir.path()).await;
+    let view = dashboard.live("aurora").await;
+    assert_eq!((view.shadow, view.mode, view.broken.is_some()), (None, None, true));
+    dashboard.nodes.close().await;
+}
+
+/// Starts Haldir again whenever it ends, as something other than systemd would.
+struct Around {
+    around: Child,
+    pid: PathBuf,
+}
+
+impl Around {
+    fn start(bin: &Path, config: &Path) -> Self {
+        let pid = config.with_extension("pid");
+        let script = format!(
+            "while :; do '{}' run --quiet --config '{}' >/dev/null 2>&1 & echo $! > '{}'; wait; done",
+            bin.display(),
+            config.display(),
+            pid.display()
+        );
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &script]).stdout(Stdio::null()).stderr(Stdio::null());
+        Self { around: command.spawn().unwrap(), pid }
+    }
+
+    fn end_haldir(&self) {
+        let pid = fs::read_to_string(&self.pid).unwrap_or_default();
+        let _ = Command::new("kill").args(["-9", pid.trim()]).stderr(Stdio::null()).status();
+    }
+}
+
+impl Drop for Around {
+    fn drop(&mut self) {
+        let _ = self.around.kill();
+        let _ = self.around.wait();
+        self.end_haldir();
+    }
+}
+
+/// Without systemd, who starts it again can have the same file in its command line.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_haldir_that_a_loop_started_again_is_another_one() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let mut haldir = Haldir::start(&bin, dir.path());
+    haldir.stop();
+    let around = Around::start(&bin, &haldir.config);
+    let mut sshd = Sshd::start(dir.path());
+    configure(dir.path(), "aurora", &haldir);
+    // The next time somebody asks it how it is, its file changes and it starts again.
+    let (now, asked) = (dir.path().join("now"), dir.path().join("asked"));
+    let script = format!(
+        "#!/bin/sh\ncase $1 in status) if rm '{now}' 2>/dev/null; then\n\
+         sed 's/^shadow_mode = false/shadow_mode = true/' '{file}' > '{file}.new' && mv '{file}.new' '{file}'\n\
+         kill -9 $(cat '{pid}'); sleep 1\nfi;; esac\nexec '{bin}' \"$@\"\n",
+        now = now.display(),
+        file = haldir.config.display(),
+        pid = around.pid.display(),
+        bin = bin.display(),
+    );
+    fs::write(&asked, script).unwrap();
+    fs::set_permissions(&asked, fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = dir.path().join(".haldir/dashboard.toml");
+    let text = fs::read_to_string(&settings).unwrap();
+    let line = text.lines().find(|line| line.starts_with("binary")).unwrap();
+    fs::write(&settings, text.replace(line, &format!("binary = \"{}\"", asked.display()))).unwrap();
+    let dashboard = Dashboard::open(dir.path()).await;
+    assert_eq!(dashboard.live("aurora").await.shadow, Some(false));
+    // A new connection asks at once.
+    sshd.stop();
+    dashboard.wait("aurora", "away", 20, |n| n.link != Link::Live).await;
+    fs::write(&now, "").unwrap();
+    sshd.restart();
+    let view = dashboard.wait("aurora", "back", 30, |n| n.link == Link::Live && n.shadow == Some(true)).await;
+    assert!(!view.unread && !now.exists());
+    dashboard.nodes.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

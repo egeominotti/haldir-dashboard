@@ -177,8 +177,7 @@ impl Step {
     async fn stops(&mut self, node: &Remote, now: &Tetragon, view: &NodeView, values: &Values) {
         self.says("When one of them starts a shell, reads passwords or tries to become root, the kernel ends it at once. You see it here.");
         self.warns("Some sites do that in normal use. PHP that sends mail through sendmail, or uses exec() or system(), stops working.");
-        // The last look at the node can be older than a change of its mode.
-        if node.health().await.map_or(view.shadow == Some(true), |now| now.shadow_mode) {
+        if view.shadow == Some(true) {
             self.warns("This node only observes, but the kernel ends those programs all the same.");
         }
         match (now.mode, now.age) {

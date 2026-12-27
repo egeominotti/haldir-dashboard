@@ -95,6 +95,8 @@ pub fn series(fleet: &Fleet, from: u64, to: u64, buckets: usize) -> Series {
         .iter()
         .map(|n| {
             let end = if n.link == Link::Live { Some(now) } else { n.last_seen };
+            // It answers, and its log does not tell what happens.
+            let end = end.map(|end| end.min(n.blind_since.unwrap_or(u64::MAX)));
             let covered = n.history_from.zip(end).map(|(a, b)| [a, b.max(a)]);
             let empty = || vec![0; buckets.max(1)];
             (Arc::clone(&n.id), NodeSeries { covered, trapped: empty(), dropped: empty(), seen: empty() })

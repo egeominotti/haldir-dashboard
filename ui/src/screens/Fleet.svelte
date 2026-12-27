@@ -10,6 +10,7 @@
   import { aligned, blind, covers, threats, trailing } from '../lib/series';
   import { fleet, HISTORY, view } from '../lib/store.svelte';
   import type { NodeView, Series } from '../lib/types';
+  import { stance } from '../lib/words';
 
   const FIVE_MINUTES = 288;
   const data = live((signal) => {
@@ -42,10 +43,10 @@
   const nothing = $derived(view.moment === null ? !fleet.live.length : unknown.none.length === fleet.nodes.length);
   const observers = $derived(counts.some((c) => c.node.shadow));
   const away = $derived(fleet.silent.map((n) => n.id));
-  const mode = (n: NodeView) => (n.stopped ? 'Haldir is down' : n.link === 'connecting' ? 'connecting' : n.link !== 'live' ? 'no answer' : n.shadow ? 'observing' : 'enforcing');
+  const mode = (n: NodeView) => (n.stopped ? 'Haldir is down' : n.link === 'connecting' ? 'connecting' : n.link !== 'live' ? 'no answer' : stance(n.shadow));
 </script>
 
-{#snippet names(ids: string[])}{#each ids as id, i (id)}{i ? (i === ids.length - 1 ? ' and ' : ', ') : ''}<button class="word" onclick={() => view.selectNode(id)}>{id}</button>{/each}{/snippet}
+{#snippet names(ids: string[])}{const shown = $derived(ids.length > 4 ? ids.slice(0, 3) : ids)}{const rest = $derived(ids.length - shown.length)}{#each shown as id, i (id)}{i ? (i === shown.length - 1 && !rest ? ' and ' : ', ') : ''}<button class="word" onclick={() => view.selectNode(id)}>{id}</button>{/each}{#if rest}&nbsp;and {rest} more{/if}{/snippet}
 
 <div class="fleet">
   <h1 class="sr">Fleet</h1>
@@ -58,7 +59,7 @@
     {/if}
     {#if view.moment !== null && !nothing && unknown.none.length}There is no data from {@render names(unknown.none)}.{/if}
     {#if view.moment !== null}The list below shows the present.{/if}
-    {#if short.length}What is known of {@render names(short.slice(0, 3).map((n) => n.id))}{#if short.length > 3}&nbsp;and {short.length - 3} more{/if} is shorter: {short.length === 1 ? 'the last' : 'at least the last'} {spell(Math.min(...short.map((n) => covers(n, fleet.now) ?? HOUR)))}.{/if}
+    {#if short.length}What is known of {@render names(short.map((n) => n.id))} is shorter: {short.length === 1 ? 'the last' : 'at least the last'} {spell(Math.min(...short.map((n) => covers(n, fleet.now) ?? HOUR)))}.{/if}
     {#if away.length && view.moment === null && (!nothing || threats(total))}{@render names(away)} {away.length === 1 ? 'is not answering, so its' : 'are not answering, so their'} latest numbers are missing.{/if}
   </p>
   <div class="list">
@@ -76,7 +77,9 @@
 </div>
 
 <style>
-  .fleet { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+  .fleet { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow: auto; }
+  /* With large text not everything fits, and then all of it scrolls. */
+  .fleet > :global(.stream) { flex-shrink: 0; min-height: 14rem; }
   .lead { padding: 18px 24px 0; font-size: .9375rem; line-height: 1.65; max-width: 96ch; }
   .scene { flex: 0 1 44%; min-height: 230px; padding: 0 12px; }
   .key { display: flex; gap: 4px 22px; padding: 0 24px 12px; color: var(--muted); font-size: .75rem; flex-wrap: wrap; }
@@ -84,7 +87,7 @@
   .key i.dashed { border-top-style: dashed; }
   .list { display: none; }
   @media (max-width: 900px) {
-    .fleet { overflow: auto; display: block; }
+    .fleet { display: block; }
     .fleet > :global(.stream) { height: 72vh; }
     .scene, .key { display: none; }
     .lead { padding: 16px; }

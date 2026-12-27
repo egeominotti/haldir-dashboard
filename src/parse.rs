@@ -107,11 +107,24 @@ pub fn audit_line(node: &str, line: &str) -> Option<ThreatEvent> {
     })
 }
 
-/// What `haldir report --format json` tells of single events. Only the last part of a report that
-/// cannot be read is lost.
+/// What `haldir report --format json` tells of single events.
 pub fn report(node: &str, text: &str) -> Vec<ThreatEvent> {
+    told(node, text).events
+}
+
+/// A report has the newest rows, up to a number that who asks for it chooses.
+#[derive(Default)]
+pub struct Report {
+    pub events: Vec<ThreatEvent>,
+    /// All of them, also those that are no threat.
+    pub rows: usize,
+    /// Time of the oldest row.
+    pub start: Option<u64>,
+}
+
+pub fn told(node: &str, text: &str) -> Report {
     #[derive(Deserialize)]
-    struct Report {
+    struct Whole {
         timelines: Vec<Timeline>,
     }
     #[derive(Deserialize)]
@@ -131,14 +144,16 @@ pub fn report(node: &str, text: &str) -> Vec<ThreatEvent> {
         shadow_mode: bool,
     }
     let node: Arc<str> = Arc::from(node);
-    let Ok(report) = serde_json::from_str::<Report>(text) else { return Vec::new() };
-    let mut out = Vec::new();
-    for Timeline { actor, actor_class, steps } in report.timelines {
+    let Ok(whole) = serde_json::from_str::<Whole>(text) else { return Report::default() };
+    let mut report = Report::default();
+    for Timeline { actor, actor_class, steps } in whole.timelines {
         let ip = actor.parse::<IpAddr>().ok().map(|ip| Arc::<str>::from(ip.to_canonical().to_string()));
         let actor =
             ip.clone().unwrap_or_else(|| Arc::from(place(&actor).unwrap_or_else(|| clean(&actor, 128))));
         let class: Arc<str> = Arc::from(clean(actor_class.as_deref().unwrap_or("unknown"), 32));
         for told in steps {
+            report.rows += 1;
+            report.start = Some(report.start.map_or(told.timestamp_ms, |start| start.min(told.timestamp_ms)));
             let line = AuditLine {
                 decision: Some(told.decision),
                 canary_kind: told.canary_kind,
@@ -160,7 +175,7 @@ pub fn report(node: &str, text: &str) -> Vec<ThreatEvent> {
                 None => verdict,
             };
             let (what, rule, times) = trip.map_or((None, None, 1), |t| (t.what, t.rule, t.times));
-            out.push(ThreatEvent {
+            report.events.push(ThreatEvent {
                 id: 0,
                 ts: told.timestamp_ms,
                 node: Arc::clone(&node),
@@ -180,7 +195,7 @@ pub fn report(node: &str, text: &str) -> Vec<ThreatEvent> {
             });
         }
     }
-    out
+    report
 }
 
 /// How a part of Haldir with a mode of its own ends a request.

@@ -78,7 +78,7 @@ impl Remote {
         match report.end {
             End::Done => {}
             End::Untouched(why) => {
-                return Err(format!("{}. The present version keeps running", offline(why)).into());
+                return Err(format!("{}. The present version stays", offline(why)).into());
             }
             End::Back(why) => {
                 let now = self.health().await.map(|h| plain(&h.version)).unwrap_or_else(|_| "before".into());
@@ -94,7 +94,7 @@ impl Remote {
                 .into());
             }
         }
-        let running = plain(&self.health().await?.version);
+        let running = plain(&self.still_well().await?.version);
         if running == to {
             Ok((Status::Done, format!("Haldir {to} is running.")))
         } else {

@@ -30,8 +30,12 @@
     void stopped;
     doctor = {};
   });
+  let met = $state(false);
+  $effect(() => {
+    if (node.link === 'live') met = true;
+  });
   const trouble = $derived(Object.entries(node.trouble));
-  /** Asked to connect again; until the node says something else. */
+  /** Asked to connect again; until the node says something else, or has had the time to. */
   let trying = $state(false);
   const told = $derived(`${node.link} ${node.error}`);
   $effect(() => {
@@ -41,6 +45,7 @@
   async function connect() {
     trying = true;
     await post(`/api/nodes/${encodeURIComponent(node.id)}/connect`).catch(() => (trying = false));
+    setTimeout(() => (trying = false), 8000);
   }
   let doctor = $state<{ busy?: boolean; error?: string; result?: Doctor }>({});
   async function checkup() {
@@ -69,6 +74,7 @@
   {/if}
   {#if !node.stopped && node.error && node.link !== 'live' && !fleet.demo}<button class="btn gap" disabled={trying} onclick={connect}>{trying ? 'Trying' : 'Try now'}</button>{/if}
   {#if node.broken && !node.stopped}<p class="bad">Its configuration has a mistake: {node.broken}. Haldir goes on with the previous one, but could not start again. <button class="word" onclick={() => view.go('config')}>Repair it</button></p>{/if}
+  {#if node.unread && !node.stopped}<p class="bad">Its file has changed since Haldir read it, and Haldir goes on with what it had. Reading it again applies most changes, and a restart all of them.</p>{/if}
   {#if node.crashes >= 3}<p class="bad">Haldir ended by itself and was started again {node.crashes} times in the last hour.</p>{/if}
   {#if !node.supported}<p class="bad">This dashboard was made for Haldir 0.3. Some data from {node.version} may be missing.</p>{/if}
   {#if clock}<p class="bad">{clock}</p>{/if}
@@ -127,8 +133,9 @@
     </div>
     <p class="note small">Every change is explained first and asks for a yes.</p>
   </div>
-  {#if node.link === 'live'}<RequestTester node={node.id} /><Report node={node.id} />{/if}
 {/if}
+<!-- They stay while the node is away for a moment, with what was typed in them. -->
+{#if met}<RequestTester node={node.id} here={node.link === 'live'} /><Report node={node.id} here={node.link === 'live'} />{/if}
 
 <style>
   .acts { display: flex; flex-wrap: wrap; gap: 8px; }

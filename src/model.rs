@@ -115,6 +115,9 @@ pub struct NodeView {
     pub live_events: bool,
     /// Its event log is there and may not be read.
     pub log_refused: bool,
+    /// Since when, if it could be read before.
+    #[serde(skip)]
+    pub blind_since: Option<u64>,
     /// Start of the event history read from this node.
     pub history_from: Option<u64>,
     /// Seconds its clock is ahead of this computer, when it is enough to matter. Negative when behind.
@@ -125,6 +128,8 @@ pub struct NodeView {
     pub hour: Counts,
     /// Where its configuration has a mistake, such as `line 12`. Haldir goes on with the previous one.
     pub broken: Option<String>,
+    /// Its configuration changed, and it still works with the previous one.
+    pub unread: bool,
     /// Room left where its audit log is.
     pub disk: Option<Disk>,
     /// Times Haldir ended by itself and was started again, in the last hour.
@@ -160,12 +165,14 @@ impl NodeView {
             maze_pages: None,
             live_events: false,
             log_refused: false,
+            blind_since: None,
             history_from: None,
             clock_ahead: None,
             peers: Vec::new(),
             allowlist: Vec::new(),
             hour: Counts::default(),
             broken: None,
+            unread: false,
             disk: None,
             crashes: 0,
         }

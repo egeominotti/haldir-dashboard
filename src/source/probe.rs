@@ -24,8 +24,9 @@ const LOG_PATH: &str = r#"s/^[[:space:]]*audit_jsonl_path[[:space:]]*=[[:space:]
 pub struct Facts {
     pub version: Option<String>,
     pub supported: bool,
-    pub mode: String,
-    pub shadow: bool,
+    /// `None` when the file has a mistake where this is.
+    pub mode: Option<String>,
+    pub shadow: Option<bool>,
     pub admin: SocketAddr,
     /// `None` when Haldir does not write an audit log.
     pub audit: Option<String>,
@@ -33,11 +34,15 @@ pub struct Facts {
     /// Networks Haldir never stops.
     pub allowlist: Vec<String>,
     pub service_since: Option<u64>,
+    /// Another number for each time Haldir started: when that was, or its process.
+    pub run: Option<u64>,
     pub dead_letters: Option<u64>,
     /// Seconds between its clock and the one here, when they are far apart.
     pub clock_ahead: Option<i64>,
     /// Where the file has a mistake: Haldir goes on with what it had, and could not start again.
     pub broken: Option<String>,
+    /// The file changed and Haldir works with what it had.
+    pub unread: bool,
     /// Room left where the audit log is.
     pub disk: Option<Disk>,
     /// Times systemd started it again by itself, since it was last started by hand.
@@ -51,17 +56,22 @@ const SAME_CLOCK: i64 = 60;
 pub async fn facts(shell: &Shell, at: &Installation, node: &NodeConfig) -> Result<Facts, Failure> {
     let host = node.host.as_str();
     let (config, binary) = (quote(at.config.as_str()), quote(at.binary.as_str()));
+    // Which Haldir it is comes first. If it starts again meanwhile, it is another one the next time; with
+    // the new one and the old file it would seem not to have read a change that it started with.
     let script = format!(
-        "cd {} 2>/dev/null\ncat {config} || exit\n\
+        "cd {} 2>/dev/null\n\
+         TZ=UTC LC_ALL=C systemctl show {} -p ActiveState -p ActiveEnterTimestamp -p NRestarts 2>/dev/null\n\
+         echo \"pid=$(pgrep -o -f -- {} 2>/dev/null)\"\n\
+         echo; echo '{PART}'\ncat {config} || exit\n\
          echo; echo '{PART}'\n{binary} --version\n\
          echo; echo '{PART}'\n{binary} status --json --config {config}\n\
          echo; echo '{PART}'\n\
-         TZ=UTC LC_ALL=C systemctl show {} -p ActiveState -p ActiveEnterTimestamp -p NRestarts 2>/dev/null\n\
          date +now=%s\n\
          log=$(sed -n '{LOG_PATH}' {config})\n\
          [ -z \"$log\" ] || echo \"disk=$(LC_ALL=C df -Pk \"$log\" 2>/dev/null | tail -n 1)\"",
         quote(at.dir.as_str()),
         quote(at.unit.as_str()),
+        quote(&process(at.config.as_str())),
     );
     let output = shell.run(&at.run_as, &script, LIMIT).await;
     let output = output.map_err(|why| Failure::passing(format!("`{host}` did not answer: {why}.")))?;
@@ -72,31 +82,39 @@ pub async fn facts(shell: &Shell, at: &Installation, node: &NodeConfig) -> Resul
         return Err(not_allowed(&output, at, host));
     }
     let mut parts = output.text.split(PART);
-    let toml = parts.next().unwrap_or_default();
-    let (Some(version), Some(status), Some(service)) = (parts.next(), parts.next(), parts.next()) else {
+    let (service, toml) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    let (Some(version), Some(status), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
         return Err(Failure::person(format!(
             "The configuration of Haldir on `{host}` cannot be read: {}.",
             parse::clean(output.reason(), 200)
         )));
     };
-    let (config, admin, mistake) = read_config(toml);
+    // Its lines are counted.
+    let toml = toml.strip_prefix('\n').unwrap_or(toml);
+    let File { config, admin, left_out, whole } = read_config(toml);
     let status = serde_json::from_str::<Status>(status).ok();
     // Haldir knows more mistakes than can be seen from here, such as a setting with a wrong name.
     let refused = status.is_none().then(|| output.error.split_once("configuration error")).flatten();
     let line = refused
         .and_then(|(_, why)| why.split_once(" at line ")?.1.split([',', '\n', ' ']).next()?.parse().ok());
-    let broken = match (line.or(mistake), refused) {
+    // A line that was left out may be the one that says it.
+    let says = |line: &usize| toml.lines().nth(line.saturating_sub(1)).is_some_and(|l| l.contains("mode"));
+    let is_sure = whole && !left_out.iter().chain(&line).any(says);
+    let line = line.or(left_out.first().copied());
+    let broken = match (line, refused) {
         (Some(line), _) => Some(format!("line {line}")),
         (None, Some(_)) => Some("a line that Haldir does not accept".to_owned()),
         (None, None) => None,
     };
     let version = version.trim().strip_prefix("haldir ").map(|v| parse::clean(v.trim(), 32));
     let shadow = config.shadow_mode.unwrap_or(config.mode != "standalone");
+    let service_since = service_since(service);
+    let pid = service.lines().find_map(|l| l.strip_prefix("pid=")?.parse().ok());
     Ok(Facts {
         supported: version.as_deref().is_some_and(|v| v.starts_with("0.3.")),
         version,
-        mode: parse::clean(&config.mode, 32),
-        shadow,
+        mode: is_sure.then(|| parse::clean(&config.mode, 32)),
+        shadow: is_sure.then_some(shadow),
         admin,
         audit: config.observability.audit_jsonl_path.map(|path| {
             let base = at.dir.as_str().trim_end_matches('/');
@@ -104,11 +122,13 @@ pub async fn facts(shell: &Shell, at: &Installation, node: &NodeConfig) -> Resul
         }),
         peer_urls: config.enforce.peer_urls,
         allowlist: config.allowlist_cidrs.iter().map(|net| parse::clean(net, 64)).collect(),
-        service_since: service_since(service),
-        clock_ahead: clock_ahead(service, now_ms()),
+        service_since,
+        run: service_since.or(pid),
+        clock_ahead: clock_ahead(rest, now_ms()),
         dead_letters: status.map(|s| s.outbox_dead_letter),
         broken,
-        disk: service.lines().find_map(|l| disk(l.strip_prefix("disk=")?)),
+        unread: false,
+        disk: rest.lines().find_map(|l| disk(l.strip_prefix("disk=")?)),
         restarts: service.lines().find_map(|l| l.strip_prefix("NRestarts=")?.parse().ok()),
     })
 }
@@ -177,29 +197,44 @@ struct Status {
     outbox_dead_letter: u64,
 }
 
-/// Reads what can be read, and tells the line of the first mistake. A file with a mistake must not
-/// hide the node: this is when somebody has to get in and repair it.
-fn read_config(text: &str) -> (HaldirToml, SocketAddr, Option<usize>) {
+struct File {
+    config: HaldirToml,
+    admin: SocketAddr,
+    /// Lines with a mistake.
+    left_out: Vec<usize>,
+    /// Everything outside of them was read.
+    whole: bool,
+}
+
+/// Reads what can be read. A file with a mistake must not hide the node: this is when somebody has to
+/// get in and repair it.
+fn read_config(text: &str) -> File {
     const MISTAKES: usize = 50;
     let mut lines: Vec<&str> = text.lines().collect();
-    let mut first = None;
-    let mut config = HaldirToml::default();
+    let mut left_out = Vec::new();
+    let (mut config, mut whole) = (HaldirToml::default(), false);
     for _ in 0..MISTAKES {
         let text = lines.join("\n");
         let at = match toml::from_str(&text) {
             Ok(good) => {
-                config = good;
+                (config, whole) = (good, true);
                 break;
             }
             Err(err) => err.span().and_then(|s| text.get(..s.start)).map(|t| t.matches('\n').count()),
         };
         // Without this line the rest may still make sense.
-        let Some(line) = at.and_then(|at| lines.get_mut(at)).filter(|line| !line.is_empty()) else {
-            first = first.or(Some(1));
-            break;
-        };
+        let Some((at, rest)) = at.and_then(|at| Some((at, lines.get_mut(at..)?))) else { break };
+        let Some((line, below)) = rest.split_first_mut().filter(|(line, _)| !line.is_empty()) else { break };
+        let is_header = |line: &str| line.trim_start().starts_with('[');
+        if is_header(line) {
+            // What is below belongs to it, and would look like a part of what is above.
+            below.iter_mut().take_while(|line| !is_header(line)).for_each(|line| *line = "");
+        }
         *line = "";
-        first = first.or(at.map(|at| at + 1));
+        left_out.push(at + 1);
+    }
+    if !whole && left_out.is_empty() {
+        left_out.push(1);
     }
     let raw = config.http.admin_listen_addr.as_deref().unwrap_or_default();
     let mut admin = raw.trim().replace("localhost:", "127.0.0.1:").parse().unwrap_or(DEFAULT_ADMIN);
@@ -207,7 +242,20 @@ fn read_config(text: &str) -> (HaldirToml, SocketAddr, Option<usize>) {
         let v4 = admin.is_ipv4();
         admin.set_ip(if v4 { Ipv4Addr::LOCALHOST.into() } else { Ipv6Addr::LOCALHOST.into() });
     }
-    (config, admin, first)
+    File { config, admin, left_out, whole }
+}
+
+/// How `pgrep` finds the Haldir that works with this file. What starts it again and again, an editor or
+/// `haldir top` can have the same path in their command line.
+fn process(config: &str) -> String {
+    let mut path = String::with_capacity(config.len());
+    for c in config.chars() {
+        if r"\.^$*+?()[]{}|".contains(c) {
+            path.push('\\');
+        }
+        path.push(c);
+    }
+    format!("^[^ ]*haldir[^ /]* (.* )?run (.*[ =])?{path}( |$)")
 }
 
 /// The last line of `df -Pk`: device, size, used, free, share, place. The first and the last can
@@ -243,11 +291,11 @@ mod tests {
 
     #[test]
     fn haldir_defaults_are_applied() {
-        let (config, admin, mistake) = read_config("mode = \"inline\"\n[waf]\nenabled = true\n");
+        let File { config, admin, left_out, .. } = read_config("mode = \"inline\"\n[waf]\nenabled = true\n");
         assert_eq!((config.mode.as_str(), config.shadow_mode, admin), ("inline", None, DEFAULT_ADMIN));
-        assert_eq!(mistake, None);
+        assert!(left_out.is_empty());
         let admin =
-            |addr: &str| read_config(&format!("[http]\nadmin_listen_addr = \"{addr}\"")).1.to_string();
+            |addr: &str| read_config(&format!("[http]\nadmin_listen_addr = \"{addr}\"")).admin.to_string();
         assert_eq!(admin("0.0.0.0:9999"), "127.0.0.1:9999");
         assert_eq!(admin("[::]:9999"), "[::1]:9999");
         assert_eq!(admin("localhost:9999"), "127.0.0.1:9999");
@@ -263,12 +311,51 @@ mod tests {
             (good.replace("[observability]", "[observability]\nx = = 1\ny ="), 5),
             (good.replace("\"inline\"", "7"), 1),
         ] {
-            let (config, admin, mistake) = read_config(&bad);
-            assert_eq!(mistake, Some(line), "{bad}");
+            let File { config, admin, left_out, .. } = read_config(&bad);
+            assert_eq!(left_out.first(), Some(&line), "{bad}");
             assert_eq!(config.observability.audit_jsonl_path.as_deref(), Some("/a"), "{bad}");
             assert!(admin.port() == 9999 || line == 2, "{bad}");
         }
-        assert_eq!(read_config(&"x\n".repeat(200)).2, Some(1), "it gives up at some point");
+        assert_eq!(read_config(&"x\n".repeat(200)).left_out.first(), Some(&1), "it gives up at some point");
+        // A part whose name cannot be read is not the part above it.
+        let File { config, left_out, whole, .. } =
+            read_config("[enforce]\n\n[waf\nmode = \"detect\"\npeer_urls = [\"x\"]\n[observability]\n");
+        assert_eq!((config.mode.as_str(), left_out, whole), ("standalone", vec![3], true));
+        assert!(config.enforce.peer_urls.is_empty());
+        let two =
+            read_config("allowlist_cidrs = [\"10.0.0.0/8\"\nmode = \"inline\nshadow_mode = tru\n").left_out;
+        assert!(two.contains(&2) && two.contains(&3), "{two:?}");
+    }
+
+    #[test]
+    fn haldir_is_told_apart_from_who_only_names_its_file() {
+        let of = |line: &str| {
+            let pattern = process("/etc/h (1)/a.toml");
+            let mut child = std::process::Command::new("grep")
+                .args(["-qE", &pattern])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(child.stdin.as_mut().unwrap(), line.as_bytes()).unwrap();
+            drop(child.stdin.take());
+            child.wait().unwrap().success()
+        };
+        for yes in [
+            "/usr/bin/haldir run --config ",
+            "haldir run --quiet --config=",
+            "/opt/haldir-0.3.8 --json run -c ",
+        ] {
+            assert!(of(&format!("{yes}/etc/h (1)/a.toml")), "{yes}");
+        }
+        for no in [
+            "sh -c while :; do haldir run --config ",
+            "haldir top --config ",
+            "vi ",
+            "haldir run --config /b",
+        ] {
+            assert!(!of(&format!("{no}/etc/h (1)/a.toml")), "{no}");
+        }
+        assert!(!of("haldir run --config /etc/h (1)/a.toml.old"));
     }
 
     #[test]

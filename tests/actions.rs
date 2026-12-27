@@ -472,8 +472,11 @@ async fn a_server_without_sudo_says_no_at_once() {
     sshd.programs(&[("systemctl", &systemctl(&bin, &haldir, &starts, "true")), ("sudo", sudo)]);
     let (dashboard, desk) = far_desk(dir.path(), &haldir).await;
     let began = Instant::now();
-    for action in ["restart", "reload", "observe"] {
-        let why = desk.ends("aurora", json!({"do": action}), Status::Failed).await;
+    // What can be known before the yes is said before it.
+    for (action, status) in
+        [("restart", Status::Failed), ("reload", Status::Skipped), ("observe", Status::Skipped)]
+    {
+        let why = desk.ends("aurora", json!({"do": action}), status).await;
         assert!(why.contains("command not found: sudo"), "{action}: {why}");
     }
     assert!(began.elapsed() < Duration::from_secs(20), "it took {:?}", began.elapsed());
@@ -552,5 +555,70 @@ async fn a_question_that_fails_after_a_restart_is_asked_again() {
     let said = desk.ends("aurora", json!({"do": "restart"}), Status::Done).await;
     assert_eq!(said, "It is running again.");
     assert!(!slow.exists(), "the question never failed");
+    dashboard.nodes.close().await;
+}
+
+/// The change goes on by itself: one question that is refused meanwhile says nothing about it. The
+/// service here has no way to reload, so Haldir itself gets the signal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_refused_during_a_change_does_not_fail_it() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let haldir = Haldir::start(&bin, dir.path());
+    let (starts, no) = (dir.path().join("starts"), dir.path().join("no"));
+    fs::write(&starts, "").unwrap();
+    fs::write(&no, "").unwrap();
+    let systemctl = format!(
+        "case \"$*\" in *CanReload*) echo CanReload=no; exit;; reload*) exit 1;; esac\n{}",
+        systemctl(&bin, &haldir, &starts, "true")
+    );
+    // Says no once, to who asks how the change goes.
+    let sudo = format!(
+        "while [ \"$1\" != -- ]; do shift; done; shift\n\
+         i={dir}/in.$$; cat > $i\n\
+         if grep -q 'echo nothing' $i && rm {no} 2>/dev/null; then echo 'sudo: try later' >&2; exit 1; fi\n\
+         exec \"$@\" < $i",
+        dir = dir.path().display(),
+        no = no.display()
+    );
+    let mut sshd = Sshd::start(dir.path());
+    let runuser = "shift 3; exec \"$@\"";
+    sshd.programs(&[("systemctl", &systemctl), ("sudo", &sudo), ("runuser", runuser)]);
+    let (dashboard, desk) = far_desk(dir.path(), &haldir).await;
+    let said = desk.ends("aurora", json!({"do": "observe"}), Status::Done).await;
+    assert!(said.starts_with("Active now."), "{said}");
+    assert!(!no.exists(), "the question never failed");
+    assert!(fs::read_to_string(&haldir.config).unwrap().contains("shadow_mode = true"));
+    desk.ends("aurora", json!({"do": "reload"}), Status::Done).await;
+    dashboard.nodes.close().await;
+}
+
+/// Haldir reads its whole file, whatever it is told to read it for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decoy_does_not_start_to_enforce_in_silence() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let haldir = Haldir::start(&bin, dir.path());
+    let text = fs::read_to_string(&haldir.config).unwrap();
+    fs::write(&haldir.config, text.replace("shadow_mode = false", "shadow_mode = true")).unwrap();
+    haldir.reload();
+    let _sshd = Sshd::start(dir.path());
+    let (dashboard, desk) = far_desk(dir.path(), &haldir).await;
+    dashboard.wait("aurora", "observing", 20, |n| n.shadow == Some(true)).await;
+    // Asked once more after a connection: from here on only the file changes.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Somebody wrote this for later.
+    fs::write(&haldir.config, &text).unwrap();
+    let decoy = json!({"do": "new_canary", "kind": "route"});
+    let warnings = desk.plan(&["aurora"], decoy.clone()).await["steps"][0]["warnings"].to_string();
+    assert!(warnings.contains("It only observes now. With this it starts to stop"), "{warnings}");
+    let ban = json!({"do": "ban", "target": "203.0.113.7", "secs": 900});
+    let warnings = desk.plan(&["aurora"], ban).await["steps"][0]["warnings"].to_string();
+    assert!(!warnings.contains("With this it"), "{warnings}");
+
+    let out = desk.run(&["aurora"], decoy).await;
+    assert_eq!(out[0].status, Status::Done, "{}", out[0].text);
+    // Long before the next look, which takes a minute.
+    dashboard.wait("aurora", "enforcing", 10, |n| n.shadow == Some(false) && !n.unread).await;
     dashboard.nodes.close().await;
 }

@@ -9,6 +9,7 @@ export class ApiError extends Error {
 /** Kept for this address and port only, unlike a cookie. */
 const TOKEN = 'haldir-token';
 export const token = () => store.get(TOKEN) ?? '';
+export const isSession = (key: string | null) => key === TOKEN;
 
 async function ask(path: string, init?: RequestInit): Promise<Response> {
   let response: Response;

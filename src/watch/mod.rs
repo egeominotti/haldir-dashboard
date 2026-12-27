@@ -28,7 +28,7 @@ use crate::model::{Link, NodeView, now_ms};
 use crate::nodes::{self, Nodes};
 use crate::parse;
 use crate::source::ReadCommand;
-use crate::state::Fleet;
+use crate::state::{Fleet, by_its_clock};
 use alert::{Alert, Problem};
 use decide::{Limits, Seen};
 use outbox::{Memory, Message};
@@ -203,13 +203,13 @@ async fn watch(
                 }
             }
             // Before sending: a crash may repeat a message but not lose it.
-            complain(memory.save().err());
+            complain(memory.save());
             if let Some(webhook) = &config.alerts.webhook
                 && let Some(line) = memory.deliver(webhook, now).await
             {
                 say(&line);
             }
-            complain(memory.save().err());
+            complain(memory.save());
         }
     };
     tokio::select! {
@@ -236,6 +236,7 @@ fn seen(node: &NodeView, days: &HashMap<String, i64>) -> Seen {
     };
     Seen {
         node: node.id.to_string(),
+        local: *node.id == *config::THIS_COMPUTER,
         problem,
         why: node.error.clone().unwrap_or_default(),
         dead_letters: node.dead_letters,
@@ -268,6 +269,10 @@ impl Attacks {
             seen.hour = hour.trapped.saturating_add(hour.dropped).saturating_add(hour.seen);
             seen.usual = self.usual.get(&seen.node).copied().flatten();
             seen.signs = signs.remove(&*seen.node).unwrap_or_default();
+            for sign in &mut seen.signs {
+                // They have the time of the node, and are compared with the time here.
+                sign.at = by_its_clock(sign.at, node.clock_ahead.map(|ahead| -ahead));
+            }
         }
     }
 }
@@ -404,4 +409,39 @@ pub fn settings(home: &Path) -> Result<Settings, String> {
 pub fn install(home: &Path) -> Result<String, String> {
     ready(&home.join(".haldir/dashboard.toml")).map_err(Unready::text)?;
     service::install(home)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Layer, ThreatEvent, Verdict};
+
+    #[test]
+    fn an_intruder_on_a_node_with_a_slow_clock_is_news() {
+        let (fleet, now) = (Fleet::new(false), now_ms());
+        fleet.add_node("a");
+        fleet.update_node("a", |n| n.clock_ahead = Some(-3600));
+        fleet.push_events(vec![ThreatEvent {
+            id: 0,
+            ts: now - 3_600_000,
+            node: "a".into(),
+            verdict: Verdict::Trapped,
+            ip: None,
+            actor: "203.0.113.9".into(),
+            class: "unknown".into(),
+            layer: Layer::Canary,
+            kind: "aws_access_key".into(),
+            path: None,
+            offense: None,
+            canary: None,
+            count: 1,
+            method: None,
+            clue: None,
+        }]);
+        fleet.watched(now);
+        let mut seen = [Seen { node: "a".into(), ..Seen::default() }];
+        Attacks::default().look(&fleet, now, &mut seen);
+        assert_eq!(seen[0].signs[0].at, now);
+        assert_eq!(seen[0].hour, 1);
+    }
 }

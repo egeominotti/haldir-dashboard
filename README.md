@@ -71,6 +71,8 @@ Blocks, decoys, configuration, observing or enforcing, restart, update and going
 
 A new configuration is validated by Haldir before it replaces the file. If Haldir does not run with it, the previous file comes back by itself. A copy is kept next to it either way. Restarts, updates and configuration changes go one node at a time and stop at the first problem.
 
+The page shows what Haldir does now. When `haldir.toml` says something that Haldir has not read yet, the node's panel says so.
+
 If Haldir does not start on a node, the page can still start it, go back a version or fix its configuration, as long as the server answers. A mistake in the file is shown with its line, and a node that runs with a broken file is not restarted before it is repaired.
 
 Everything done from the page is listed in **Activity** and kept in `~/.haldir/dashboard-actions.jsonl`. The value of a decoy is shown once and never written there.
@@ -134,7 +136,7 @@ SSH never stops to ask for a password or a passphrase: load your key in the agen
 
 - **Nothing changes without a yes.** Reading never changes a node, and every action waits for your confirmation.
 - **This computer only.** It listens on `127.0.0.1`, and there is no option to change that.
-- **One link per start.** The link printed in the terminal holds a code that works once. Without it, no data is served.
+- **One link per start.** The link printed in the terminal holds a code that works once. Without it, no data is served. After a restart, open the new one in any tab: a page that was open goes on, with what you had typed.
 - **Other sites are kept out.** `Host` and `Origin` are checked on every request, and the page loads nothing from other sites.
 - **Attackers write the logs.** Paths and names in events are shown as plain text, without control characters.
 - **No telemetry.** The only outgoing connections are SSH to the nodes you picked and, if you set one, the webhook for alerts.

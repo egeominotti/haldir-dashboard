@@ -4,6 +4,7 @@
   import { box, iso } from '../lib/iso';
   import { calm } from '../lib/theme.svelte';
   import type { Counts, NodeView, Verdict } from '../lib/types';
+  import { stance } from '../lib/words';
 
   type Drop = { key: number; verdict: Verdict };
   let { node, counts, known, x, y, size, max, note, selected, fast, drops, onselect, onlanded }: {
@@ -37,7 +38,7 @@
   </g>
 {/snippet}
 
-<g class="node" role="button" tabindex="0" aria-pressed={selected} aria-label="{node.id}, {node.shadow === null ? 'mode not known' : observing ? 'observing' : 'enforcing'}, {note}" onclick={onselect}
+<g class="node" role="button" tabindex="0" aria-pressed={selected} aria-label="{node.id}, {stance(node.shadow)}, {note}" onclick={onselect}
   onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), onselect())}>
   {@render faces(plate, selected ? 'var(--ok)' : known ? 'var(--ink)' : 'var(--dim)', 'transparent', observing, 'plate')}
   {#if low.current > 0.004}{@render faces(lower, !known ? 'var(--dim)' : observing ? 'var(--muted)' : 'var(--warn)', known && !observing ? 'var(--warnf)' : 'transparent', observing)}{/if}

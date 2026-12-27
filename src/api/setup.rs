@@ -18,13 +18,16 @@ pub struct Hosts {
     configured: Vec<String>,
     /// What the file says about each of them.
     nodes: Vec<NodeConfig>,
+    /// Why the file cannot be read now.
+    problem: Option<String>,
 }
 
 pub async fn hosts(State(app): State<App>) -> Json<Hosts> {
     let mut configured: Vec<String> = app.sources.read().await.keys().cloned().collect();
     configured.sort();
-    let nodes = app.nodes.as_ref().and_then(|n| n.configured().ok()).unwrap_or_default();
-    Json(Hosts { hosts: app.nodes.map(|n| n.hosts()).unwrap_or_default(), configured, nodes })
+    let read = app.nodes.as_ref().map_or(Ok(Vec::new()), |n| n.configured());
+    let (nodes, problem) = read.map_or_else(|why| (Vec::new(), Some(why)), |nodes| (nodes, None));
+    Json(Hosts { hosts: app.nodes.map(|n| n.hosts()).unwrap_or_default(), configured, nodes, problem })
 }
 
 #[derive(Deserialize)]

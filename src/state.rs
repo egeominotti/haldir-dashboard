@@ -1,6 +1,6 @@
 //! In-memory state of the whole fleet. The only place where events, nodes and bans live.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
@@ -53,6 +53,8 @@ pub(crate) struct State {
     pub(crate) events: VecDeque<ThreatEvent>,
     pub(crate) nodes: Vec<NodeView>,
     pub(crate) bans: HashMap<Arc<str>, Vec<Ban>>,
+    /// Events that only a database told so far. The log may still come with them.
+    told: HashSet<u64>,
     next_id: u64,
     sent: Vec<NodeView>,
 }
@@ -90,7 +92,14 @@ impl Fleet {
     pub fn remove_node(&self, id: &str) {
         let mut s = self.lock();
         s.nodes.retain(|n| &*n.id != id);
-        s.events.retain(|e| &*e.node != id);
+        let State { events, told, .. } = &mut *s;
+        events.retain(|event| {
+            let stays = &*event.node != id;
+            if !stays {
+                told.remove(&event.id);
+            }
+            stays
+        });
         s.bans.remove(id);
         drop(s);
         let _ = self.0.updates.send(Update::Reset);
@@ -124,9 +133,40 @@ impl Fleet {
         if events.is_empty() {
             return;
         }
-        let added = self.insert(events);
+        let (events, mut changed) = self.recognize(events);
+        changed.extend(self.insert(events));
         // No receiver simply means no browser is open.
-        let _ = self.0.updates.send(Update::Events(Arc::new(added)));
+        let _ = self.0.updates.send(Update::Events(Arc::new(changed)));
+    }
+
+    /// Finds what the database told before the log, for example while the log could not be read. The
+    /// log knows more, so its event takes the place of the other. Returns those that are new, and
+    /// those that changed.
+    fn recognize(&self, events: Vec<ThreatEvent>) -> (Vec<ThreatEvent>, Vec<ThreatEvent>) {
+        let mut s = self.lock();
+        if s.told.is_empty() {
+            return (events, Vec::new());
+        }
+        let State { events: here, told, .. } = &mut *s;
+        let (mut new, mut changed) = (Vec::new(), Vec::new());
+        for event in events {
+            let start = here.partition_point(|e| e.ts < event.ts.saturating_sub(SAME_MS));
+            let what = |e: &ThreatEvent| sign(e).map(|s| s.what);
+            let twin = here
+                .range_mut(start..)
+                .take_while(|e| e.ts <= event.ts + SAME_MS)
+                .filter(|e| told.contains(&e.id) && e.node == event.node && e.actor == event.actor)
+                .filter(|e| e.layer == event.layer && what(e) == what(&event))
+                .min_by_key(|e| e.ts.abs_diff(event.ts));
+            if let Some(twin) = twin {
+                told.remove(&twin.id);
+                *twin = ThreatEvent { id: twin.id, ts: twin.ts, ..event };
+                changed.push(twin.clone());
+            } else {
+                new.push(event);
+            }
+        }
+        (new, changed)
     }
 
     /// Adds past events read when a node connects. Browsers reload once instead of
@@ -134,8 +174,30 @@ impl Fleet {
     pub fn load_history(&self, node: &str, from: Option<u64>, events: Vec<ThreatEvent>) {
         // Set first: inserting may discard the oldest part and shorten this range.
         self.update_node(node, |n| n.history_from = from);
+        let (events, _) = self.recognize(events);
         self.insert(events);
         let _ = self.0.updates.send(Update::Reset);
+    }
+
+    /// The same when a part of the past was read once more, because the log changed under the reader.
+    /// What is here already is not added again.
+    pub fn read_again(&self, node: &str, from: u64, mut events: Vec<ThreatEvent>) {
+        let same = |e: &ThreatEvent| {
+            let ThreatEvent { ts, layer, kind, actor, path, offense, method, .. } = e;
+            (*ts, *layer, kind.clone(), actor.clone(), path.clone(), *offense, method.clone())
+        };
+        let mut here: HashMap<_, usize> = HashMap::new();
+        for event in self.lock().events.iter().filter(|e| *e.node == *node && e.ts >= from) {
+            *here.entry(same(event)).or_default() += 1;
+        }
+        events.retain(|event| match here.get_mut(&same(event)) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                false
+            }
+            _ => true,
+        });
+        self.load_history(node, Some(from), events);
     }
 
     /// Takes what the database of a node tells. Most of it came from the log already; what did not
@@ -149,6 +211,7 @@ impl Fleet {
             let from = node.history_from;
             let known = |e: &ThreatEvent| from.map_or(e.layer == Layer::Kernel, |from| e.ts >= from);
             for event in told.into_iter().filter(known) {
+                let wanted = sign(&event).map(|s| s.what);
                 let near = event.ts.saturating_sub(SAME_MS);
                 let start = s.events.partition_point(|e| e.ts < near);
                 let twin = s
@@ -161,6 +224,10 @@ impl Fleet {
                         event.layer != Layer::Kernel
                             || (e.ts, &e.kind, &e.path) == (event.ts, &event.kind, &event.path)
                     })
+                    // A person who blocks somebody during an attack is not part of the attack.
+                    .filter(|e| event.layer != Layer::Operator || e.layer == Layer::Operator)
+                    // A decoy key typed in the fake SSH is not the command it was typed in.
+                    .filter(|e| wanted.is_none() || wanted == sign(e).map(|s| s.what))
                     .min_by_key(|e| (e.layer != event.layer, e.ts.abs_diff(event.ts)));
                 match twin {
                     // The log says that someone talked to a fake service, not how it ended.
@@ -183,7 +250,10 @@ impl Fleet {
             }
         }
         if !missing.is_empty() {
-            changed.extend(self.insert(missing));
+            let added = self.insert(missing);
+            let logged = |e: &&ThreatEvent| matches!(e.layer, Layer::Canary | Layer::Ssh);
+            self.lock().told.extend(added.iter().filter(logged).map(|e| e.id));
+            changed.extend(added);
         }
         if !changed.is_empty() {
             let _ = self.0.updates.send(Update::Events(Arc::new(changed)));
@@ -228,7 +298,8 @@ impl Fleet {
         const ENOUGH: u64 = 6;
         let s = self.lock();
         let from = s.nodes.iter().find(|n| &*n.id == id)?.history_from?;
-        let end = now.saturating_sub(HOUR_MS);
+        let ahead = s.nodes.iter().find(|n| &*n.id == id).and_then(|n| n.clock_ahead);
+        let end = by_its_clock(now, ahead).saturating_sub(HOUR_MS);
         let hours = (end.saturating_sub(from) / HOUR_MS).min(23);
         if hours < ENOUGH {
             return None;
@@ -310,9 +381,11 @@ impl State {
         let share = fair_share(held.values().copied().collect(), most);
         held.values_mut().for_each(|n| *n = n.saturating_sub(share));
         let mut oldest: HashMap<Arc<str>, u64> = HashMap::new();
+        let told = &mut self.told;
         self.events.retain(|event| match held.get_mut(&event.node) {
             Some(extra) if *extra > 0 => {
                 *extra -= 1;
+                told.remove(&event.id);
                 // The next one that stays is where its history starts now.
                 oldest.insert(Arc::clone(&event.node), event.ts + 1);
                 false
@@ -327,13 +400,17 @@ impl State {
     }
 
     fn count_last_hour(&mut self, now: u64) {
-        let (from, to) = (now.saturating_sub(HOUR_MS), now + AHEAD_MS);
-        // After a gap the page says how far back it knows, so only that part counts.
-        let since: HashMap<Arc<str>, u64> =
-            self.nodes.iter().filter_map(|n| Some((Arc::clone(&n.id), n.history_from?))).collect();
+        let hour = |n: &NodeView| {
+            let there = by_its_clock(now, n.clock_ahead);
+            // After a gap the page says how far back it knows, so only that part counts.
+            let from = there.saturating_sub(HOUR_MS).max(n.history_from.unwrap_or(0));
+            (Arc::clone(&n.id), (from, there + AHEAD_MS))
+        };
+        let hours: HashMap<Arc<str>, (u64, u64)> = self.nodes.iter().map(hour).collect();
+        let first = hours.values().map(|(from, _)| *from).min().unwrap_or(now);
         let mut counts: HashMap<Arc<str>, Counts> = HashMap::new();
-        for event in self.events.iter().rev().skip_while(|e| e.ts > to).take_while(|e| e.ts >= from) {
-            if since.get(&event.node).is_none_or(|since| event.ts >= *since) {
+        for event in self.events.iter().rev().take_while(|e| e.ts >= first) {
+            if hours.get(&event.node).is_some_and(|(from, to)| (*from..=*to).contains(&event.ts)) {
                 counts.entry(Arc::clone(&event.node)).or_default().add(event.verdict, event.count);
             }
         }
@@ -347,6 +424,11 @@ impl State {
         let start = self.events.partition_point(|e| e.ts < from);
         self.events.range(start..).take_while(move |e| e.ts < to)
     }
+}
+
+/// The present time on a node whose clock is `ahead` seconds ahead. Its events have that time.
+pub fn by_its_clock(now: u64, ahead: Option<i64>) -> u64 {
+    now.saturating_add_signed(ahead.unwrap_or(0).saturating_mul(1000))
 }
 
 /// The most that each may keep for all of them to fit in `most`.
@@ -437,6 +519,89 @@ mod tests {
         let at = |ts| event(ts, Layer::Waf, Verdict::Dropped);
         fleet.push_events(vec![at(now - 2 * HOUR_MS), at(now - 5_000), at(now + 3 * HOUR_MS)]);
         assert_eq!(fleet.snapshot().nodes[0].hour.dropped, 1);
+    }
+
+    #[test]
+    fn the_last_hour_of_a_node_ends_by_its_own_clock() {
+        let fleet = Fleet::new(false);
+        fleet.add_node("a");
+        let now = now_ms();
+        let behind = now - 2 * HOUR_MS;
+        fleet.update_node("a", |n| n.clock_ahead = Some(-2 * 3600));
+        let at = |ts| event(ts, Layer::Waf, Verdict::Dropped);
+        fleet.push_events(vec![at(behind - 2 * HOUR_MS), at(behind - 5_000), at(behind - 4_000)]);
+        assert_eq!(fleet.watched(now)[0].hour.dropped, 2);
+    }
+
+    #[test]
+    fn a_past_that_is_read_again_does_not_count_twice() {
+        let fleet = Fleet::new(false);
+        fleet.add_node("a");
+        let at = |ts| event(ts, Layer::DecoyService, Verdict::Trapped);
+        // Two things can happen in the same instant.
+        fleet.load_history("a", Some(0), vec![at(1), at(5), at(5), at(6)]);
+        // How it ended is known only here.
+        fleet.lock().events.back_mut().unwrap().verdict = Verdict::Dropped;
+        fleet.read_again("a", 5, vec![at(5), at(5), at(5), at(6), at(7)]);
+        let seen: Vec<_> = fleet.lock().events.iter().map(|e| (e.ts, e.verdict)).collect();
+        let (trapped, dropped) = (Verdict::Trapped, Verdict::Dropped);
+        assert_eq!(
+            seen,
+            [(1, trapped), (5, trapped), (5, trapped), (5, trapped), (6, dropped), (7, trapped)]
+        );
+    }
+
+    /// What somebody types in the fake SSH is in the log. That it held a decoy key is not.
+    #[test]
+    fn a_decoy_key_is_not_lost_among_other_events_of_its_user() {
+        let fleet = Fleet::new(false);
+        fleet.add_node("a");
+        let of =
+            |layer, kind: &str, ts| ThreatEvent { kind: kind.into(), ..event(ts, layer, Verdict::Trapped) };
+        fleet.load_history("a", Some(0), vec![of(Layer::Ssh, "sudo_enum", 10_000)]);
+        let told = || {
+            vec![
+                of(Layer::Canary, "aws_access_key", 9_996),
+                of(Layer::Ssh, "ssh_pub_key", 10_003),
+                of(Layer::Ssh, "sudo_enum", 10_000),
+                of(Layer::Operator, "operator_ban_cidr", 10_500),
+            ]
+        };
+        fleet.recall("a", told());
+        fleet.recall("a", told());
+        assert_eq!(fleet.event_count(), 4);
+        let signs: Vec<String> = fleet.signs()["a"].iter().map(|s| s.what.clone()).collect();
+        assert_eq!(signs, ["a decoy AWS key", "a decoy SSH key"]);
+    }
+
+    /// While the log cannot be read, its events come from the database.
+    #[test]
+    fn what_the_database_told_first_is_not_shown_twice() {
+        let fleet = Fleet::new(false);
+        fleet.add_node("a");
+        fleet.load_history("a", Some(0), Vec::new());
+        let key =
+            |ts, kind: &str| ThreatEvent { kind: kind.into(), ..event(ts, Layer::Canary, Verdict::Trapped) };
+        let told =
+            || vec![key(10_000, "aws_access_key"), key(10_400, "aws_access_key"), key(50_000, "api_key")];
+        fleet.recall("a", told());
+        let logged = |ts, kind: &str| ThreatEvent { path: Some("/x".into()), ..key(ts, kind) };
+        let mut updates = fleet.subscribe();
+        // The third was not in the database: the same person, at the same moment.
+        fleet.push_events(vec![
+            logged(10_001, "aws_access_key"),
+            logged(10_401, "aws_access_key"),
+            logged(10_402, "aws_access_key"),
+        ]);
+        let Ok(Update::Events(sent)) = updates.try_recv() else { panic!("events") };
+        assert_eq!(sent.iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 4]);
+        fleet.load_history("a", Some(0), vec![logged(50_001, "api_key"), logged(90_000, "api_key")]);
+        fleet.recall("a", told());
+        let seen: Vec<_> = fleet.lock().events.iter().map(|e| (e.ts, e.path.is_some())).collect();
+        assert_eq!(seen, [(10_000, true), (10_400, true), (10_402, true), (50_000, true), (90_000, true)]);
+        assert!(fleet.lock().told.is_empty());
+        fleet.remove_node("a");
+        assert_eq!(fleet.event_count(), 0);
     }
 
     #[test]

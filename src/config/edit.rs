@@ -5,7 +5,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
 use super::{Config, Host, NodeConfig, RemotePath, UnitName, UserName, parse, read};
 
@@ -21,7 +21,8 @@ pub fn add(path: &Path, hosts: &[Host]) -> Result<Config, String> {
         if !config.nodes.iter().any(same) {
             config.nodes.push(NodeConfig::new(host.clone()));
             let gap = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
-            text.push_str(&format!("{gap}\n[[nodes]]\nhost = \"{}\"\n", host.as_str()));
+            let entry = format!("{gap}\n[[nodes]]\nhost = \"{}\"\n", host.as_str());
+            text.push_str(&if is_windows(&text) { entry.replace('\n', "\r\n") } else { entry });
         }
     }
     if config.nodes.len() == before {
@@ -39,10 +40,70 @@ pub fn add(path: &Path, hosts: &[Host]) -> Result<Config, String> {
 
 /// Takes a node out of the file. The rest of the text stays as it is.
 pub fn remove(path: &Path, host: &Host) -> Result<Config, String> {
-    edit_nodes(path, |nodes| {
-        nodes.retain(|table| table.get("host").and_then(Item::as_str) != Some(host.as_str()));
+    edit(path, |doc| {
+        let only_tables = doc.iter().all(|(_, item)| !item.is_value());
+        let top = tables(doc).iter().filter_map(|t| t.position()).min().filter(|_| only_tables);
+        let nodes = nodes_of(doc).ok_or_else(|| by_hand(path))?;
+        let is_it = |table: &Table| table.get("host").and_then(Item::as_str) == Some(host.as_str());
+        let mut kept = Vec::new();
+        for table in nodes.iter().filter(|table| is_it(table)) {
+            let (text, at) = (above(table), table.position());
+            // Right above its entry is about the node. What an empty line sets apart, or begins the
+            // file, is about the file.
+            match text.rfind("\n\n") {
+                Some(end) => kept.push((at, text.get(..end + 2).unwrap_or_default().to_owned())),
+                None if at == top && !text.trim().is_empty() => kept.push((at, format!("{text}\n"))),
+                None => {}
+            }
+        }
+        nodes.retain(|table| !is_it(table));
+        for (at, text) in kept {
+            keep(doc, at, &text);
+        }
         Ok(())
     })
+}
+
+/// The text between the entry before and this one.
+fn above(table: &Table) -> &str {
+    table.decor().prefix().and_then(|text| text.as_str()).unwrap_or_default()
+}
+
+fn tables(doc: &mut DocumentMut) -> Vec<&mut Table> {
+    let mut all: Vec<&mut Table> = Vec::new();
+    for (_, item) in doc.iter_mut() {
+        match item {
+            Item::Table(table) => all.push(table),
+            Item::ArrayOfTables(some) => all.extend(some.iter_mut()),
+            Item::None | Item::Value(_) => {}
+        }
+    }
+    all
+}
+
+/// Puts a text in front of the first table after `position`, or at the end of the file.
+fn keep(doc: &mut DocumentMut, position: Option<isize>, text: &str) {
+    let next = tables(doc).into_iter().filter(|table| table.position() > position);
+    if let Some(next) = next.min_by_key(|table| table.position()) {
+        let text = format!("{text}{}", above(next).trim_start_matches('\n'));
+        next.decor_mut().set_prefix(text);
+    } else {
+        let text = format!("{text}{}", doc.trailing().as_str().unwrap_or_default());
+        doc.set_trailing(text);
+    }
+}
+
+/// Changes a value and leaves what is written next to it.
+fn set(table: &mut dyn TableLike, key: &str, value: impl Into<Value>) {
+    let mut value = value.into();
+    if let Some(old) = table.get(key).and_then(Item::as_value) {
+        *value.decor_mut() = old.decor().clone();
+    }
+    match table.get_mut(key) {
+        // The key has text around it too.
+        Some(item) => *item = Item::Value(value),
+        None => drop(table.insert(key, Item::Value(value))),
+    }
 }
 
 /// Changes where Haldir lives on a node that is already in the file.
@@ -59,7 +120,7 @@ pub fn update(path: &Path, node: &NodeConfig) -> Result<Config, String> {
         ];
         for (key, value) in fields {
             match value {
-                Some(value) => table[key] = toml_edit::value(value),
+                Some(value) => set(table, key, value),
                 None => drop(table.remove(key)),
             }
         }
@@ -78,14 +139,14 @@ pub fn set_alerts(
     edit(path, |doc| {
         let table = doc.entry("alerts").or_insert_with(|| Item::Table(Table::new()));
         let table = table.as_table_like_mut().ok_or("`alerts` is not a table.")?;
-        table.insert("desktop", toml_edit::value(desktop));
+        set(table, "desktop", desktop);
         if let Some(attacks) = attacks {
-            table.insert("attacks", toml_edit::value(attacks));
+            set(table, "attacks", attacks);
         }
         match webhook.map(str::trim) {
             None => {}
             Some("") => drop(table.remove("webhook")),
-            Some(address) => drop(table.insert("webhook", toml_edit::value(address))),
+            Some(address) => set(table, "webhook", address),
         }
         Ok(())
     })
@@ -95,18 +156,33 @@ fn edit_nodes(
     path: &Path,
     change: impl FnOnce(&mut ArrayOfTables) -> Result<(), String>,
 ) -> Result<Config, String> {
-    let by_hand =
-        || format!("The nodes in {} are written in a way only a person can change.", path.display());
-    edit(path, |doc| change(doc.get_mut("nodes").and_then(Item::as_array_of_tables_mut).ok_or_else(by_hand)?))
+    edit(path, |doc| change(nodes_of(doc).ok_or_else(|| by_hand(path))?))
+}
+
+fn nodes_of(doc: &mut DocumentMut) -> Option<&mut ArrayOfTables> {
+    doc.get_mut("nodes").and_then(Item::as_array_of_tables_mut)
+}
+
+fn by_hand(path: &Path) -> String {
+    format!("The nodes in {} are written in a way only a person can change.", path.display())
+}
+
+/// Every line ends as on Windows.
+fn is_windows(text: &str) -> bool {
+    let ends = text.matches('\n').count();
+    ends > 0 && ends == text.matches("\r\n").count()
 }
 
 /// Comments, order and everything else stay as they are.
 fn edit(path: &Path, change: impl FnOnce(&mut DocumentMut) -> Result<(), String>) -> Result<Config, String> {
     let text = read(path)?;
     parse(path, &text)?;
+    let windows = is_windows(&text);
+    let text = if windows { text.replace("\r\n", "\n") } else { text };
     let mut doc: DocumentMut = text.parse().map_err(|_| format!("{} is not valid TOML.", path.display()))?;
     change(&mut doc)?;
     let text = doc.to_string();
+    let text = if windows { text.replace('\n', "\r\n") } else { text };
     let config = parse(path, &text)?;
     replace(path, &text).map_err(|err| format!("Cannot save {}: {err}.", path.display()))?;
     Ok(config)

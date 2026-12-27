@@ -8,7 +8,7 @@ use serde::Deserialize;
 use super::Source;
 use super::act::LIMIT;
 use super::remote::Remote;
-use super::shell::{RunAs, quote};
+use super::shell::quote;
 use super::trouble::{AWAY, Trouble, again};
 use crate::actions::mesh::Join;
 use crate::actions::target::Target;
@@ -24,11 +24,10 @@ impl Remote {
     /// processes ever shows them.
     pub async fn enrol(&self, join: &Join, papers: &Papers) -> Result<(), Trouble> {
         let at = self.at()?;
-        let owner = match (&at.run_as, &at.manage_as) {
-            (RunAs::Runuser(user) | RunAs::Sudo(user), manage) if *manage != at.run_as => {
-                format!("chown -R {user}: \"$n\" || exit\n", user = user.as_str())
-            }
-            _ => String::new(),
+        let owner = if at.run_as == at.manage_as {
+            String::new()
+        } else {
+            format!("chown -R {}: \"$n\" || exit\n", quote(at.user()))
         };
         let script = format!(
             "umask 077\nd={dir}\n[ ! -d \"$d\" ] || exit 0\n\

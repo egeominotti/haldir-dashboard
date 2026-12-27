@@ -5,21 +5,23 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 
 use super::act::{Ended, LIMIT, Ran};
-use super::discover::Installation;
 use super::job::BUSY;
 use super::remote::Remote;
-use super::shell::{LIMITED, RunAs, quote};
+use super::shell::{LIMITED, quote};
 use super::trouble::{AWAY, Trouble, again, eventually};
 use crate::actions::Status;
 use crate::actions::plan::Work;
 use crate::parse::{Metrics, clean};
+use crate::session::random_hex;
 
 pub const REPORTS: &str = "haldir-anti-rce";
 pub const STOPS: &str = "haldir-anti-rce-enforce";
 const FILE: &str = "haldir-dashboard.yaml";
+/// What a check says when the change was not made, and will not be.
+const NO: i32 = 1;
 /// Tetragon can take a while to start with many policies.
 const LONG: Duration = Duration::from_secs(150);
 
@@ -138,7 +140,7 @@ impl Remote {
             let problem = Some("Haldir does not run as a systemd service here.".into());
             return Ok(Tetragon { problem, ..Tetragon::default() });
         }
-        let ran = again!(self.look(&state(&user(&at), reads.unwrap_or_default())).await)?;
+        let ran = again!(self.look(&state(at.user(), reads.unwrap_or_default())).await)?;
         match ran.code {
             0 => Ok(read(&ran.text)),
             BUSY => Err("someone else is changing this node".into()),
@@ -170,7 +172,7 @@ fi
 echo '{MARK}'
 {usual}"#,
             binary = quote(at.binary.as_str()),
-            user = quote(&user(&at)),
+            user = quote(at.user()),
             own = make("--auto-detect "),
             usual = make(""),
         );
@@ -211,7 +213,8 @@ echo '{MARK}'
             self.settle(&take_away(load), &is_so(load)).await?;
             return Ok((Status::Done, "The policy is gone.".into()));
         }
-        let user = user(&self.at()?);
+        let at = self.at()?;
+        let user = at.user();
         // Leaves nothing behind, so it can run again.
         let tried = again!(self.away(&try_out(load), LONG).await)?;
         if !tried.ok() {
@@ -219,7 +222,7 @@ echo '{MARK}'
         }
         let mut opened = None;
         if load.open {
-            let ended = self.settle(&open(load, &user), &is_open(load, &user)).await;
+            let ended = self.settle(&open(load, user), &is_open(load, user)).await;
             opened = ended.map_err(gone).map(|b| b.filter(|b| !b.is_empty()))?;
         }
         let mut new = None;
@@ -230,7 +233,7 @@ echo '{MARK}'
                 Err(lost) => return Err(gone(lost)),
             }
         }
-        match self.settle(&put(load, &user), &is_so(load)).await {
+        match self.settle(&put(load, user), &is_so(load)).await {
             Ok(_) => {}
             Err(Trouble::Refused(why)) => return Err(self.undo(why, load, opened, new).await),
             Err(lost) => return Err(lost),
@@ -279,24 +282,30 @@ echo '{MARK}'
     }
 
     /// Runs a script that goes on without the connection. When that is lost, `check` tells how it
-    /// ended: it waits for the script. Returns what the script said, if anybody heard it.
+    /// ended: it waits for the script, and one that arrives after a no does nothing. Returns what
+    /// the script said, if anybody heard it.
     async fn settle(&self, script: &str, check: &str) -> Result<Option<String>, Trouble> {
-        match self.away(script, LONG).await {
+        let id = random_hex().map_err(|_| "this computer cannot make random numbers")?;
+        let late = format!("late=/run/haldir-dashboard-not-{id}\n");
+        match self.away(&format!("{late}{script}"), LONG).await {
             Ok(ran) if ran.ok() => Ok(Some(ran.text)),
             Ok(ran) => Err(ran.reason().into()),
             Err(Trouble::Lost(why)) => {
                 // It may just have begun.
                 sleep(Duration::from_secs(3)).await;
-                for _ in 0..12 {
-                    let ran = again!(self.manage(check, LIMIT).await)?;
-                    match ran.code {
-                        0 => return Ok(None),
-                        BUSY => {}
-                        _ => {
+                let check = format!("{late}{check}");
+                let end = Instant::now() + LONG;
+                while Instant::now() < end {
+                    match again!(self.manage(&check, LIMIT).await) {
+                        Ok(ran) if ran.ok() => return Ok(None),
+                        Ok(ran) if ran.code == NO => {
                             return Err(
                                 "the connection was lost, and the node did not make the change".into()
                             );
                         }
+                        // Only a clear no may undo what may be there.
+                        Ok(_) | Err(Trouble::Refused(_)) => sleep(Duration::from_secs(2)).await,
+                        Err(lost) => return Err(lost),
                     }
                 }
                 Err(Trouble::Lost(why))
@@ -363,13 +372,6 @@ fn gone(why: Trouble) -> Trouble {
 pub fn runs_anything(program: &str) -> bool {
     let name = program.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
     matches!(name, "python" | "ruby" | "node" | "nodejs" | "java" | "dotnet" | "beam.smp")
-}
-
-fn user(at: &Installation) -> String {
-    match &at.run_as {
-        RunAs::Runuser(user) | RunAs::Sudo(user) => user.as_str().to_owned(),
-        RunAs::Myself => at.login.clone(),
-    }
 }
 
 /// `setting <name> <default>`: what Tetragon really uses. It says so when it starts; if that is no
@@ -545,7 +547,9 @@ fn common(load: &Load) -> String {
         r#"umask 022
 trap '' HUP PIPE
 {LIMITED}fail() {{ echo "error: $1" >&2; exit 1; }}
-{lock}{SETTING}d={dir}
+{lock}{SETTING}[ -z "$late" ] || [ ! -e "$late" ] || fail 'this came too late'
+find /run -maxdepth 1 -name 'haldir-dashboard-not-*' -mmin +60 -exec rm -f {{}} + 2>/dev/null
+d={dir}
 p=$d/{FILE}
 mkdir -p "$d" || fail 'the policy cannot be written'
 rm -rf "$(dirname "$d")"/.haldir-dashboard.??????
@@ -636,12 +640,13 @@ fn write(load: &Load) -> String {
     )
 }
 
-/// Its own words, so that nothing is made or deleted.
+/// Its own words, so that no policy is made or deleted. A Tetragon that does not answer is no no.
 fn asking(load: &Load, what: &str) -> String {
     format!(
         "{LIMITED}{lock}{SETTING}p={dir}/{FILE}\n\
-         is() {{ limited 15 tetra tracingpolicy list 2>/dev/null | awk -v n=\"$1\" '$2 == n && / enabled / {{ f = 1 }} END {{ exit !f }}'; }}\n\
-         {what} || exit 1",
+         listed() {{ list=$(limited 15 tetra tracingpolicy list 2>/dev/null) || exit {BUSY}; }}\n\
+         is() {{ printf '%s\\n' \"$list\" | awk -v n=\"$1\" '$2 == n && / enabled / {{ f = 1 }} END {{ exit !f }}'; }}\n\
+         {{ {what}; }} || {{ (: > \"$late\") 2>/dev/null || exit {BUSY}; exit {NO}; }}",
         lock = lock("-s", 10, &format!("exit {BUSY}")),
         dir = quote(&load.dir),
     )
@@ -650,10 +655,13 @@ fn asking(load: &Load, what: &str) -> String {
 /// Whether the change was made, for who lost the connection.
 fn is_so(load: &Load) -> String {
     if load.watch == Watch::Off {
-        return asking(load, &format!("[ ! -f \"$p\" ] && ! is {REPORTS} && ! is {STOPS}"));
+        let gone = format!("listed; ! is {REPORTS} && ! is {STOPS}");
+        // Without Tetragon there is no list, and no policy either.
+        let gone = format!("if systemctl -q is-active tetragon; then {gone}; fi");
+        return asking(load, &format!("[ ! -f \"$p\" ] && {{ {gone}; }}"));
     }
     let text = quote(load.text.trim_end());
-    asking(load, &format!("printf '%s\\n' {text} | cmp -s - \"$p\" && is {}", load.watch.policy()))
+    asking(load, &format!("printf '%s\\n' {text} | cmp -s - \"$p\" && listed && is {}", load.watch.policy()))
 }
 
 fn is_open(load: &Load, user: &str) -> String {
@@ -666,6 +674,7 @@ fn log(load: &Load) -> &str {
 
 /// Starts Tetragon again and waits until it answers, with a policy if one is named.
 const START: &str = r#"start() {
+  since=$(date +%s)
   systemctl reset-failed tetragon 2>/dev/null
   if systemctl restart tetragon; then
     n=0
@@ -676,7 +685,7 @@ const START: &str = r#"start() {
     done
     [ $n -ge 40 ] || return 0
   fi
-  why=$(journalctl -u tetragon -n 20 -o cat --no-pager 2>/dev/null | sed -n 's/.*level=error .* error="\(.*\)"$/\1/p' | tail -n 1)
+  why=$(journalctl -u tetragon --since "@$since" -n 50 -o cat --no-pager 2>/dev/null | sed -n 's/.*level=error .* error="\(.*\)"$/\1/p' | tail -n 1)
   why="Tetragon did not start again. ${why:-Its log does not say why}"
   return 1
 }
@@ -860,6 +869,46 @@ mod tests {
             let ran = Command::new("sh").args(["-n", "-c", &script]).output().unwrap();
             assert!(ran.status.success(), "{}\n{script}", String::from_utf8_lossy(&ran.stderr));
         }
+    }
+
+    /// After a lost connection only a clear no may undo things, and then the order must not work any
+    /// more when it arrives after all.
+    #[test]
+    fn only_a_clear_no_ends_a_change() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("haldir-kernel-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let at = dir.to_str().unwrap();
+        let tetra = format!(
+            "[ ! -e {at}/deaf ] || exit 1; echo 'ID NAME STATE'; cat {at}/loaded 2>/dev/null; exit 0"
+        );
+        let programs = [("flock", ":"), ("tetra", &*tetra), ("systemctl", ":"), ("journalctl", ":")];
+        for (program, text) in programs {
+            fs::write(dir.join(program), format!("#!/bin/sh\n{text}\n")).unwrap();
+            fs::set_permissions(dir.join(program), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut load = with("").load(Watch::Report, "name: a".into(), false);
+        load.dir = at.to_owned();
+        let sh = |script: &str| {
+            let script = format!("late={at}/late\n{}", script.replace("/run", at));
+            let path = format!("{at}:{}", std::env::var("PATH").unwrap());
+            Command::new("sh").args(["-c", &script]).env("PATH", path).output().unwrap()
+        };
+        let code = |script: &str| sh(script).status.code().unwrap();
+
+        fs::write(dir.join(FILE), "name: a\n").unwrap();
+        fs::write(dir.join("loaded"), format!("1 {REPORTS} enabled 0\n")).unwrap();
+        assert_eq!(code(&is_so(&load)), 0);
+        fs::write(dir.join("deaf"), "").unwrap();
+        assert_eq!(code(&is_so(&load)), BUSY, "a list that cannot be read is no answer");
+        assert!(!dir.join("late").exists());
+        fs::remove_file(dir.join("deaf")).unwrap();
+        fs::write(dir.join("loaded"), "").unwrap();
+        assert_eq!(code(&is_so(&load)), NO);
+        let ran = sh(&put(&load, "haldir"));
+        assert!(!ran.status.success() && String::from_utf8_lossy(&ran.stderr).contains("came too late"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

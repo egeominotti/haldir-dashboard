@@ -70,7 +70,16 @@ impl Journal {
             }
             let mut line = serde_json::to_vec(&entry)?;
             line.push(b'\n');
-            let mut file = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
+            let mut file =
+                fs::OpenOptions::new().read(true).append(true).create(true).mode(0o600).open(path)?;
+            // Half a line, from a computer that died while writing, must not take this one with it.
+            let mut last = *b"\n";
+            if file.seek(SeekFrom::End(-1)).is_ok() {
+                file.read_exact(&mut last)?;
+            }
+            if &last != b"\n" {
+                line.insert(0, b'\n');
+            }
             file.write_all(&line)?;
             file.sync_data()?;
         }

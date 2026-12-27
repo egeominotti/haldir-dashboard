@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
 use super::act::{Ended, Health, LIMIT, complaint};
-use super::job::{End, Work, hang_up, one};
+use super::job::{End, Work, wake};
 use super::remote::Remote;
 use super::shell::quote;
 use super::trouble::{AWAY, LOOK, Trouble, again};
@@ -75,7 +75,7 @@ impl Remote {
         let kept = report.backup.map(|b| format!(" The previous file is {b}.")).unwrap_or_default();
         let taken = match before {
             Some(before) => self.confirmed(&before).await,
-            None => self.health().await,
+            None => self.still_well().await,
         };
         let why = match taken {
             Ok(health) if health.shadow_mode == shadow => {
@@ -106,30 +106,24 @@ impl Remote {
         })
     }
 
-    /// Whether Haldir can be told to read its configuration again. Nothing changes.
-    pub async fn can_reload(&self) -> Result<(), Trouble> {
+    /// Whether Haldir can be told to read its configuration again, or why not. Nothing changes.
+    pub async fn can_reload(&self) -> Result<Result<(), String>, Trouble> {
         let ready = self.ready()?;
-        if ready.at.service {
-            return Ok(());
-        }
-        let ran = self.look(&format!("{}one >/dev/null", one(&ready))).await?;
-        if ran.ok() { Ok(()) } else { Err(ran.reason().into()) }
+        let ran = self.look(&format!("{}! deaf || one >/dev/null", wake(&ready))).await?;
+        Ok(if ran.ok() { Ok(()) } else { Err(ran.reason()) })
     }
 
     /// Haldir reads its configuration again.
     pub async fn reload(&self) -> Result<Health, Trouble> {
         let ready = self.ready()?;
         let before = self.counters_before().await?;
-        let script = if ready.at.service {
-            format!("systemctl reload {}", quote(ready.at.unit.as_str()))
-        } else {
-            hang_up(&ready)
-        };
-        let ran = self.look(&script).await?;
+        let ran = self.look(&format!("{}wake", wake(&ready))).await?;
         if !ran.ok() {
             return Err(ran.reason().into());
         }
-        self.confirmed(&before).await
+        let taken = self.confirmed(&before).await;
+        self.changed.notify_one();
+        taken
     }
 
     /// Haldir counts every configuration it takes and every one it refuses.
@@ -141,7 +135,7 @@ impl Remote {
         let last = heard + AWAY + Duration::from_secs(15);
         loop {
             match self.counters().await {
-                Some(now) if now.reloads > before.reloads => return self.health().await,
+                Some(now) if now.reloads > before.reloads => return self.still_well().await,
                 Some(now) if now.reloads_refused > before.reloads_refused => {
                     let why = self.last_words(None).await;
                     return Err(format!("Haldir refused the configuration while loading it: {why}").into());

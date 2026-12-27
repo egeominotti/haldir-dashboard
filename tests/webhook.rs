@@ -147,7 +147,7 @@ async fn messages_wait_for_the_network_in_order_and_across_restarts() {
     memory.push(lost("delta", ""));
     assert!(memory.deliver(&hook, now).await.unwrap().contains("so it waits"));
     assert_eq!(memory.deliver(&hook, now + 5_000).await, None, "not at every turn");
-    memory.save().unwrap();
+    assert_eq!(memory.save(), None);
     assert!(!std::fs::read_to_string(&file).unwrap().contains("SECRET"));
 
     let mut memory = Memory::load(&file);
@@ -160,8 +160,49 @@ async fn messages_wait_for_the_network_in_order_and_across_restarts() {
         receiver.take().iter().map(|r| r.body["text"].as_str().unwrap().to_owned()).collect();
     assert_eq!(texts.len(), 2);
     assert!(texts[0].starts_with("10 minutes ago: aurora") && texts[1].contains("delta"), "{texts:?}");
-    memory.save().unwrap();
+    assert_eq!(memory.save(), None);
     assert!(!std::fs::read_to_string(&file).unwrap().contains("aurora has"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_left_to_think_that_every_message_arrived() {
+    let dir = temp_dir();
+    let receiver = Receiver::start();
+    let hook = webhook(&receiver.url(SECRET));
+    let mut memory = Memory::load(&dir.path().join("alerts.json"));
+    (0..103).for_each(|n| memory.push(lost(&format!("n{n}"), "")));
+    assert_eq!((memory.waiting(), memory.save()), (100, None));
+    let mut memory = Memory::load(&dir.path().join("alerts.json"));
+    memory.deliver(&hook, 200_000).await;
+    memory.deliver(&hook, 200_000).await;
+    let got = receiver.take();
+    assert_eq!(got[0].body["kind"], "messages_dropped");
+    assert!(got[0].body["text"].as_str().unwrap().starts_with("3 older messages"));
+    assert_eq!((got[1].body["node"].as_str(), memory.waiting()), (Some("n3"), 99));
+}
+
+#[test]
+fn a_file_that_cannot_be_saved_is_told_once() {
+    let dir = temp_dir();
+    let place = dir.path().join("place");
+    std::fs::write(&place, "a file, and not a directory").unwrap();
+    let mut memory = Memory::load(&place.join("alerts.json"));
+    memory.push(lost("aurora", ""));
+    assert!(memory.save().unwrap().contains("cannot save"));
+    assert_eq!((memory.save(), memory.save()), (None, None));
+    std::fs::remove_file(&place).unwrap();
+    assert_eq!(memory.save(), None);
+    std::fs::remove_dir_all(&place).unwrap();
+    std::fs::write(&place, "").unwrap();
+    memory.push(lost("delta", ""));
+    assert!(memory.save().is_some(), "again, because it had worked in between");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_of_its_own_is_not_named() {
+    let hook = webhook("https://alerts.private-name.invalid/x");
+    let Outcome::Later(why) = hook.send(&lost("aurora", ""), 0).await else { panic!("nobody is there") };
+    assert!(!why.contains("private-name") && why.contains("(its host)"), "{why}");
 }
 
 #[test]

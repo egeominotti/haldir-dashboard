@@ -1,7 +1,7 @@
 <script lang="ts">
   import { explain, save } from '../lib/api';
 
-  let { node }: { node: string } = $props();
+  let { node, here }: { node: string; here: boolean } = $props();
   const SPANS = [[24, 'Last day'], [168, 'Last week'], [720, 'Last 30 days'], [0, 'Everything it kept']] as const;
   let hours = $state<number>(24);
   let busy = $state(false);
@@ -24,8 +24,8 @@
   <p class="note">Who attacked {node}, step by step, and what Haldir did. Made on the node, saved on this computer.</p>
   <div class="line">
     <select class="field" bind:value={hours} aria-label="Time covered">{#each SPANS as [h, name] (h)}<option value={h}>{name}</option>{/each}</select>
-    <button class="btn" disabled={busy} onclick={() => keep('markdown')}>To read</button>
-    <button class="btn" disabled={busy} onclick={() => keep('json')}>JSON</button>
+    <button class="btn" disabled={busy || !here} onclick={() => keep('markdown')}>To read</button>
+    <button class="btn" disabled={busy || !here} onclick={() => keep('json')}>JSON</button>
   </div>
   {#if busy}<p class="note" role="status">Asking {node}</p>{/if}
   {#if problem}<p class="bad" role="alert">{problem}</p>{/if}

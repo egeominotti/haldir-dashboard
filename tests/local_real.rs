@@ -37,7 +37,7 @@ async fn this_computer_is_watched_and_answers() {
     assert!(ask(ReadCommand::Canaries).await.unwrap().as_array().unwrap().len() >= 3);
     assert_eq!(ask(ReadCommand::Mesh).await.unwrap()["local_version"], version);
     assert_eq!(ask(ReadCommand::DeadLetters).await.unwrap(), serde_json::json!([]));
-    assert!(ask(ReadCommand::Report { hours: 24 }).await.unwrap()["timelines"].is_array());
+    assert!(ask(ReadCommand::Report { hours: 24, rows: 100 }).await.unwrap()["timelines"].is_array());
     let uri = SafeUri::parse("/a?q=1' OR 1=1--; $(reboot)").unwrap();
     let mut request = Request::new(uri.clone());
     request.ip = Some("2001:db8::9".parse().unwrap());

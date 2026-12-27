@@ -103,13 +103,57 @@ pub async fn prepare(
         Some(view) => {
             step.stopped = view.stopped;
             step.at_risk = step.at_risk(fleet);
-            step.fill(fleet, keys, action, &view).await.err()
+            let problem = step.fill(fleet, keys, action, &view).await.err();
+            if problem.is_none() {
+                step.comes_along(action, &view).await;
+            }
+            problem
         }
     };
     step
 }
 
 impl Step {
+    /// Haldir always reads its whole file, also what somebody else wrote there and it did not know yet.
+    async fn comes_along(&mut self, action: &Action, view: &NodeView) {
+        let starts = match (action, &self.work) {
+            (Action::Restart, _) | (_, Work::Version(_) | Work::Edit { how: Apply::Restart, .. }) => true,
+            (
+                Action::Reload
+                | Action::NewCanary { .. }
+                | Action::Plant { .. }
+                | Action::RevokeCanary { .. },
+                _,
+            )
+            | (_, Work::Edit { .. }) => false,
+            _ => return,
+        };
+        if view.unread {
+            self.warns(if starts {
+                "Its file has other changes that Haldir has not read yet. They take effect too."
+            } else {
+                "Its file has other changes that Haldir has not read yet. Those that need no restart take effect too."
+            });
+        }
+        if self.stopped || matches!(action, Action::Observe | Action::Enforce) {
+            return;
+        }
+        let next = match &self.work {
+            Work::Edit { shadow, .. } => Some(*shadow),
+            _ => self.settings().await.ok().map(|s| s.shadow),
+        };
+        // `haldir status` would say what the file says.
+        match (view.shadow, next) {
+            (Some(true), Some(false)) => {
+                self.warns("It only observes now. With this it starts to stop the threats it detects.");
+            }
+            (Some(false), Some(true)) => {
+                self.warns("It stops threats now. With this it only observes, and lets them through.");
+            }
+            _ => {}
+        }
+    }
+
     /// This computer, when a block there covers it: a firewall would cut the connection.
     fn at_risk(&self, fleet: &Fleet) -> Option<(IpAddr, String)> {
         let from = self.source.seen_from()?.to_canonical();
@@ -158,7 +202,7 @@ impl Step {
                 self.edit(&settings, new).await?;
             }
             Action::Kernel { watch } => self.kernel(*watch, view).await?,
-            Action::Observe | Action::Enforce => self.switch(fleet, action == &Action::Observe).await?,
+            Action::Observe | Action::Enforce => self.switch(fleet, action == &Action::Observe, view).await?,
             Action::Configure { text, base } => {
                 // This is also how a file with a mistake is repaired.
                 let present = self.source.read_config().await.map_err(sentence)?;
@@ -220,6 +264,9 @@ impl Step {
             Action::Reload => {
                 let settings = self.settings().await?;
                 self.counts(&settings)?;
+                if let Some(node) = self.source.remote() {
+                    node.can_reload().await.map_err(|why| sentence(why.text()))?.map_err(sentence)?;
+                }
                 self.says("Haldir reads its configuration again. Traffic is not interrupted.");
             }
             Action::Restart => {
@@ -233,11 +280,7 @@ impl Step {
             }
             Action::Unlink { node, address } => {
                 let settings = self.settings().await?;
-                let serial = match keys {
-                    Some(keys) => keys.serial(&keys.name(&node.0, &address.0)).await,
-                    None => None,
-                };
-                self.unlink(&settings, node, address, serial.as_deref()).await?;
+                self.unlink(&settings, node, address, keys).await?;
             }
             Action::Update | Action::Rollback => self.version(action == &Action::Update).await?,
         }
@@ -258,7 +301,8 @@ impl Step {
                 "Haldir would not start again: its configuration has a mistake ({}). Repair it first.",
                 why.text()
             )
-        })
+        })?;
+        Settings::read(text)?.is_seen()
     }
 
     fn lift(&mut self, fleet: &Fleet, target: Target, mesh: bool, inside: bool, view: &NodeView) {
@@ -421,9 +465,15 @@ impl Step {
         self.edit(&settings, new).await
     }
 
-    async fn switch(&mut self, fleet: &Fleet, observe: bool) -> Result<(), Problem> {
+    async fn switch(&mut self, fleet: &Fleet, observe: bool, view: &NodeView) -> Result<(), Problem> {
         let settings = self.settings().await?;
         if settings.shadow == observe {
+            if view.unread && view.shadow == Some(!observe) {
+                return Err(
+                    "Its file says so already, and Haldir has not read it yet. Make it read its file again."
+                        .into(),
+                );
+            }
             return Err(format!("It is already {}.", if observe { "observing" } else { "enforcing" }));
         }
         if observe {

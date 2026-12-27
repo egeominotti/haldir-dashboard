@@ -19,8 +19,21 @@ struct Parsed {
     shadow_mode: Option<bool>,
     trusted_proxies: Vec<String>,
     sentinel: Sentinel,
+    http: Http,
     enforce: Enforce,
     observability: Observability,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct Http {
+    enabled: bool,
+}
+
+impl Default for Http {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 #[derive(Deserialize)]
@@ -86,6 +99,15 @@ impl Settings {
         self.parsed.observability.metrics_enabled
     }
 
+    /// Its admin address belongs to its web part. Without that a Haldir that runs looks like one that
+    /// does not.
+    pub fn is_seen(&self) -> Result<(), String> {
+        if self.parsed.http.enabled {
+            return Ok(());
+        }
+        Err("With `http.enabled` off nobody can tell from here whether Haldir runs, so do this on the node itself.".into())
+    }
+
     /// Where Haldir sends its alerts is set.
     pub fn has_alerts(&self) -> bool {
         self.parsed.enforce.alert_webhook_url.is_some() || self.parsed.enforce.alert_webhook_url_env.is_some()
@@ -133,6 +155,12 @@ mod tests {
     fn haldir_observes_by_default_unless_standalone() {
         assert!(!read("").shadow && read("mode = \"inline\"").shadow);
         assert!(!read("mode = \"inline\"\nshadow_mode = false").shadow);
+    }
+
+    #[test]
+    fn a_haldir_without_its_web_part_cannot_be_seen() {
+        assert!(read("").is_seen().is_ok() && read("[http]\nlisten_addr = \"a\"").is_seen().is_ok());
+        assert!(read("[http]\nenabled = false").is_seen().is_err());
     }
 
     #[test]
