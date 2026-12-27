@@ -153,15 +153,17 @@ Anyone who can use your account on this computer can already use your SSH keys. 
 Run the install command again to update. To choose a version or to uninstall:
 
 ```bash
-curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --version 0.1.0
+curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --version 0.2.0
 curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --uninstall
 ```
 
 Uninstalling removes the program and keeps `~/.haldir/dashboard.toml`. If you use alerts in the background, run `haldir-dashboard watch --uninstall` first.
 
-## Third-party software
+## License
 
-The program contains open source libraries and fonts. Their licenses are in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt), also inside every archive of a release. After changing a dependency, run `python3 scripts/licenses.py`.
+Haldir Dashboard is released under the [Apache License 2.0](LICENSE), like Haldir.
+
+The program contains open source libraries and fonts. Their licenses are in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt), and both files are inside every archive of a release. After changing a dependency, run `python3 scripts/licenses.py`.
 
 ## Build from source
 
