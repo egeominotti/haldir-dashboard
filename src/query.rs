@@ -252,22 +252,28 @@ pub struct Actor {
 pub fn actor(fleet: &Fleet, id: &str) -> Option<Actor> {
     let s = fleet.lock();
     let events: Vec<&ThreatEvent> = s.events.iter().filter(|e| *e.actor == *id).collect();
-    let (first, last) = (events.first()?, events.last()?);
+    let now = now_ms();
+    let lists = s.nodes.iter().filter_map(|n| s.bans.get(&n.id)).flatten();
+    let bans = lists.filter(|b| b.target == id && b.expires.is_none_or(|at| at > now));
+    let bans: Vec<Ban> = bans.cloned().collect();
+    // What is still blocked is told also when what it did is long forgotten.
+    if events.is_empty() && bans.is_empty() {
+        return None;
+    }
     let mut canaries: Vec<Arc<str>> = events.iter().filter_map(|e| e.canary.clone()).collect();
     canaries.sort();
     canaries.dedup();
-    let bans = s.nodes.iter().filter_map(|n| s.bans.get(&n.id)).flatten();
     Some(Actor {
-        actor: Arc::clone(&first.actor),
+        actor: Arc::from(id),
         class: class_of(&events),
         nodes: nodes_of(&events),
-        first: first.ts,
-        last: last.ts,
+        first: events.first().map_or(0, |e| e.ts),
+        last: events.last().map_or(0, |e| e.ts),
         count: total_of(&events),
         median_gap_ms: median(&gaps(&events)),
         canaries,
         events: events.iter().rev().take(ACTOR_EVENTS).map(|e| (*e).clone()).collect(),
-        bans: bans.filter(|b| b.target == id).cloned().collect(),
+        bans,
     })
 }
 

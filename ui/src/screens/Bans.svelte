@@ -7,6 +7,7 @@
   import { live } from '../lib/load.svelte';
   import { fleet, view } from '../lib/store.svelte';
   import type { Ban } from '../lib/types';
+  import { banWord, ORDERED } from '../lib/words';
 
   const data = live((signal) => (void doing.done, get<{ bans: Ban[]; missing: string[] }>('/api/bans', {}, signal)));
   let target = $state('');
@@ -43,7 +44,8 @@
       return { b, key: `${key} ${(seen[key] = (seen[key] ?? 0) + 1)}` };
     });
   });
-  const targets = $derived(new Set(bans.map((b) => b.target)).size);
+  const ordered = $derived(bans.filter((b) => b.verdict === 'seen').length);
+  const targets = $derived(new Set(bans.filter((b) => b.verdict !== 'seen').map((b) => b.target)).size);
   const missing = $derived(data.value?.missing ?? []);
 </script>
 
@@ -57,19 +59,20 @@
   </form>
   {#if data.error}<p class="bad">{data.error}</p>
   {:else if data.value}
-    <p>{missing.length === fleet.nodes.length ? 'Not known.' : `${plural(bans.length, 'ban')} on ${plural(targets, 'target')}.`}
-      {#if missing.length}<span class="bad">{list(missing)} {missing.length === 1 ? 'is' : 'are'} not answering, so those bans are missing here.</span>{/if}</p>
+    <p>{missing.length === fleet.nodes.length ? 'Not known.' : `${plural(bans.length - ordered, 'ban')} on ${plural(targets, 'target')}${ordered ? `, and ${plural(ordered, 'isolation')} ordered` : ''}.`}
+      {#if missing.length}<span class="bad">{list(missing)} {missing.length === 1 ? 'does' : 'do'} not list {missing.length === 1 ? 'its' : 'their'} bans now, so they are missing here.</span>{/if}</p>
     {#if bans.length}
       <Horizon {bans} bind:hour />
       <input class="field search" bind:value={text} placeholder="Filter by target or node" aria-label="Filter bans" spellcheck="false" autocomplete="off" />
       <div class="scroll"><table>
         <thead><tr><th>Target</th><th>Lifts in</th><th>Node</th><th>Effect</th><th>Kind</th><th><span class="sr">Actions</span></th></tr></thead>
         <tbody>{#each rows as { b, key } (key)}
-          <tr><td>{#if b.kind === 'ip' || b.kind === 'session'}<button class="word" onclick={() => view.selectActor(b.target)}>{b.target}</button>{:else}{b.target}{/if}</td>
-            <td>{b.expires === null ? 'never' : span(b.expires - fleet.now)}</td><td>{b.node}</td><td><Mark verdict={b.verdict} /></td><td>{b.kind}</td>
+          <tr><td>{#if b.kind === 'ip' || b.kind === 'session' || b.kind === 'workload'}<button class="word" onclick={() => view.selectActor(b.target)}>{b.target}</button>{:else}{b.target}{/if}</td>
+            <td>{b.expires === null ? 'never' : span(b.expires - fleet.now)}</td><td>{b.node}</td><td><Mark verdict={b.verdict} text={banWord(b)} /></td><td>{b.kind}</td>
             <td class="num act">{#if b.kind === 'ip' || b.kind === 'cidr' || b.kind === 'session'}<button class="word" onclick={() => lift(b.target)}>Unblock</button>{/if}</td></tr>
         {:else}<tr><td colspan="6">No ban matches.</td></tr>{/each}</tbody>
       </table></div>
+      {#if found.some((b) => b.verdict === 'seen')}<p class="note">{ORDERED}</p>{/if}
       {#if found.length > limit}<button class="btn more" onclick={() => (limit += 500)}>Show {Math.min(500, found.length - limit)} more of {found.length - limit}</button>{/if}
     {/if}
   {:else}<p class="note">Loading</p>{/if}

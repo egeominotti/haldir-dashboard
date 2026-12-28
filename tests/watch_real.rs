@@ -234,6 +234,24 @@ fn the_service_is_installed_replaced_and_removed_without_sudo() {
     let others = fs::read_dir(file.parent().unwrap()).unwrap().count();
     assert_eq!(others, 1, "no temporary file is left");
 
+    // Whatever the service manager says, one that still watches is not called gone.
+    let lock = fs::File::create(home.join(".haldir/watch.lock")).unwrap();
+    lock.lock().unwrap();
+    let stays = program(&home, &bin, &["--uninstall"]);
+    assert!(
+        !stays.status.success() && said(&stays).contains("still run on this computer"),
+        "{}",
+        said(&stays)
+    );
+    drop(lock);
+    assert!(program(&home, &bin, &["--install"]).status.success());
+    if cfg!(target_os = "linux") {
+        fs::write(dir.path().join("fail"), "").unwrap();
+        let alone = program(&home, &bin, &["--uninstall"]);
+        assert!(!alone.status.success() && said(&alone).contains("nothing was removed"), "{}", said(&alone));
+        assert!(file.exists());
+        fs::remove_file(dir.path().join("fail")).unwrap();
+    }
     let gone = program(&home, &bin, &["--uninstall"]);
     assert!(gone.status.success() && !file.exists());
     assert!(home.join(".haldir/dashboard.toml").exists());

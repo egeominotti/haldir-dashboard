@@ -93,6 +93,11 @@ impl Manager {
         (!wrong.is_empty()).then(|| wrong.join("\n"))
     }
 
+    /// Whether it starts at the next login. launchd reads every file in its folder.
+    fn comes_back(self) -> bool {
+        self == Self::Launchd || run("systemctl", &["--user", "is-enabled", "--quiet", UNIT]).is_ok()
+    }
+
     fn start(self, home: &Path, file: &Path) -> Result<(), String> {
         match self {
             Self::Launchd => {
@@ -134,10 +139,8 @@ pub fn install(home: &Path) -> Result<String, String> {
     let file = manager.file(home);
     config::replace(&file, &text).map_err(|err| format!("cannot write {}: {err}", file.display()))?;
     manager.start(home, &file).map_err(|why| {
-        format!(
-            "{} was written but could not be started now: {why}. It starts at your next login",
-            file.display()
-        )
+        let later = if manager.comes_back() { "It starts at your next login" } else { "Try it again" };
+        format!("{} was written but could not be started now: {why}. {later}", file.display())
     })?;
     let mut said = format!("Watching from now on, and at every login. Service: {}", file.display());
     if manager == Manager::Systemd && !stays() {
@@ -162,6 +165,16 @@ fn stays() -> bool {
 pub fn uninstall(home: &Path) -> Result<String, String> {
     let manager = Manager::here();
     let file = manager.file(home);
+    // Without its file it would still run, and nobody could stop it from here any more.
+    if manager == Manager::Systemd
+        && file.is_file()
+        && let Err(why) = run("systemctl", &["--user", "show-environment"])
+    {
+        return Err(format!(
+            "nothing was removed, because systemd cannot be asked: {why}. Do it in a login of this user, not \
+             through su or sudo"
+        ));
+    }
     // Stopping fails when it does not run, which is what is wanted.
     match manager {
         Manager::Launchd => {
@@ -178,6 +191,16 @@ pub fn uninstall(home: &Path) -> Result<String, String> {
     }
     if manager == Manager::Systemd {
         let _ = run("systemctl", &["--user", "daemon-reload"]);
+    }
+    // The service manager can be out of reach, so what runs is asked itself. It takes a moment to end.
+    let ended = (0..20).any(|n| {
+        std::thread::sleep(Duration::from_millis(if n == 0 { 0 } else { 250 }));
+        !super::is_running(home)
+    });
+    if !ended {
+        return Err("the service was removed, but alerts still run on this computer now. End \
+                    `haldir-dashboard watch` by hand"
+            .into());
     }
     Ok("The service was removed. Your settings in ~/.haldir/dashboard.toml are still there.".into())
 }

@@ -19,7 +19,7 @@
   {#if data.error}<p class="bad">{data.error}</p>
   {:else if !data.value}<p class="note">Loading</p>
   {:else}
-    <p class="note">{all.length ? `In the last 24 hours ${plural(all.length, 'attacker')} went through more than one part of Haldir.` : 'In the last 24 hours nobody went through more than one part of Haldir.'}
+    <p class="note">{all.length ? `In the last 24 hours ${plural(all.length, 'attacker')} went through more than one part of Haldir.` : missing.length === data.value.length ? '' : 'In the last 24 hours nobody went through more than one part of Haldir.'}
       {#if missing.length}<span class="bad">{list(missing)} did not answer.</span>{/if}</p>
     {#if all.length}
       <div class="scroll"><table>

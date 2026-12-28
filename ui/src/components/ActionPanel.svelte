@@ -13,11 +13,11 @@
 
   const WORDS: Record<string, string> = {
     lift: 'Unblock', ban: 'Block', allow: 'Never block', disallow: 'Stop exempting', enforce: 'Start enforcing', observe: 'Only observe',
-    restart: 'Restart', update: 'Update', rollback: 'Go back', configure: 'Apply', new_canary: 'Create', revoke_canary: 'Revoke', plant: 'Write the files', kernel: 'Load the policy', reload: 'Read again', link: 'Link', unlink: 'Take out', retry_deliveries: 'Retry', test_alert: 'Send',
+    restart: 'Restart', update: 'Update', rollback: 'Go back', configure: 'Apply', new_canary: 'Create', revoke_canary: 'Revoke', plant: 'Write the files', kernel: 'Load the policy', tetragon: 'Install', reload: 'Read again', link: 'Link', unlink: 'Take out', retry_deliveries: 'Retry', test_alert: 'Send',
   };
   /** The same edit cannot be right for two different files, and a decoy lives on one node. */
   const single = $derived(['configure', 'revoke_canary', 'link', 'unlink'].includes(deed.action.do));
-  const word = $derived(deed.action.do === 'kernel' && deed.action.watch === 'off' ? 'Take it away' : (WORDS[deed.action.do] ?? 'Run'));
+  const word = $derived((deed.action.do === 'kernel' && deed.action.watch === 'off') || (deed.action.do === 'tetragon' && !deed.action.install) ? 'Take it away' : (WORDS[deed.action.do] ?? 'Run'));
   const names = $derived(deed.ready.map((s) => s.node));
   /** Nodes that would go through exactly the same are described once. */
   const groups = $derived.by(() => {

@@ -93,7 +93,7 @@
       <ul>{#each hosts.nodes as node (node.host)}<li><NodeSettings {node} changed={read} /></li>{/each}</ul>
     {/if}
     <h1 class={{ next: hosts?.nodes.length }}>{hosts?.nodes.length ? 'Add nodes' : 'Connect your nodes'}</h1>
-    <p>These are the names in your SSH configuration. Pick the servers that run Haldir. The dashboard connects with your own <b>ssh</b> and installs nothing on them.</p>
+    <p>These are the names in your SSH configuration. Pick the servers that run Haldir. The dashboard connects with your own <b>ssh</b> and installs nothing on them unless you ask.</p>
     {#if problem}<p class="bad" role="alert">{problem}</p>{/if}
     {#if hosts}
       {#if others.length > 12}<input class="field find" bind:value={filter} placeholder="Filter {others.length} names" aria-label="Filter names" spellcheck="false" autocomplete="off" />{/if}

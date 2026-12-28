@@ -69,6 +69,19 @@ async fn a_confirmation_works_once_and_nothing_runs_before_it() {
     assert!(desk.engine.run("made up").await.is_err());
 }
 
+/// A mesh peer that observes takes note of a block and does not follow it.
+#[tokio::test]
+async fn a_block_says_which_peer_does_not_stop_anybody() {
+    let (fleet, desk) = demo_desk(None);
+    let warned = async || {
+        let plan = desk.plan(&["delta"], json!({"do": "ban", "target": "198.51.100.1", "secs": 600})).await;
+        plan["steps"][0]["warnings"].to_string().contains("aurora only observes")
+    };
+    assert!(!warned().await);
+    fleet.update_node("aurora", |n| n.shadow = Some(true));
+    assert!(warned().await);
+}
+
 #[tokio::test]
 async fn a_node_that_does_not_answer_is_left_out_and_said() {
     let (_, desk) = demo_desk(None);
@@ -475,7 +488,7 @@ async fn a_server_without_sudo_says_no_at_once() {
     let began = Instant::now();
     // What can be known before the yes is said before it.
     for (action, status) in
-        [("restart", Status::Failed), ("reload", Status::Skipped), ("observe", Status::Skipped)]
+        [("restart", Status::Skipped), ("reload", Status::Skipped), ("observe", Status::Skipped)]
     {
         let why = desk.ends("aurora", json!({"do": action}), status).await;
         assert!(why.contains("command not found: sudo"), "{action}: {why}");

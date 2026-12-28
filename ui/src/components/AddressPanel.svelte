@@ -35,7 +35,8 @@
   {:else}
     {#if stopped.length}<p>{free.length ? 'Only in part: it is' : 'No, it is'} stopped on {list(stopped.map((p) => p.node))}{free.length ? ` and gets in on ${list(free)}` : ''}.</p>
     {:else if exempt.length && !open.length}<p>Yes, and it is never blocked.</p>
-    {:else}<p>Yes. {silent.length === places.length ? 'But no node is answering.' : 'It is not blocked on any connected node.'}</p>{/if}
+    {:else if silent.length === places.length}<p>Not known: no node says whom it blocks now.</p>
+    {:else}<p>{silent.length ? 'Yes, on the nodes that say whom they block.' : 'Yes. It is not blocked on any node.'}</p>{/if}
     {#each within as p (p.node)}<p class="place"><b>{p.node}</b> does not stop the whole network, but {plural(p.inside, 'ban')} in it. <button class="word" onclick={() => doing.ask({ do: 'lift', target: id, mesh, inside: true }, [p.node])}>Unblock {p.inside === 1 ? 'it' : 'them'}</button></p>{/each}
     {#each stopped as p (p.node)}
       <div class="place">
@@ -53,7 +54,7 @@
       <p class="place"><b>{p.node}</b> never blocks it{p.exempt && !same(p.exempt) ? `, as part of ${p.exempt}` : ''}.
         {#if p.exempt && same(p.exempt)}<button class="word" onclick={() => doing.ask({ do: 'disallow', target: p.exempt! }, [p.node])}>Stop exempting</button>{/if}</p>
     {/each}
-    {#if silent.length}<p class="note place">{list(silent.map((p) => p.node))} {silent.length === 1 ? 'is' : 'are'} not answering, so this may be incomplete.</p>{/if}
+    {#if silent.length}<p class="note place">{list(silent.map((p) => p.node))} {silent.length === 1 ? 'does' : 'do'} not say whom {silent.length === 1 ? 'it blocks' : 'they block'} now, so this may be incomplete.</p>{/if}
     <div class="ways">
       {#if stopped.length}<button class="btn go" onclick={() => doing.ask({ do: 'lift', target: id, mesh }, stopped.map((p) => p.node))}>Unblock</button>{/if}
         {#if deeper}<button class="btn" onclick={() => doing.ask({ do: 'lift', target: id, mesh, inside: true }, stopped.map((p) => p.node))}>Unblock all of it</button>{/if}

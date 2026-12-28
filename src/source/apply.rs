@@ -16,6 +16,30 @@ use crate::parse::{Metrics, clean};
 /// ended, if nobody set another time.
 const STOPPING: Duration = Duration::from_secs(180);
 
+pub const UNTOUCHED: &str = "Nothing was touched";
+const BACK: &str = "The previous configuration is back and running";
+const DOWN: &str = "The previous file is back, but Haldir does not run with it";
+const STUCK: &str = "The previous file could not be put back";
+const EITHER: &str = "Haldir does not run with the previous file either";
+const NEWER: &str = "The previous file did not work any more, so the new one is active";
+const UNSURE: &str = "The previous file may not be back";
+/// Before the path of the file from before.
+const BACKUP: &str = " The previous file is /";
+
+/// How a change of the configuration that did not work left the node, without the reasons: those can
+/// quote a value from the file, and are for the screen only.
+pub fn without_reasons(text: &str) -> String {
+    let Some((first, rest)) = text.split_once(':') else {
+        return text.to_owned();
+    };
+    let ends = [UNTOUCHED, BACK, DOWN, STUCK, EITHER, NEWER, UNSURE];
+    let last = ends.iter().filter_map(|end| rest.rfind(end).map(|at| (at, *end))).max();
+    let after = last.and_then(|(at, _)| rest.get(at..)).unwrap_or(rest);
+    let end = last.map(|(_, end)| format!(" {end}.")).unwrap_or_default();
+    let backup = after.rfind(BACKUP).and_then(|at| after.get(at..)).unwrap_or_default();
+    format!("{first}.{end}{backup}")
+}
+
 /// How a new configuration takes effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Apply {
@@ -52,7 +76,6 @@ impl Remote {
     /// Replaces the configuration. The node puts the old one back if Haldir does not take it, even
     /// when nobody is connected any more.
     pub async fn configure(&self, old: &str, new: &str, how: Apply, shadow: bool) -> Result<Ended, Trouble> {
-        const BACK: &str = "The previous configuration is back and running";
         let ready = self.ready()?;
         // Read first: without it nobody could tell whether Haldir took the change.
         let before = match how {
@@ -63,13 +86,9 @@ impl Remote {
         let report = self.carry(&ready, &Work::Configure { old, new, how }).await?;
         match report.end {
             End::Done => {}
-            End::Untouched(why) => return Err(format!("{why}. Nothing was touched").into()),
+            End::Untouched(why) => return Err(format!("{why}. {UNTOUCHED}").into()),
             End::Back(why) => return Err(format!("{fails}: {why}. {BACK}").into()),
-            End::Down(why) => {
-                let text =
-                    format!("{fails}: {why}. The previous file is back, but Haldir does not run with it");
-                return Err(text.into());
-            }
+            End::Down(why) => return Err(format!("{fails}: {why}. {DOWN}").into()),
         }
         self.changed.notify_one();
         let kept = report.backup.map(|b| format!(" The previous file is {b}.")).unwrap_or_default();
@@ -84,25 +103,18 @@ impl Remote {
             Ok(_) => "Haldir kept its old mode".to_owned(),
             // Going back needs the node too, and the new file may be fine.
             Err(Trouble::Lost(why)) => {
-                let text =
-                    format!("{why} after the file was replaced. When the node is back, check it.{kept}");
-                return Err(Trouble::Lost(text));
+                return Err(Trouble::Lost(format!("The new file is in place, but {why}.{kept}")));
             }
             Err(Trouble::Refused(why)) => why,
         };
         Err(match self.carry(&ready, &Work::Configure { old: new, new: old, how }).await {
             Ok(back) => match back.end {
                 End::Done => format!("{why}. {BACK}").into(),
-                End::Untouched(again) => {
-                    format!("{why}. The previous file could not be put back: {again}.{kept}").into()
-                }
-                End::Back(again) | End::Down(again) => {
-                    format!("{why}. Haldir does not run with the previous file either: {again}.{kept}").into()
-                }
+                End::Untouched(again) => format!("{why}. {STUCK}: {again}.{kept}").into(),
+                End::Back(again) => format!("{why}. {NEWER}: {again}.{kept}").into(),
+                End::Down(again) => format!("{why}. {EITHER}: {again}.{kept}").into(),
             },
-            Err(again) => {
-                Trouble::Lost(format!("{why}. {} while putting the previous file back.{kept}", again.text()))
-            }
+            Err(again) => Trouble::Lost(format!("{why}. {UNSURE}: {}.{kept}", again.text())),
         })
     }
 
@@ -298,14 +310,64 @@ impl Service {
 
 fn untouched(why: Trouble) -> Trouble {
     match why {
-        Trouble::Refused(why) => Trouble::Refused(format!("{why}. Nothing was touched")),
+        Trouble::Refused(why) => Trouble::Refused(format!("{why}. {UNTOUCHED}")),
         lost @ Trouble::Lost(_) => lost,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Service;
+    use super::{NEWER, Service, without_reasons};
+
+    #[test]
+    fn the_record_keeps_how_the_node_was_left_and_no_value() {
+        let kept = " The previous file is /etc/haldir/haldir.toml.1.bak.";
+        for (said, recorded) in [
+            (
+                "Haldir does not start: line 4: \"hunter2\". The previous configuration is back and running.",
+                "Haldir does not start. The previous configuration is back and running.",
+            ),
+            (
+                "Haldir does not start: no \"hunter2\". The previous file is back, but Haldir does not run with it.",
+                "Haldir does not start. The previous file is back, but Haldir does not run with it.",
+            ),
+            (
+                "Haldir would refuse it: \"hunter2\". Nothing was touched.",
+                "Haldir would refuse it. Nothing was touched.",
+            ),
+            (
+                "Haldir kept its old mode. The previous configuration is back and running.",
+                "Haldir kept its old mode. The previous configuration is back and running.",
+            ),
+            (
+                &format!(
+                    "Haldir refused it: \"hunter2\". The previous file could not be put back: disk full.{kept}"
+                ),
+                &format!("Haldir refused it. The previous file could not be put back.{kept}"),
+            ),
+            (
+                &format!(
+                    "Haldir kept its old mode. Haldir does not run with the previous file either: \"hunter2\".{kept}"
+                ),
+                &format!(
+                    "Haldir kept its old mode. Haldir does not run with the previous file either.{kept}"
+                ),
+            ),
+            (
+                &format!(
+                    "Haldir refused it: \"hunter2\". The previous file may not be back: the connection was lost.{kept}"
+                ),
+                &format!("Haldir refused it. The previous file may not be back.{kept}"),
+            ),
+            (
+                &format!("Haldir refused it: \"hunter2\". {NEWER}: \"hunter2\".{kept}"),
+                &format!("Haldir refused it. {NEWER}.{kept}"),
+            ),
+            ("Something new: \"hunter2\".", "Something new."),
+        ] {
+            assert_eq!(without_reasons(said), recorded);
+        }
+    }
 
     #[test]
     fn what_systemd_says_tells_a_crash_from_work_in_progress() {

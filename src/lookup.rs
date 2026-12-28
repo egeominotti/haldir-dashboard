@@ -46,7 +46,8 @@ pub fn lookup(fleet: &Fleet, target: Target) -> Lookup {
         };
         Place {
             node: Arc::clone(&n.id),
-            live: n.link == Link::Live,
+            // Connected, and its list of bans was read.
+            live: n.link == Link::Live && s.bans.contains_key(&n.id),
             bans: bans().filter(|b| covers(&b.target)).cloned().collect(),
             inside: bans().filter(within).count(),
             exempt: n.allowlist.iter().find(|net| covers(net)).cloned(),

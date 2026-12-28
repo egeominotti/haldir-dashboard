@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-use crate::model::{Ban, Counts, Layer, Link, NodeView, ThreatEvent, now_ms};
+use crate::model::{Ban, Counts, Layer, Link, NodeView, ThreatEvent, Verdict, now_ms};
 use crate::watch::intruder::{Sign, sign};
 
 /// Events kept across the fleet. Older ones stay on the nodes.
@@ -123,7 +123,8 @@ impl Fleet {
     pub fn set_bans(&self, id: &str, bans: Vec<Ban>) {
         let mut s = self.lock();
         if let Some(node) = s.nodes.iter_mut().find(|n| &*n.id == id) {
-            node.bans = Some(bans.len());
+            // An order that nobody may follow blocks nothing.
+            node.bans = Some(bans.iter().filter(|b| b.verdict != Verdict::Seen).count());
         }
         s.bans.insert(Arc::from(id), bans);
     }

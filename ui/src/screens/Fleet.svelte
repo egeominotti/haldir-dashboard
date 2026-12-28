@@ -40,10 +40,12 @@
   const unknown = $derived(data.value ? blind(data.value, (view.moment ?? fleet.now) - HOUR, view.moment ?? fleet.now) : { none: [], part: [] });
   /** Nodes whose numbers do not go back an hour. */
   const short = $derived(view.moment === null ? fleet.live.filter((n) => covers(n, fleet.now) !== null) : []);
-  const nothing = $derived(view.moment === null ? !fleet.live.length : unknown.none.length === fleet.nodes.length);
+  /** Connected nodes whose event log is not read, so zero says nothing. */
+  const deaf = $derived(view.moment === null ? fleet.live.filter((n) => !n.live_events).map((n) => n.id) : []);
+  const nothing = $derived(view.moment === null ? fleet.live.length === deaf.length : unknown.none.length === fleet.nodes.length);
   const observers = $derived(counts.some((c) => c.node.shadow));
   const away = $derived(fleet.silent.map((n) => n.id));
-  const mode = (n: NodeView) => (n.stopped ? 'Haldir is down' : n.link === 'connecting' ? 'connecting' : n.link !== 'live' ? 'no answer' : stance(n.shadow));
+  const mode = (n: NodeView) => (n.stopped ? (n.hangs ? 'Haldir does not answer' : 'Haldir is down') : n.link === 'connecting' ? 'connecting' : n.link !== 'live' ? 'no answer' : stance(n.shadow));
 </script>
 
 {#snippet names(ids: string[])}{const shown = $derived(ids.length > 4 ? ids.slice(0, 3) : ids)}{const rest = $derived(ids.length - shown.length)}{#each shown as id, i (id)}{i ? (i === shown.length - 1 && !rest ? ' and ' : ', ') : ''}<button class="word" onclick={() => view.selectNode(id)}>{id}</button>{/each}{#if rest}&nbsp;and {rest} more{/if}{/snippet}
@@ -55,9 +57,10 @@
     {#if threats(total) === 0}{nothing ? 'nothing is known about any node.' : 'nothing suspicious reached the fleet.'}
     {:else}
       <b>{count(total.trapped)}</b> {total.trapped === 1 ? 'request was' : 'requests were'} trapped and <b>{count(total.dropped)}</b> dropped{#if mostly.length}, mostly on {@render names(mostly)}{/if}.
-      {#if total.seen}{observers ? 'Nodes that only observe' : 'Rules that only observe'} saw <b>{count(total.seen)}</b> more and let them through.{/if}
+      {#if total.seen}{observers ? 'Nodes or rules that only observe' : 'Rules that only observe'} saw <b>{count(total.seen)}</b> more and let them through.{/if}
     {/if}
     {#if view.moment !== null && !nothing && unknown.none.length}There is no data from {@render names(unknown.none)}.{/if}
+    {#if deaf.length && (!nothing || threats(total))}New threats on {@render names(deaf)} do not appear, because {deaf.length === 1 ? 'its event log is' : 'their event logs are'} not read.{/if}
     {#if view.moment !== null}The list below shows the present.{/if}
     {#if short.length}What is known of {@render names(short.map((n) => n.id))} is shorter: {short.length === 1 ? 'the last' : 'at least the last'} {spell(Math.min(...short.map((n) => covers(n, fleet.now) ?? HOUR)))}.{/if}
     {#if away.length && view.moment === null && (!nothing || threats(total))}{@render names(away)} {away.length === 1 ? 'is not answering, so its' : 'are not answering, so their'} latest numbers are missing.{/if}

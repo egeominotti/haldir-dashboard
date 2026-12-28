@@ -2,7 +2,7 @@
 
 A local web interface to watch and control a fleet of [Haldir](https://github.com/egeominotti/haldir) nodes from one place: nodes, threats, attackers, bans, canaries and mesh health.
 
-It is one program that runs on your own computer, macOS or Linux. It reaches your servers through the SSH access you already have, and nothing is installed on them.
+It is one program that runs on your own computer, macOS or Linux. It reaches your servers through the SSH access you already have, and nothing is installed on them unless you ask for [Tetragon](#inside-the-server).
 
 ![The fleet screen, showing the demo fleet](docs/screenshot.png)
 
@@ -75,9 +75,9 @@ The page shows what Haldir does now. When `haldir.toml` says something that Hald
 
 If Haldir does not start on a node, the page can still start it, go back a version or fix its configuration, as long as the server answers. A mistake in the file is shown with its line, and a node that runs with a broken file is not restarted before it is repaired.
 
-Everything done from the page is listed in **Activity** and kept in `~/.haldir/dashboard-actions.jsonl`. The value of a decoy is shown once and never written there.
+Everything done to your nodes from the page is listed in **Activity** and kept in `~/.haldir/dashboard-actions.jsonl`. The value of a decoy is shown once and never written there.
 
-These changes need `root`, or a user with `sudo` that does not ask for a password. Without it, blocks and decoys still work if you can become the user that runs Haldir; the rest says what is missing.
+These changes need `root`, or a user with `sudo` that does not ask for a password. Without it, blocks still work if you can become the user that runs Haldir. A decoy is written too, but starts or stops working only when Haldir reads its file again. The rest says what is missing.
 
 ### Someone was stopped by mistake
 
@@ -85,9 +85,19 @@ Press `⌘K` or `Ctrl K` and type the address. The panel says whether it can get
 
 ### Inside the server
 
-Haldir sees what visitors ask for. With [Tetragon](https://tetragon.io) 1.6 or later on the node, the kernel also sees what happens inside it: a web program that starts a shell, reads passwords or tries to become root. Under **Config**, **Kernel**, the dashboard makes a policy for the programs it finds, tries it, loads it, and lets Haldir hear the reports. If anything fails, it takes it away again.
+Haldir sees what visitors ask for. With [Tetragon](https://tetragon.io) on the node, the kernel also sees what happens inside it: a web program that starts a shell, reads passwords or tries to become root. Under **Config**, **Kernel**, the dashboard makes a policy for the programs it finds, tries it, loads it, and lets Haldir hear the reports. If anything fails, it takes it away again.
 
-Start with **Only report**. **Also stop it** ends such a program at once, and some sites do these things in normal use: PHP that sends mail through sendmail, for example. If your site runs with Python, Ruby, Java or Node.js, everything else on the server that runs with it counts too, such as scheduled jobs; the plan names them. The dashboard does not install Tetragon.
+Start with **Only report**. **Also stop it** ends such a program at once, and some sites do these things in normal use: PHP that sends mail through sendmail, for example. If your site runs with Python, Ruby, Java or Node.js, everything else on the server that runs with it counts too, such as scheduled jobs; the plan names them.
+
+If Tetragon is not there, **Install Tetragon** puts version 1.8.0 on the node. The node downloads the archive its authors publish on GitHub, and the dashboard knows the checksum. It needs root, systemd, 500 MB of disk and 100 to 200 MB of memory. It opens no port: with the settings it comes with, Tetragon listens on port 6789 for everybody. If it does not start, everything is taken away again, and **Take Tetragon away** does the same later. A Tetragon you installed or updated yourself, 1.6 or later, is used as it is and never replaced or removed.
+
+On Kubernetes, Tetragon belongs to the cluster, and the dashboard leaves it alone. To see its reports under Threats, with the name of the container:
+
+1. Download the policy under **Config**, **See the policy**, and apply it with `kubectl apply -f`.
+2. Let Haldir's user read the log of Tetragon on the server: its chart needs `--set tetragon.exportFilePerm=644` for that.
+3. Set `tetragon.enabled` and `tetragon.json_log_path` (`/var/log/tetragon/tetragon.log`) for Haldir, and restart it.
+
+The chart leaves out what happens outside containers and in `kube-system`. When a container opens bait, Haldir orders that it is cut off, but whatever receives `enforce.webhook_url` has to do it: until then the container goes on, and the dashboard says so.
 
 ## Alerts
 
@@ -135,7 +145,7 @@ A computer that is off or asleep cannot warn you, so use one that stays on. A ke
 
 It runs the `ssh` command of your system, so your configuration, keys and agent apply as they are. There is one shared connection per node. Haldir's admin API is reached through that connection, so no port is opened on the server.
 
-SSH never stops to ask for a password or a passphrase: load your key in the agent first. Host keys are always checked. The nodes need Haldir 0.3.x; other versions stay visible and are marked as not supported.
+SSH never stops to ask for a password or a passphrase: load your key in the agent first. Host keys are checked the way your SSH configuration says; to refuse every unknown one, set `StrictHostKeyChecking yes` there. The nodes need Haldir 0.3.x; other versions stay visible and are marked as not supported.
 
 ## Security
 
@@ -144,7 +154,7 @@ SSH never stops to ask for a password or a passphrase: load your key in the agen
 - **One link per start.** The link printed in the terminal holds a code that works once. Without it, no data is served. After a restart, open the new one in any tab: a page that was open goes on, with what you had typed.
 - **Other sites are kept out.** `Host` and `Origin` are checked on every request, and the page loads nothing from other sites.
 - **Attackers write the logs.** Paths and names in events are shown as plain text, without control characters.
-- **No telemetry.** The only outgoing connections are SSH to the nodes you picked and, if you set one, the webhook for alerts. A node asks GitHub for new versions only when you update it, or turned on `versions` for the alerts.
+- **No telemetry.** The only outgoing connections are SSH to the nodes you picked and, if you set one, the webhook for alerts. A node asks GitHub when you prepare an update of Haldir or the installation of Tetragon, also before you say yes, and once a day if you turned on `versions` for the alerts.
 
 Anyone who can use your account on this computer can already use your SSH keys. The dashboard does not protect against that.
 
@@ -153,11 +163,11 @@ Anyone who can use your account on this computer can already use your SSH keys. 
 Run the install command again to update. To choose a version or to uninstall:
 
 ```bash
-curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --version 0.2.0
+curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --version 0.3.0
 curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --uninstall
 ```
 
-Uninstalling removes the program and keeps `~/.haldir/dashboard.toml`. If you use alerts in the background, run `haldir-dashboard watch --uninstall` first.
+Uninstalling removes the program. It keeps your settings in `~/.haldir/dashboard.toml`, the list of what you did in `~/.haldir/dashboard-actions.jsonl` and, if you linked nodes, `~/.haldir/mesh` with the key that signs their certificates. If you use alerts in the background, run `haldir-dashboard watch --uninstall` first.
 
 ## License
 
@@ -186,4 +196,4 @@ cargo test                      # server
 ./scripts/check-ui.sh           # patterns the interface must not contain
 ```
 
-To release, set the version in `Cargo.toml`, commit, and push a tag with the same number, such as `v0.1.0`. GitHub Actions builds the four archives, tries the installer with them on each system, and only then publishes.
+To release, set the version in `Cargo.toml`, commit, and push a tag with the same number, such as `v0.3.0`. GitHub Actions builds the four archives, tries the installer with them on Linux and on Intel Macs, and only then publishes. On Apple silicon the same try does not stop a release.

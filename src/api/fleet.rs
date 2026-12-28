@@ -64,7 +64,7 @@ pub async fn mesh(State(app): State<App>) -> Json<Vec<Answer>> {
     for answer in &mut answers {
         // The command answers all the same, and blames the peers.
         if stopped.iter().any(|id| **id == *answer.node) {
-            let error = Some(format!("Haldir is not running on {}.", answer.node));
+            let error = Some(format!("Haldir does not answer on {}.", answer.node));
             *answer = Answer { node: std::mem::take(&mut answer.node), ok: false, error, data: None };
         }
         let peers = answer.data.as_mut().and_then(|d| d.get_mut("peers")).and_then(Value::as_array_mut);

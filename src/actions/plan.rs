@@ -12,7 +12,7 @@ use super::target::Target;
 use super::{Action, toml_edit};
 use crate::keys::Keys;
 use crate::lookup::lookup;
-use crate::model::{Link, NodeView, Verdict, now_ms};
+use crate::model::{Layer, Link, NodeView, ThreatEvent, Verdict, now_ms};
 use crate::source::Source;
 use crate::source::apply::Apply;
 use crate::source::kernel::Load;
@@ -32,6 +32,9 @@ pub struct Step {
     /// Haldir is down, so it has to be started, not reloaded.
     #[serde(skip)]
     pub(super) stopped: bool,
+    /// Haldir runs, and does not answer.
+    #[serde(skip)]
+    pub(super) hangs: bool,
     #[serde(skip)]
     pub work: Work,
     /// Keys to hand over before the configuration changes.
@@ -75,6 +78,7 @@ pub async fn prepare(
         problem: None,
         diff: Vec::new(),
         stopped: false,
+        hangs: false,
         work: Work::Plain,
         join: None,
         kernel: None,
@@ -86,7 +90,9 @@ pub async fn prepare(
         None => Some("There is no node with this name.".into()),
         // With Haldir down but the server there, what can bring it back is allowed.
         Some(view) if view.link != Link::Live && !(view.stopped && action.is_first_aid()) => {
-            let why = if view.stopped {
+            let why = if view.hangs {
+                "Haldir does not answer there. Restart it, go back a version or fix its configuration."
+            } else if view.stopped {
                 "Haldir is not running there. Start it, go back a version or fix its configuration."
             } else {
                 "It is not answering, so nothing can be changed."
@@ -101,7 +107,7 @@ pub async fn prepare(
             ))
         }
         Some(view) => {
-            step.stopped = view.stopped;
+            (step.stopped, step.hangs) = (view.stopped, view.hangs);
             step.at_risk = step.at_risk(fleet);
             let problem = step.fill(fleet, keys, action, &view).await.err();
             if problem.is_none() {
@@ -202,6 +208,7 @@ impl Step {
                 self.edit(&settings, new).await?;
             }
             Action::Kernel { watch } => self.kernel(*watch, view).await?,
+            Action::Tetragon { install } => self.tetragon(*install).await?,
             Action::Observe | Action::Enforce => self.switch(fleet, action == &Action::Observe, view).await?,
             Action::Configure { text, base } => {
                 // This is also how a file with a mistake is repaired.
@@ -270,7 +277,7 @@ impl Step {
                 self.says("Haldir reads its configuration again. Traffic is not interrupted.");
             }
             Action::Restart => {
-                self.needs_service()?;
+                self.needs_service().await?;
                 self.would_start().await?;
                 self.restarts();
             }
@@ -415,6 +422,12 @@ impl Step {
         if !places.is_empty() {
             self.says(format!("The block is also sent to {}.", places.join(", ")));
         }
+        let nodes = fleet.nodes();
+        let watching =
+            nodes.iter().filter(|n| n.shadow == Some(true) && view.peers.iter().any(|p| **p == *n.id));
+        for peer in watching {
+            self.warns(format!("{} only observes: it notes the block and stops nobody.", peer.id));
+        }
         if view.shadow == Some(true) {
             self.warns("This node only observes, but a block made by hand really stops visitors.");
         }
@@ -454,7 +467,9 @@ impl Step {
         if let Some(p) = settings.proxies().into_iter().find(|p| overlap(*p, target)) {
             self.warns(format!("It overlaps {p}, a trusted proxy."));
         }
-        let caught = fleet.lock().events.iter().filter(|e| Target::parse(&e.actor) == Ok(target)).count();
+        let day = now_ms().saturating_sub(DAY_MS);
+        let of_target = |e: &&ThreatEvent| e.ts >= day && Target::parse(&e.actor) == Ok(target);
+        let caught = fleet.lock().events.iter().filter(of_target).count();
         if caught > 20 {
             self.warns(format!(
                 "It caused {caught} events in the last day. Make sure it is not an attacker."
@@ -479,7 +494,7 @@ impl Step {
         if observe {
             self.says("Haldir keeps detecting threats and lets them through.");
             self.warns("Attacks are not stopped until you switch back.");
-            let stay = fleet.bans(&self.node).len();
+            let stay = fleet.bans(&self.node).iter().filter(|b| b.verdict != Verdict::Seen).count();
             if stay > 0 {
                 self.warns(format!(
                     "Observing does not lift what is already there: {}. Unblock whom you want to let in on the \
@@ -489,16 +504,26 @@ impl Step {
             }
         } else {
             self.says("Haldir starts stopping the threats it detects.");
-            let day = now_ms().saturating_sub(86_400_000);
-            let s = fleet.lock();
-            let seen = s
-                .events
-                .iter()
-                .filter(|e| *e.node == *self.node && e.ts >= day && e.verdict == Verdict::Seen);
-            let actors: HashSet<&str> = seen.map(|e| &*e.actor).collect();
-            let count = actors.len();
-            drop(s);
+            let day = now_ms().saturating_sub(DAY_MS);
+            let count = {
+                let s = fleet.lock();
+                let seen = s
+                    .events
+                    .iter()
+                    // What the kernel saw inside the server is no visitor.
+                    .filter(|e| e.layer != Layer::Kernel)
+                    .filter(|e| *e.node == *self.node && e.ts >= day && e.verdict == Verdict::Seen);
+                seen.map(|e| &*e.actor).collect::<HashSet<&str>>().len()
+            };
+            // A log that is not there, or not for long, says little about whom it would stop.
+            let whole = view.live_events && view.history_from.is_some_and(|from| from <= day);
+            if !whole {
+                self.warns(
+                    "Not all of its last day is known here, so look first at whom it would stop on the node.",
+                );
+            }
             self.warns(match count {
+                0 if !whole => return self.switched(&settings, observe).await,
                 0 => "In the last day it recorded nothing it would have stopped.".to_owned(),
                 1 => {
                     "In the last day it would have stopped 1 address. Check it is not a customer.".to_owned()
@@ -508,10 +533,16 @@ impl Step {
                 ),
             });
         }
+        self.switched(&settings, observe).await
+    }
+
+    async fn switched(&mut self, settings: &Settings, observe: bool) -> Result<(), Problem> {
         let new = toml_edit::observe(&settings.text, observe)?;
-        self.edit(&settings, new).await
+        self.edit(settings, new).await
     }
 }
+
+const DAY_MS: u64 = 86_400_000;
 
 /// `1 block inside it`
 fn blocks(n: usize, rest: &str) -> String {

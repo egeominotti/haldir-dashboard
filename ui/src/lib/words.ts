@@ -1,5 +1,5 @@
 /** Haldir's identifiers in plain words. An unknown identifier is shown as it is. */
-import type { Layer, NodeView, Status, Verdict } from './types';
+import type { Ban, CheckResult, Layer, NodeView, Status, Verdict } from './types';
 
 const KINDS: Record<string, string> = {
   adaptive_rate_limit: 'Too many requests',
@@ -118,9 +118,19 @@ export const stageWord = (name: string) => word(STAGES, name);
 export const stance = (shadow: boolean | null | undefined) =>
   shadow === true ? 'observing' : shadow === false ? 'enforcing' : 'mode not known';
 
+/** What Haldir does with a request that was only tried. Its answer names a decision also when nothing matches. */
+export function tried(result: CheckResult | null): Verdict {
+  if (!result || result.allowlisted || !result.matched) return 'allowed';
+  if (result.shadow_mode || result.decision === 'allow') return 'seen';
+  return result.decision === 'tarpit' ? 'trapped' : 'dropped';
+}
+
 export const VERDICT_WORDS: Record<Verdict, string> = {
   allowed: 'allowed', seen: 'seen only', trapped: 'trapped', dropped: 'dropped',
 };
+
+export const banWord = (b: Ban) => (b.verdict === 'seen' ? 'isolation ordered' : VERDICT_WORDS[b.verdict]);
+export const ORDERED = 'Haldir orders this isolation but cannot carry it out. The program that receives its webhook has to: enforce.webhook_url in Config.';
 
 export const LAYER_WORDS: Record<Layer, string> = {
   canary: 'decoy', exploit: 'exploit trap', waf: 'WAF', api_decoy: 'fake API', ssh: 'fake SSH', decoy_service: 'fake service',

@@ -121,7 +121,8 @@ impl Watcher {
                 let metrics = parse::metrics(&text);
                 let trips = metrics.trips.unwrap_or(0);
                 let before = signs.trips.swap(trips, Relaxed);
-                // The first count is of trips that are read anyway. A new start of Haldir sets it back.
+                // The first count is of trips that are read anyway. Haldir keeps its count when it starts
+                // again, and a new database sets it back.
                 if before != u64::MAX && trips != before && trips > 0 {
                     signs.trip.notify_one();
                 }
@@ -157,13 +158,15 @@ impl Watcher {
     /// needs somebody.
     fn show_down(&self, down: Down) {
         let id = self.remote.id();
+        let unit = self.remote.at().map_or_else(|_| "haldir".into(), |at| at.unit.as_str().to_owned());
         let by_hand = if self.remote.node.is_local() {
-            "systemctl status haldir".into()
+            format!("systemctl status {unit}")
         } else {
-            format!("{} systemctl status haldir", self.ssh.by_hand(&self.remote.node.host))
+            format!("{} systemctl status {unit}", self.ssh.by_hand(&self.remote.node.host))
         };
         self.fleet.update_node(id, |n| {
             n.stopped = true;
+            n.hangs = !matches!(down, Down::Stopped);
             n.link = if n.last_seen.is_some() { Link::Stale } else { Link::Error };
             let what = match down {
                 Down::Stopped => format!("Haldir is not running on `{id}`"),

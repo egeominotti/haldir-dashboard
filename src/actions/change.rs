@@ -51,7 +51,7 @@ impl Step {
         }
         let how = if reload && !blind && !deaf { Apply::Reload } else { Apply::Restart };
         if how == Apply::Restart {
-            self.needs_service()?;
+            self.needs_service().await?;
             if blind {
                 self.says("Haldir starts again: its metrics are off, so nobody could tell whether it took the change while running.");
             } else if deaf {
@@ -79,25 +79,28 @@ impl Step {
         }
     }
 
-    pub(super) fn needs_service(&self) -> Result<(), Problem> {
-        if self.source.is_service() {
-            Ok(())
-        } else {
-            Err("Haldir does not run as a systemd service here, so it has to be restarted by hand.".into())
+    /// Whether Haldir can be started again from here, asked before anybody says yes.
+    pub(super) async fn needs_service(&self) -> Result<(), Problem> {
+        if !self.source.is_service() {
+            return Err(
+                "Haldir does not run as a systemd service here, so it has to be restarted by hand.".into()
+            );
         }
+        let Some(node) = self.source.remote() else { return Ok(()) };
+        node.can_manage().await.map_err(|why| sentence(why.text()))
     }
 
     pub(super) fn restarts(&mut self) {
-        if self.stopped {
+        if self.stopped && !self.hangs {
             self.says("Haldir is started. If it cannot start, you see why.");
             return;
         }
         self.says("Haldir stops for a few seconds. Saved blocks come back with it.");
-        self.warns("While it is down, what visitors get depends on the proxy in front of it.");
+        self.warns("While it is down, what visitors get depends on the proxy in front of it. Without one, the site does not answer.");
     }
 
     pub(super) async fn version(&mut self, up: bool) -> Result<(), Problem> {
-        self.needs_service()?;
+        self.needs_service().await?;
         if !self.stopped {
             self.would_start().await?;
         } else if let Ok(settings) = self.settings().await {

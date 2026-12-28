@@ -22,6 +22,7 @@ pub mod run_dir;
 mod shell;
 pub mod ssh;
 mod taken;
+pub mod tetragon;
 pub mod text;
 pub mod trouble;
 pub mod version;

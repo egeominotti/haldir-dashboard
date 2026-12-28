@@ -14,11 +14,11 @@
 
   let { node }: { node: NodeView } = $props();
   const away = $derived(node.link === 'stale' || node.link === 'error');
-  /** Only a node that answers for a proxy counts these. */
+  /** Only a node that answers for a proxy counts these. Haldir keeps its totals across restarts. */
   const answers = $derived.by(() => {
     const [yes, no] = [node.allowed_total, node.refused_total];
     if (yes === null && no === null) return null;
-    const start = `Since Haldir started here, it let ${plural(yes ?? 0, 'request')} in`;
+    const start = `Since Haldir was installed here, it let ${plural(yes ?? 0, 'request')} in`;
     // Those turned away because of a ban are in this number alone: they are not new threats.
     return no ? `${start} and turned ${count(no)} away, repeated visits from banned addresses included.` : `${start}.`;
   });
@@ -63,9 +63,10 @@
   <h2>{node.id}</h2>
   <p>
     {#if node.link === 'connecting'}{node.error ? 'Not reached yet.' : 'Connecting.'}
+    {:else if node.hangs}Haldir runs here and does not answer. Whether it still stops anybody is not known.
     {:else if node.stopped}Down: nothing is detected or stopped here now.
     {:else if node.shadow === null}Its mode is not known yet.
-    {:else if node.shadow}Observing: detects threats but lets them through.
+    {:else if node.shadow}Observing: lets new threats through. Blocks that are already there stay.
     {:else}Enforcing: stops the threats it detects.{/if}
   </p>
   {#if node.link === 'connecting' && node.error}<p class="bad">{node.error}</p>{/if}
@@ -80,6 +81,7 @@
   {#if !node.supported}<p class="bad">This dashboard was made for Haldir 0.3. Some data from {node.version} may be missing.</p>{/if}
   {#if clock}<p class="bad">{clock}</p>{/if}
   {#if others.length}<p class="bad">It is the same Haldir as {others.join(' and ')}, so its threats count more than once. <button class="word" onclick={() => view.go('setup')}>Keep only one</button></p>{/if}
+  {#if node.link === 'live' && node.error}<p class="bad">{node.error}</p>{/if}
   {#if node.link === 'live' && !node.live_events}<p class="bad">{node.log_refused ? 'Its event log cannot be read' : 'It keeps no event log'}, so new threats do not appear here.</p>{/if}
 </div>
 <div class="sec">
@@ -95,7 +97,7 @@
 <div class="sec">
   <h3>Health</h3>
   <dl>
-    <dt>Service</dt><dd>{away ? 'cannot verify' : node.service_since ? `up ${span(fleet.now - node.service_since)}` : 'not known'}</dd>
+    <dt>Service</dt><dd>{away ? 'not known now' : node.service_since ? `up ${span(fleet.now - node.service_since)}` : 'not known'}</dd>
     <dt>Version</dt><dd>{node.version ?? 'not known'}</dd>
     <dt>Landlock sandbox</dt><dd class={{ bad: node.landlock === false }}>{node.landlock === null ? 'not known' : node.landlock ? 'enforced' : 'not active'}</dd>
     <dt>Blocks given up on</dt><dd class={{ bad: node.dead_letters }}>{node.dead_letters === null ? 'not known' : node.dead_letters || 'none'}</dd>
@@ -103,9 +105,9 @@
     <dt>Active bans</dt><dd>{node.bans ?? 'not known'}</dd>
     <dt>Mesh peers</dt><dd>{node.peers.length ? node.peers.join(', ') : 'none'}</dd>
   </dl>
-  {#if node.dead_letters && node.link === 'live'}<Deliveries node={node.id} />{/if}
+  {#if node.dead_letters && node.link === 'live'}<Deliveries node={node.id} total={node.dead_letters} />{/if}
   {#if trouble.length}
-    <p class="note gap">Since Haldir started here:</p>
+    <p class="note gap">Since Haldir was installed here:</p>
     <ul>{#each trouble as [name, n] (name)}<li class="bad">{count(n)} {troubleWord(name)}</li>{/each}</ul>
   {/if}
   <button class="btn gap" onclick={checkup} disabled={doctor.busy || (node.link !== 'live' && !node.stopped)}>{doctor.busy ? 'Checking' : 'Run a full check'}</button>

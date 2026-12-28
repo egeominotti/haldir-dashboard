@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use haldir_dashboard::model::{Layer, Link, ThreatEvent};
+use haldir_dashboard::model::{Layer, Link, ThreatEvent, Verdict};
 use haldir_dashboard::query::{self, EventFilter};
 use support::{Dashboard, Haldir, Sshd, configure, haldir_bin, temp_dir};
 
@@ -118,4 +118,72 @@ async fn a_decoy_key_used_while_the_log_cannot_be_read_is_shown_once() {
     assert_eq!(logged.len(), 1, "{logged:?}");
     assert_eq!(logged[0].id, told[0].id);
     dashboard.nodes.close().await;
+}
+
+/// Haldir calls all of them blocked. Only what a policy of the node ends is stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_program_that_the_kernel_ended_is_told_as_stopped() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let mut haldir = Haldir::start(&bin, dir.path());
+    let log = dir.path().join("tetragon.log");
+    fs::write(&log, "").unwrap();
+    let text = fs::read_to_string(&haldir.config).unwrap();
+    let (off, on) =
+        ("[tetragon]\nenabled = false", "[tetragon]\nenabled = true\nsigkill_policies = [\"mine\"]");
+    assert!(text.contains(off));
+    let text = text.replace(off, &format!("{on}\njson_log_path = \"{}\"", log.display()));
+    fs::write(&haldir.config, text).unwrap();
+    haldir.restart();
+    configure(dir.path(), "localhost", &haldir);
+    let dashboard = Dashboard::open(dir.path()).await;
+    dashboard.live("localhost").await;
+
+    let line = |pod: &str, node: &str, what: &str| {
+        let now = haldir_dashboard::parse::rfc3339(haldir_dashboard::model::now_ms());
+        let process = format!(r#"{{"exec_id":"a:2","pid":42,"uid":0,"binary":"/usr/bin/cat"{pod}}}"#);
+        format!(
+            r#"{{"process_kprobe":{{"process":{process},{what}}},"node_name":"{node}","cluster_name":"c","time":"{now}"}}"#
+        )
+    };
+    let opened = r#""function_name":"security_file_open","args":[{"file_arg":{"path":"/etc/haldir-canary/key"}}],"action":"KPROBE_ACTION_POST","policy_name":"haldir-canary-monitor""#;
+    let ended = r#""function_name":"__x64_sys_memfd_create","args":[],"action":"KPROBE_ACTION_SIGKILL","policy_name":"mine""#;
+    let mut file = fs::File::options().append(true).open(&log).unwrap();
+    writeln!(file, "{}", line(r#","pod":{"namespace":"shop","name":"web-1"}"#, "one", opened)).unwrap();
+    writeln!(file, "{}", line(r#","pod":{"namespace":"shop","name":"web-2"}"#, "one", ended)).unwrap();
+    writeln!(file, "{}", line("", "two", opened)).unwrap();
+    let found = settled(&dashboard, |e| e.layer == Layer::Kernel).await;
+    let mut told: Vec<_> = found.iter().map(|e| (&*e.actor, &*e.kind, e.verdict)).collect();
+    told.sort_by_key(|t| t.0);
+    let want = if ask_version(&bin).contains("0.3.6") {
+        // It says neither what happened nor which policy it was, so nobody can tell.
+        ["inside two", "pod:shop/web-1", "pod:shop/web-2"].map(|who| (who, "kernel_trip", Verdict::Seen))
+    } else {
+        [
+            ("inside two", "kernel_file", Verdict::Seen),
+            ("pod:shop/web-1", "kernel_file", Verdict::Seen),
+            ("pod:shop/web-2", "kernel_memory", Verdict::Dropped),
+        ]
+    };
+    assert_eq!(told, want);
+    assert!(found.iter().all(|e| haldir_dashboard::watch::intruder::sign(e).is_some()), "{found:?}");
+
+    // The order to cut it off is found at the container that it is about, and blocks nothing.
+    let ordered = || {
+        let bans = dashboard.fleet.bans("localhost");
+        bans.into_iter().find(|b| b.kind == "workload" && b.target == "pod:shop/web-1")
+    };
+    for _ in 0..200 {
+        if ordered().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(ordered().map(|b| b.verdict), Some(Verdict::Seen));
+    assert_eq!(dashboard.fleet.nodes()[0].bans, Some(0));
+    dashboard.nodes.close().await;
+}
+
+fn ask_version(bin: &Path) -> String {
+    String::from_utf8(Command::new(bin).arg("--version").output().unwrap().stdout).unwrap()
 }

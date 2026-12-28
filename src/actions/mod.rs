@@ -62,6 +62,10 @@ pub enum Action {
     Kernel {
         watch: Watch,
     },
+    /// Puts the program that watches the kernel on a node, or takes away the one from here.
+    Tetragon {
+        install: bool,
+    },
     Observe,
     Enforce,
     Reload,
@@ -113,6 +117,8 @@ impl Action {
             Self::Kernel { watch: Watch::Report } => "Let the kernel report intruders".into(),
             Self::Kernel { watch: Watch::Stop } => "Let the kernel stop intruders".into(),
             Self::Kernel { watch: Watch::Off } => "Take the kernel policy away".into(),
+            Self::Tetragon { install: true } => "Install Tetragon".into(),
+            Self::Tetragon { install: false } => "Take Tetragon away".into(),
             Self::Observe => "Switch to observing".into(),
             Self::Enforce => "Switch to enforcing".into(),
             Self::Reload => "Reload the configuration".into(),
@@ -253,11 +259,20 @@ pub struct Outcome {
     /// The value of a new decoy, shown once and never recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bait: Option<String>,
+    /// Haldir took the change, whatever else is not known. The next node can follow.
+    #[serde(skip)]
+    pub taken: bool,
 }
 
 impl Outcome {
     pub fn new(node: &str, status: Status, text: impl Into<String>) -> Self {
-        Self { node: node.into(), status, text: text.into(), bait: None }
+        Self {
+            node: node.into(),
+            status,
+            text: text.into(),
+            bait: None,
+            taken: matches!(status, Status::Done),
+        }
     }
 }
 

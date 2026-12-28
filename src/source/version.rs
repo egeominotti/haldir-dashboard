@@ -129,6 +129,11 @@ fn plain(version: &str) -> String {
 /// Haldir calls it a configuration error when it cannot look for releases.
 fn offline(why: String) -> String {
     let lower = why.to_ascii_lowercase();
+    if let Some((_, status)) = lower.rsplit_once("returned http ")
+        && lower.contains("failed to resolve latest release")
+    {
+        return format!("github.com did not say which version is the latest: it answered {status}");
+    }
     if ["latest release", "error sending request", "dns error", "timed out", "connect error"]
         .iter()
         .any(|sign| lower.contains(sign))
@@ -136,5 +141,23 @@ fn offline(why: String) -> String {
         "the node cannot reach github.com, where new versions are".into()
     } else {
         why
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::offline;
+
+    #[test]
+    fn a_github_that_answers_is_not_called_unreachable() {
+        let limited = offline(
+            "failed to resolve latest release: `https://github.com/x/releases/latest` returned HTTP 429"
+                .into(),
+        );
+        assert_eq!(limited, "github.com did not say which version is the latest: it answered 429");
+        assert!(offline("error sending request for url".into()).contains("cannot reach github.com"));
+        let missing = "download `https://github.com/x/SHA256SUMS` returned HTTP 404";
+        assert_eq!(offline(missing.into()), missing);
+        assert_eq!(offline("line 4 is wrong".into()), "line 4 is wrong");
     }
 }

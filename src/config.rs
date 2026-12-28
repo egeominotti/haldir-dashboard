@@ -160,16 +160,18 @@ fn read(path: &Path) -> Result<String, String> {
 }
 
 fn parse(path: &Path, text: &str) -> Result<Config, String> {
-    let wrong = |why: &str| {
+    understand(text).map_err(|why| {
         format!("{} has a mistake and was left as it is. Fix it and try again.\n{why}", path.display())
-    };
-    let config: Config = toml::from_str(text).map_err(|err| wrong(&explain(text, &err)))?;
-    if let Some(Err(why)) = config.alerts.webhook.as_ref().map(Webhook::check) {
-        return Err(wrong(&why));
-    }
+    })
+}
+
+/// Says only what is wrong, not where the text comes from.
+fn understand(text: &str) -> Result<Config, String> {
+    let config: Config = toml::from_str(text).map_err(|err| explain(text, &err))?;
+    config.alerts.webhook.as_ref().map_or(Ok(()), Webhook::check)?;
     for (at, node) in config.nodes.iter().enumerate() {
         if config.nodes.iter().skip(at + 1).any(|other| other.host == node.host) {
-            return Err(wrong(&format!("The node `{}` is listed twice.", node.host.as_str())));
+            return Err(format!("The node `{}` is listed twice.", node.host.as_str()));
         }
     }
     Ok(config)

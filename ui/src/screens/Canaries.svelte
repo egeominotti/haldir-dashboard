@@ -19,7 +19,7 @@
 
 <div class="page">
   <h1>Canaries</h1>
-  <p>Decoys no real visitor ever touches. Whoever does is trapped or dropped. A value is shown only once, when you create it.</p>
+  <p>Decoys no real visitor ever touches. Whoever does is trapped or dropped, or only recorded where the node observes. A value is shown only once, when you create it.</p>
   {#if data.error}<p class="bad">{data.error}</p>{/if}
   {#if !data.value}{#if !data.error}<p class="note">Asking every node</p>{/if}
   {:else}

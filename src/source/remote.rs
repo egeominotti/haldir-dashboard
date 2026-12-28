@@ -114,7 +114,7 @@ fn arguments(command: &ReadCommand) -> String {
         ReadCommand::Canaries => "canary list --json".into(),
         ReadCommand::Mesh => "peer status --json".into(),
         ReadCommand::Doctor => "doctor --json".into(),
-        ReadCommand::DeadLetters => "bans dead-letters --json".into(),
+        ReadCommand::DeadLetters => "bans dead-letters --limit 500 --json".into(),
         ReadCommand::Check(request) => {
             // With `=`, a value that starts with a dash is still a value.
             let method = request.method.argument();

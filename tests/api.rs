@@ -433,3 +433,25 @@ async fn texts_and_questions_about_a_node_need_that_node() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(get(&router, "/api/mesh/start", &cookie).await.0, StatusCode::OK);
 }
+
+/// What it did can be long out of memory.
+#[tokio::test]
+async fn whoever_is_still_blocked_is_found_without_events() {
+    let app = app();
+    let ban = |target: &str, expires| Ban {
+        node: Arc::from("aurora"),
+        kind: "workload".into(),
+        target: target.into(),
+        session: None,
+        verdict: Verdict::Seen,
+        expires: Some(expires),
+    };
+    app.fleet.set_bans("aurora", vec![ban("pod:shop/web", now_ms() + 60_000), ban("pod:shop/old", 1)]);
+    let (router, cookie) = (router(app.clone()), cookie(&app));
+    let (status, one) = get(&router, "/api/actors?id=pod:shop/web", &cookie).await;
+    assert_eq!(
+        (status, one["count"].as_u64(), one["bans"].as_array().unwrap().len()),
+        (StatusCode::OK, Some(0), 1)
+    );
+    assert_eq!(get(&router, "/api/actors?id=pod:shop/old", &cookie).await.0, StatusCode::NOT_FOUND);
+}
