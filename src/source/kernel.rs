@@ -7,10 +7,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
 
-use super::act::{Ended, LIMIT, Ran};
+use super::act::{Ended, LIMIT, Ran, complaint};
 use super::job::BUSY;
 use super::remote::Remote;
 use super::shell::{LIMITED, quote};
+use super::tetragon::OURS;
 use super::trouble::{AWAY, Trouble, again, eventually};
 use crate::actions::Status;
 use crate::actions::plan::Work;
@@ -19,9 +20,11 @@ use crate::session::random_hex;
 
 pub const REPORTS: &str = "haldir-anti-rce";
 pub const STOPS: &str = "haldir-anti-rce-enforce";
-const FILE: &str = "haldir-dashboard.yaml";
+pub(super) const FILE: &str = "haldir-dashboard.yaml";
 /// What a check says when the change was not made, and will not be.
-const NO: i32 = 1;
+pub(super) const NO: i32 = 1;
+/// A script that somebody stopped on the node, and one that was killed.
+const STOPPED: i32 = 143;
 /// Tetragon can take a while to start with many policies.
 const LONG: Duration = Duration::from_secs(150);
 
@@ -51,6 +54,18 @@ pub struct Tetragon {
     pub age: Option<u64>,
     /// Why no policy can be loaded.
     pub problem: Option<String>,
+    /// There is no service of that name.
+    pub missing: bool,
+    /// The dashboard installed it, and it is as it was.
+    pub ours: bool,
+    /// The dashboard installed it, and somebody updated or changed it.
+    pub changed: bool,
+    /// Only a part of it is there: the installation was interrupted.
+    pub half: bool,
+    /// It does not run, and what it loaded still works in the kernel.
+    pub stuck: bool,
+    /// Policies in its directory that are not from here.
+    pub others: Vec<String>,
     pub log: Log,
     /// Policies without a file: they are gone when Tetragon starts again.
     pub by_hand: Vec<String>,
@@ -210,7 +225,7 @@ echo '{MARK}'
 
     pub async fn watch_kernel(&self, load: &Load, work: &Work) -> Result<Ended, Trouble> {
         if load.watch == Watch::Off {
-            self.settle(&take_away(load), &is_so(load)).await?;
+            self.settle(&take_away(load), &is_so(load), LONG).await?;
             return Ok((Status::Done, "The policy is gone.".into()));
         }
         let at = self.at()?;
@@ -222,7 +237,7 @@ echo '{MARK}'
         }
         let mut opened = None;
         if load.open {
-            let ended = self.settle(&open(load, user), &is_open(load, user)).await;
+            let ended = self.settle(&open(load, user), &is_open(load, user), LONG).await;
             opened = ended.map_err(gone).map(|b| b.filter(|b| !b.is_empty()))?;
         }
         let mut new = None;
@@ -233,7 +248,7 @@ echo '{MARK}'
                 Err(lost) => return Err(gone(lost)),
             }
         }
-        match self.settle(&put(load, user), &is_so(load)).await {
+        match self.settle(&put(load, user), &is_so(load), LONG).await {
             Ok(_) => {}
             Err(Trouble::Refused(why)) => return Err(self.undo(why, load, opened, new).await),
             Err(lost) => return Err(lost),
@@ -247,8 +262,9 @@ echo '{MARK}'
                 ));
             }
             Some(false) => {
-                "nothing from Tetragon reached Haldir in 30 seconds, so you may not see what it does. Look at the log \
-                 of Haldir."
+                "nothing from Tetragon reached Haldir in 30 seconds, so you may not see what it does. Restart Haldir: \
+                 while it runs, it cannot open a directory that was made after its start. If that does not help, \
+                 its log says more."
             }
             None => {
                 "Haldir does not show its counters, so nobody can tell from here whether it hears Tetragon."
@@ -266,6 +282,9 @@ echo '{MARK}'
 
     async fn undo(&self, why: String, load: &Load, log: Option<Before>, set: Option<&Work>) -> Trouble {
         let mut why = why.replace("Nothing was touched", "The configuration of Haldir was not touched");
+        if !matches!(self.away(&recover(load), LIMIT).await, Ok(ran) if ran.ok()) {
+            why += ". The file of the policy may still be there, and works when Tetragon starts again";
+        }
         if let Some(work) = set {
             why += &match self.set_up(work, true).await {
                 Ok(()) => ". The configuration of Haldir is back as it was".to_owned(),
@@ -284,17 +303,35 @@ echo '{MARK}'
     /// Runs a script that goes on without the connection. When that is lost, `check` tells how it
     /// ended: it waits for the script, and one that arrives after a no does nothing. Returns what
     /// the script said, if anybody heard it.
-    async fn settle(&self, script: &str, check: &str) -> Result<Option<String>, Trouble> {
+    pub(super) async fn settle(
+        &self,
+        script: &str,
+        check: &str,
+        limit: Duration,
+    ) -> Result<Option<String>, Trouble> {
         let id = random_hex().map_err(|_| "this computer cannot make random numbers")?;
         let late = format!("late=/run/haldir-dashboard-not-{id}\n");
-        match self.away(&format!("{late}{script}"), LONG).await {
+        match self.away(&format!("{late}{script}"), limit).await {
             Ok(ran) if ran.ok() => Ok(Some(ran.text)),
+            // It puts back what it can, but nobody knows how far it came.
+            Ok(ran) if was_ended(&ran) => {
+                let why = if ran.error.trim().is_empty() {
+                    "it was ended on the node before it was done".to_owned()
+                } else {
+                    ran.reason()
+                };
+                match again!(self.manage(&format!("{late}{check}"), LIMIT).await)? {
+                    now if now.ok() => Ok(None),
+                    now if now.code == NO => Err(why.into()),
+                    _ => Err(Trouble::Lost(why)),
+                }
+            }
             Ok(ran) => Err(ran.reason().into()),
             Err(Trouble::Lost(why)) => {
                 // It may just have begun.
                 sleep(Duration::from_secs(3)).await;
                 let check = format!("{late}{check}");
-                let end = Instant::now() + LONG;
+                let end = Instant::now() + limit;
                 while Instant::now() < end {
                     match again!(self.manage(&check, LIMIT).await) {
                         Ok(ran) if ran.ok() => return Ok(None),
@@ -314,14 +351,10 @@ echo '{MARK}'
         }
     }
 
-    /// As a service of its own: neither the end of the login nor `sudo` ends it.
-    async fn away(&self, script: &str, limit: Duration) -> Result<Ran, Trouble> {
-        const END: &str = "HALDIR_DASHBOARD_SCRIPT";
-        let whole = format!(
-            "systemd-run --quiet --collect --wait --pipe --no-ask-password sh <<'{END}'\n\
-             {{\nexec </dev/null\n{script}\nexit\n}}\n{END}"
-        );
-        self.manage(&whole, limit).await
+    /// As a service of its own: neither the end of the login nor `sudo` ends it. For systemd a service
+    /// that somebody stopped has ended well, so the script itself has to say that it has not.
+    pub(super) async fn away(&self, script: &str, limit: Duration) -> Result<Ran, Trouble> {
+        self.manage(&service(script), limit).await
     }
 
     /// Whether what a policy reports arrives at Haldir, which counts it. `None` when it cannot be known.
@@ -335,7 +368,7 @@ echo '{MARK}'
         Some(eventually!(Duration::from_secs(30), {
             let _ = self.away(&show_up(load), LIMIT).await;
             let now = self.counters().await.map_or(before, |now| now.kernel.unwrap_or(0));
-            // It counts from zero again when it starts.
+            // Haldir keeps this count, also when it starts again.
             now > 0 && now != before
         }))
     }
@@ -376,13 +409,13 @@ pub fn runs_anything(program: &str) -> bool {
 
 /// `setting <name> <default>`: what Tetragon really uses. It says so when it starts; if that is no
 /// longer in the journal, its command line and its files are read.
-const SETTING: &str = r#"PATH=$PATH:/usr/local/sbin:/usr/local/bin
+pub(super) const SETTING: &str = r#"PATH=$PATH:/usr/local/sbin:/usr/local/bin
 e=/etc/tetragon
 settings() {
   P=$(systemctl show tetragon -p MainPID | sed 's/.*=//')
-  all=$(journalctl "_SYSTEMD_INVOCATION_ID=$(systemctl show tetragon -p InvocationID | sed 's/.*=//')" -o cat --no-pager 2>/dev/null | head -n 60 | grep -m 1 'config settings')
+  all=$(journalctl "_SYSTEMD_INVOCATION_ID=$(systemctl show tetragon -p InvocationID | sed 's/.*=//')" -o cat --no-pager 2>/dev/null | head -n 60 2>/dev/null | grep -m 1 'config settings')
 }
-flag() { tr '\0' '\n' < "/proc/$P/cmdline" 2>/dev/null | sed -n "s/^--$1=//p; /^--$1\$/{n;p;}" | tail -n 1; }
+flag() { tr '\0' '\n' 2>/dev/null < "/proc/$P/cmdline" | sed -n "s/^--$1=//p; /^--$1\$/{n;p;}" | tail -n 1; }
 setting() {
   if [ -n "$all" ]; then v=$(printf '%s\n' "$all" | sed -n "s/.*[ []$1:\([^] ]*\).*/\1/p")
   else
@@ -397,21 +430,47 @@ lasts() { case $(setting export-file-perm 600) in *[4-7]?|*[4-7]) return 0;; esa
 settings
 "#;
 
-/// Only one at a time. Readers wait for who changes something.
-fn lock(how: &str, patience: u32, or: &str) -> String {
-    format!("exec 9>/run/haldir-dashboard-kernel.lock && flock {how} -w {patience} 9 || {or}\n")
+/// Whether it did not end by itself. A script says why it fails, and one that was killed cannot:
+/// then only a look at the node tells how far it came.
+fn was_ended(ran: &Ran) -> bool {
+    !ran.ok() && (ran.code == STOPPED || complaint(&ran.error).is_none())
+}
+
+/// A script that is stopped says so, also while it is silencing a command. Before that it calls
+/// `stopped`, where it can put back what it has changed so far.
+fn service(script: &str) -> String {
+    const END: &str = "HALDIR_DASHBOARD_SCRIPT";
+    format!(
+        "systemd-run --quiet --collect --wait --pipe --no-ask-password sh <<'{END}'\n\
+         {{\nexec </dev/null 8>&2\n\
+         stopped() {{ :; }}\n\
+         trap 'trap \"\" TERM INT; echo \"error: it was stopped on the node\" >&8; stopped; exit 143' TERM INT\n\
+         {script}\nexit\n}}\n{END}"
+    )
+}
+
+/// Only one at a time. Readers wait for who changes something. Only root can open the file: whoever
+/// can read it can hold it.
+pub(super) fn lock(how: &str, patience: u32, or: &str) -> String {
+    format!(
+        "k=/run/haldir-dashboard-kernel.lock\n(umask 077; : >> $k) && chmod 600 $k && exec 9>$k && flock {how} -w {patience} 9 || {or}\n"
+    )
 }
 
 fn state(user: &str, reads: &str) -> String {
     format!(
         r#"{LIMITED}[ "$(id -u)" = 0 ] || {{ echo root=no; exit 0; }}
-systemctl show tetragon -p LoadState -p ActiveState
-{lock}{SETTING}d=$(setting tracing-policy-dir $e/tetragon.tp.d)
+{lock}{SETTING}{OURS}systemctl show tetragon -p LoadState -p ActiveState
+echo "came=$(came)"
+echo "starts=$(systemctl is-enabled tetragon 2>/dev/null)"
+systemctl -q is-active tetragon || lives || ! pinned || echo pinned=yes
+d=$(setting tracing-policy-dir $e/tetragon.tp.d)
 echo "dir=$d"
 p=$d/{FILE}
 [ ! -f "$p" ] || echo "ours=$(($(date +%s) - $(stat -c %Y "$p")))"
-echo "sum=$(cksum < "$p" 2>/dev/null)"
+echo "sum=$(cksum 2>/dev/null < "$p")"
 [ "$(setting persist-grpc-policies false)" != true ] || echo persists=yes
+for f in "$d"/*; do [ "$f" = "$p" ] || [ ! -f "$f" ] || echo "other=$(basename "$f")"; done
 command -v tetra >/dev/null || {{ echo tetra=no; exit 0; }}
 l=$(setting export-filename)
 if [ -n "$l" ]; then
@@ -461,16 +520,29 @@ fn read(said: &str) -> Tetragon {
     let stray =
         [STOPS, REPORTS].into_iter().find(|name| policies.iter().any(|p| p.split(' ').next() == Some(name)));
     let file = one("ours").is_some();
+    let half = one("came") == Some("half");
+    let stuck = one("pinned").is_some();
     let problem = if one("root") == Some("no") {
         Some("Policies for the kernel need root, or a login that may use sudo without a password.".into())
+    } else if one("LoadState") == Some("masked") {
+        Some(
+            "The service `tetragon` is blocked on this server. `systemctl unmask tetragon` allows it again."
+                .into(),
+        )
+    } else if half {
+        Some("The installation of Tetragon was interrupted. Install it again, in Config under Kernel.".into())
     } else if one("LoadState") != Some("loaded") {
         Some(
-            "Tetragon is not installed as a service here. It is the program that watches the kernel: install \
-             it from tetragon.io, then come back."
+            "Tetragon, the program that watches the kernel, is not on this server. Install it first, in Config \
+             under Kernel."
                 .into(),
         )
     } else if one("ActiveState") != Some("active") {
-        Some("Tetragon does not run. `journalctl -u tetragon` on the node says why.".into())
+        Some(if one("starts") == Some("disabled") {
+            "Tetragon is switched off. `systemctl enable --now tetragon` on the node starts it.".into()
+        } else {
+            "Tetragon does not run. `journalctl -u tetragon` on the node says why.".into()
+        })
     } else if one("tetra") == Some("no") {
         Some("The command `tetra`, which comes with Tetragon, is not there.".into())
     } else if one("list") == Some("no") {
@@ -523,6 +595,12 @@ fn read(said: &str) -> Tetragon {
     Tetragon {
         mode: mode.filter(|_| file),
         file,
+        missing: half || one("LoadState") == Some("not-found"),
+        ours: half || one("came") == Some("whole"),
+        changed: one("came") == Some("changed"),
+        half,
+        stuck,
+        others: names("other"),
         age: one("ours").and_then(|v| v.parse().ok()),
         problem,
         log: Log {
@@ -643,7 +721,7 @@ fn write(load: &Load) -> String {
 /// Its own words, so that no policy is made or deleted. A Tetragon that does not answer is no no.
 fn asking(load: &Load, what: &str) -> String {
     format!(
-        "{LIMITED}{lock}{SETTING}p={dir}/{FILE}\n\
+        "{LIMITED}{lock}{SETTING}{OURS}p={dir}/{FILE}\n\
          listed() {{ list=$(limited 15 tetra tracingpolicy list 2>/dev/null) || exit {BUSY}; }}\n\
          is() {{ printf '%s\\n' \"$list\" | awk -v n=\"$1\" '$2 == n && / enabled / {{ f = 1 }} END {{ exit !f }}'; }}\n\
          {{ {what}; }} || {{ (: > \"$late\") 2>/dev/null || exit {BUSY}; exit {NO}; }}",
@@ -657,7 +735,7 @@ fn is_so(load: &Load) -> String {
     if load.watch == Watch::Off {
         let gone = format!("listed; ! is {REPORTS} && ! is {STOPS}");
         // Without Tetragon there is no list, and no policy either.
-        let gone = format!("if systemctl -q is-active tetragon; then {gone}; fi");
+        let gone = format!("if systemctl -q is-active tetragon; then {gone}; else ! pinned; fi");
         return asking(load, &format!("[ ! -f \"$p\" ] && {{ {gone}; }}"));
     }
     let text = quote(load.text.trim_end());
@@ -673,7 +751,7 @@ fn log(load: &Load) -> &str {
 }
 
 /// Starts Tetragon again and waits until it answers, with a policy if one is named.
-const START: &str = r#"start() {
+pub(super) const START: &str = r#"start() {
   since=$(date +%s)
   systemctl reset-failed tetragon 2>/dev/null
   if systemctl restart tetragon; then
@@ -684,8 +762,9 @@ const START: &str = r#"start() {
       sleep 1
     done
     [ $n -ge 40 ] || return 0
+    if [ $n = 40 ] && ! answers; then why='Tetragon runs, but does not answer'; return 1; fi
   fi
-  why=$(journalctl -u tetragon --since "@$since" -n 50 -o cat --no-pager 2>/dev/null | sed -n 's/.*level=error .* error="\(.*\)"$/\1/p' | tail -n 1)
+  why=$(journalctl -u tetragon --since "@$since" -n 50 -o cat --no-pager 2>/dev/null | sed -n 's/.*level=error .* error="\(.*\)"$/\1/p' | tail -n 1 | tr -d '\\"' | cut -c 1-300)
   why="Tetragon did not start again. ${why:-Its log does not say why}"
   return 1
 }
@@ -718,6 +797,7 @@ answers || fail 'Tetragon does not answer. Nothing was changed'
 why='The log of Tetragon cannot be opened to Haldir'
 g=$(id -gn "$u") && was=$(stat -c '%a %u:%g' "$s") && had=$(stat -c '%a %u:%g' "$l") && perm=$(cat $c 2>/dev/null || :) ||
   fail "$why. Nothing was changed"
+stopped() {{ why='It was stopped on the node'; shut; }}
 if mkdir -p "$(dirname $c)" && printf 640 > $c && chgrp "$g" "$s" "$l" && chmod g+rxs "$s" && chmod g+r "$l" && start ''; then
   if heard; then printf "was='%s'\nhad='%s'\nperm='%s'\n" "$was" "$had" "$perm"; exit 0; fi
   why='Haldir cannot read the log of Tetragon, also when its group may'
@@ -738,7 +818,7 @@ fn close(load: &Load, before: &str) -> String {
     format!(
         "{}was= had= perm= why='The log could not be closed'\n{}\n[ -n \"$was\" ] && [ -n \"$had\" ] || exit 1\n\
          # Someone else loaded a policy in the meantime, and needs it.\n\
-         [ \"$(cksum < \"$p\" 2>/dev/null)\" = {} ] || exit 1\nshut\nexit 0",
+         [ \"$(cksum 2>/dev/null < \"$p\")\" = {} ] || exit 1\nshut\nexit 0",
         the_log(load),
         before.join("\n"),
         quote(&load.sum)
@@ -754,15 +834,17 @@ fn put(load: &Load, user: &str) -> String {
         )
     });
     let name = load.watch.policy();
+    let change = "mv -f \"$w/new\" \"$p\" || fail 'the policy cannot be written'\nunload\n";
     let take = if load.restart {
         format!(
-            "{START}if start {name}; then exit 0; fi\nback\nfirst=$why\nstart '' || fail \"$first. It does not start \
+            "{START}stopped() {{ back; start ''; }}\n{change}if start {name}; then exit 0; fi\nback\nfirst=$why\nstart '' || fail \"$first. It does not start \
              without the policy either: $why\"\nfail \"$first. Tetragon is back as it was\""
         )
     } else {
         // Without a new start, so that policies loaded by hand stay.
         format!(
-            r#"if why=$(policy add "$p" 2>&1) && is {name} 1; then exit 0; fi
+            r#"stopped() {{ back; unload; [ ! -f "$p" ] || policy add "$p" >/dev/null 2>&1; }}
+{change}if why=$(policy add "$p" 2>&1) && is {name} 1; then exit 0; fi
 back
 unload
 then="What was there before is back"
@@ -772,12 +854,12 @@ fail "Tetragon refused the policy: ${{why:-it does not show it}}. $then""#
     };
     format!(
         r#"{common}answers || fail 'Tetragon does not answer. No policy was loaded'
-[ "$(cksum < "$p" 2>/dev/null)" = {sum} ] || fail 'someone changed the policy in the meantime. Theirs stays'
+[ "$(cksum 2>/dev/null < "$p")" = {sum} ] || fail 'someone changed the policy in the meantime. Theirs stays'
 {heard}{write}[ ! -f "$p" ] || ln "$p" "$w/old" || fail 'the present policy cannot be kept, so it was not replaced'
 ! cmp -s "$w/old" "$w/new" || touch -r "$w/old" "$w/new"
-back() {{ if [ -f "$w/old" ]; then mv -f "$w/old" "$p"; else rm -f "$p"; fi; }}
-mv -f "$w/new" "$p" || fail 'the policy cannot be written'
-unload
+was=
+[ ! -f "$w/old" ] || was=1
+back() {{ if [ -z "$was" ]; then rm -f "$p"; elif [ -f "$w/old" ]; then mv -f "$w/old" "$p"; fi; }}
 {take}"#,
         common = common(load),
         sum = quote(&load.sum),
@@ -785,16 +867,52 @@ unload
     )
 }
 
+/// Only an order that was killed leaves its directory. What it kept there goes back, and a policy
+/// that it had just written goes: it would work when Tetragon starts again.
+fn recover(load: &Load) -> String {
+    let first = if load.sum.is_empty() {
+        format!("! printf '%s\\n' {} | cmp -s - \"$p\" || rm -f \"$p\"", quote(load.text.trim_end()))
+    } else {
+        ":".to_owned()
+    };
+    format!(
+        r#"{lock}d={dir}
+p=$d/{FILE}
+for w in "$(dirname "$d")"/.haldir-dashboard.??????; do
+  [ -d "$w" ] || continue
+  if [ -f "$w/old" ]; then mv -f "$w/old" "$p"; elif [ ! -f "$w/new" ]; then {first}; fi || exit 1
+  rm -rf "$w"
+done
+exit 0"#,
+        lock = lock("", 20, "exit 1"),
+        dir = quote(&load.dir),
+    )
+}
+
+/// The file goes last: as long as it is there, what was interrupted can be done again.
 fn take_away(load: &Load) -> String {
     format!(
-        r#"{common}runs=
+        r#"{common}{OURS}runs=
 if systemctl -q is-active tetragon; then runs=1; answers || fail 'Tetragon runs, but does not answer'; fi
-[ "$(cksum < "$p" 2>/dev/null)" = {sum} ] || fail 'someone changed the policy in the meantime'
-[ ! -f "$p" ] || mv -f "$p" "$w/old" || fail 'the policy cannot be deleted'
-[ -n "$runs" ] || exit 0
+[ "$(cksum 2>/dev/null < "$p")" = {sum} ] || fail 'someone changed the policy in the meantime'
+if [ -z "$runs" ]; then
+  # Here the file goes first: a Tetragon that starts again by itself would load it.
+  stopped() {{ [ ! -f "$w/old" ] || mv -f "$w/old" "$p"; }}
+  [ ! -f "$p" ] || mv -f "$p" "$w/old" || fail 'the policy cannot be deleted'
+  if unpin; then
+    # Nothing of its directories stays when Tetragon is not there.
+    [ "$(systemctl show tetragon -p LoadState)" != LoadState=not-found ] || {{ rm -rf "$w"; rmdir "$d" "$(dirname "$d")" 2>/dev/null; }}
+    exit 0
+  fi
+  stopped
+  ! lives || fail 'another Tetragon runs on this server, beside the service `tetragon`, and may still hold the policy'
+  fail 'what Tetragon left in the kernel cannot be taken away'
+fi
 unload
-answers && ! is {REPORTS} 0 && ! is {STOPS} 0 && exit 0
-[ ! -f "$w/old" ] || mv -f "$w/old" "$p"
+if answers && ! is {REPORTS} 0 && ! is {STOPS} 0; then
+  rm -f "$p" && exit 0
+  fail 'the policy is not loaded any more, but its file cannot be deleted'
+fi
 fail 'Tetragon does not let go of the policy'"#,
         common = common(load),
         sum = quote(&load.sum),
@@ -806,6 +924,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+    use crate::source::tetragon::tests::Server;
 
     const FINE: &str = "LoadState=loaded\nActiveState=active\ndir=/etc/tetragon/tetragon.tp.d\n\
                         log=/var/log/tetragon/tetragon.log\nown=yes\n";
@@ -828,11 +947,31 @@ mod tests {
     }
 
     #[test]
+    fn a_tetragon_from_here_is_recognized() {
+        let of = |came: &str, state: &str| {
+            let now = read(&format!("LoadState=loaded\nActiveState={state}\n{came}"));
+            (now.ours, now.half, now.missing, now.changed)
+        };
+        assert_eq!(of("came=whole", "active"), (true, false, false, false));
+        assert_eq!(of("came=whole", "failed"), (true, false, false, false), "its log says why");
+        assert_eq!(of("came=half", "inactive"), (true, true, true, false), "interrupted halfway");
+        assert_eq!(of("came=changed", "active"), (false, false, false, true), "updated by hand");
+        assert_eq!(of("", "active"), (false, false, false, false), "somebody else's");
+        assert_eq!(with("other=mine.yaml").others, ["mine.yaml"]);
+    }
+
+    #[test]
     fn what_stands_in_the_way_is_said() {
         let why = |said: &str| read(said).problem.unwrap_or_default();
         assert!(why("root=no").contains("root"));
-        assert!(why("LoadState=not-found\nActiveState=inactive").contains("not installed"));
+        assert!(why("LoadState=not-found\nActiveState=inactive").contains("Install it first"));
         assert!(why("LoadState=loaded\nActiveState=failed").contains("does not run"));
+        assert!(why("LoadState=masked\nActiveState=inactive").contains("unmask"));
+        assert!(!read("LoadState=masked\nActiveState=inactive").missing, "it cannot be installed then");
+        let off = "LoadState=loaded\nActiveState=inactive\nstarts=disabled";
+        assert!(why(off).contains("switched off"));
+        assert!(!read(off).stuck && read(&format!("{off}\npinned=yes")).stuck);
+        assert!(why("LoadState=loaded\nActiveState=active\ncame=half").contains("interrupted"));
         assert!(why(&format!("{FINE}list=no")).contains("does not answer"));
         assert!(why(&format!("{FINE}theirs=/etc/tetragon/tetragon.tp.d/a.yaml")).contains("a.yaml"));
         assert!(why(&format!("{FINE}policy=haldir-anti-rce off")).contains("haldir-anti-rce is already"));
@@ -909,6 +1048,97 @@ mod tests {
         let ran = sh(&put(&load, "haldir"));
         assert!(!ran.status.success() && String::from_utf8_lossy(&ran.stderr).contains("came too late"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_order_that_was_killed_did_not_say_why() {
+        let of = |code: i32, error: &str| was_ended(&Ran { code, text: String::new(), error: error.into() });
+        assert!(of(1, "") && of(9, "") && of(2, "Killed\n"));
+        assert!(of(STOPPED, "error: it was stopped on the node\n"));
+        assert!(!of(1, "error: the disk is full\n") && !of(0, ""));
+    }
+
+    #[test]
+    fn what_is_read_is_read_under_the_lock() {
+        let script = state("haldir", "");
+        assert!(script.find("flock").unwrap() < script.find("systemctl show").unwrap());
+        assert!(script.contains("lives || ! pinned || echo pinned=yes"));
+    }
+
+    /// Tetragon died, and what it loaded goes on ending programs.
+    #[test]
+    fn a_policy_is_gone_only_when_the_kernel_has_let_go_of_it() {
+        let server = Server::new("gone");
+        server.write("sys/fs/bpf/tetragon/policy", "");
+        let load = with("").load(Watch::Off, String::new(), false);
+        assert!(server.run(&is_so(&load)).is_some());
+        server.runs("0", "/usr/bin/tetragon");
+        assert!(server.run(&take_away(&load)).unwrap().contains("another Tetragon"));
+        assert!(server.0.join("sys/fs/bpf/tetragon/policy").exists(), "it may be in use");
+        server.runs("65534", "/tmp/tetragon");
+        assert_eq!(server.run(&take_away(&load)), None, "anybody can call a program so");
+        assert!(!server.0.join("sys/fs/bpf/tetragon").exists());
+        assert_eq!(server.run(&is_so(&load)), None);
+        let lock = std::fs::metadata(server.0.join("run/haldir-dashboard-kernel.lock")).unwrap();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&lock.permissions()) & 0o777, 0o600);
+    }
+
+    /// Somebody stops the order on the node just when the new policy is loaded.
+    #[test]
+    fn a_change_that_is_stopped_halfway_is_put_back() {
+        let server = Server::new("stopped");
+        let at = server.0.display();
+        server.program("systemd-run", "while [ \"$1\" != sh ]; do shift; done; exec \"$@\"");
+        server.program("tetra", &format!(
+            "cd {at}; case $2 in\n\
+             list) echo 'ID NAME STATE'; cat loaded;;\n\
+             add) sed -n 's/^  name: \\(.*\\)/1 \\1 enabled 0/p' \"$3\" >> loaded; [ \"$(cat stop 2>/dev/null)\" != add ] || {{ rm stop; kill -TERM $MAIN; sleep 0.3; }};;\n\
+             delete) for n in \"$@\"; do :; done; grep -v \" $n \" loaded > left; mv left loaded; [ \"$(cat stop 2>/dev/null)\" != delete ] || {{ rm stop; kill -TERM $MAIN; sleep 0.3; }};;\n\
+             esac; exit 0"
+        ));
+        let old = format!("metadata:\n  name: {STOPS}\n");
+        let file = format!("etc/tetragon/tetragon.tp.d/{FILE}");
+        server.write(&file, &old);
+        server.write("loaded", &format!("1 {STOPS} enabled 0\n"));
+        server.write("active", "");
+        server.write("stop", "add");
+        let sum =
+            Command::new("sh").args(["-c", "cksum < \"$0\""]).arg(server.0.join(&file)).output().unwrap();
+        let mut load = with("").load(Watch::Report, format!("metadata:\n  name: {REPORTS}"), false);
+        load.sum = String::from_utf8(sum.stdout).unwrap().trim().to_owned();
+        let order = service(&format!("export MAIN=$$\n{}", put(&load, "haldir")));
+        let read = |file: &str| std::fs::read_to_string(server.0.join(file)).unwrap();
+        assert!(server.run(&order).unwrap().contains("it was stopped on the node"));
+        assert_eq!((read(&file), read("loaded")), (old.clone(), format!("1 {STOPS} enabled 0\n")));
+
+        // Or killed: then nobody was there to put it back.
+        server.write("etc/tetragon/.haldir-dashboard.abcdef/old", &old);
+        server.write(&file, "new");
+        assert_eq!(server.run(&recover(&load)), None);
+        assert_eq!(read(&file), old);
+        assert!(!server.0.join("etc/tetragon/.haldir-dashboard.abcdef").exists());
+
+        assert_eq!(server.run(&order), None);
+        assert!(read(&file).contains(REPORTS) && !read("loaded").contains(STOPS));
+        load.sum = String::new();
+        assert_eq!(server.run(&recover(&load)), None);
+        assert!(server.0.join(&file).exists(), "that order ended by itself");
+        std::fs::create_dir(server.0.join("etc/tetragon/.haldir-dashboard.abcdef")).unwrap();
+        assert_eq!(server.run(&recover(&load)), None);
+        assert!(!server.0.join(&file).exists(), "there was none before");
+        server.write(&file, &old);
+
+        // The same while it is taken away: it can be done again.
+        server.write("stop", "delete");
+        let sum =
+            Command::new("sh").args(["-c", "cksum < \"$0\""]).arg(server.0.join(&file)).output().unwrap();
+        let mut load = with("").load(Watch::Off, String::new(), false);
+        load.sum = String::from_utf8(sum.stdout).unwrap().trim().to_owned();
+        let order = service(&format!("export MAIN=$$\n{}", take_away(&load)));
+        assert!(server.run(&order).unwrap().contains("it was stopped on the node"));
+        assert!(server.0.join(&file).exists() && server.run(&is_so(&load)).is_some());
+        assert_eq!(server.run(&order), None);
+        assert!(!server.0.join(&file).exists() && server.run(&is_so(&load)).is_none());
     }
 
     #[test]

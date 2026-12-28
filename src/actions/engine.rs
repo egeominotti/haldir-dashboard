@@ -10,17 +10,21 @@ use serde::Serialize;
 
 use super::journal::{Entry, Journal};
 use super::plan::{Step, Work, prepare, sentence};
+use super::target::Target;
 use super::{Action, Outcome, Status};
 use crate::keys::Keys;
 use crate::lookup::lookup;
 use crate::model::now_ms;
 use crate::source::Source;
 use crate::source::act::Ended;
+use crate::source::apply::{UNTOUCHED, without_reasons};
 use crate::source::bans::Reach;
 use crate::source::remote::Remote;
 use crate::source::trouble::Trouble;
 use crate::state::Fleet;
 
+/// Said when the connection was lost on the way.
+const MAYBE: &str = " It may have happened: look at the node.";
 /// Long enough to read a change, short enough that what was read is still true.
 const VALID: Duration = Duration::from_secs(120);
 
@@ -152,7 +156,7 @@ impl Engine {
         }
         let mut out: Vec<Outcome> = Vec::new();
         for step in &steps {
-            if out.iter().any(|o| o.status != Status::Done) {
+            if out.iter().any(|o| !o.taken) {
                 let why = "Not tried, because of the problem before it.";
                 out.push(Outcome::new(&step.node, Status::Skipped, why));
             } else {
@@ -180,6 +184,8 @@ impl Engine {
             Action::Link { .. } => {
                 for (step, outcome) in steps.iter().zip(out) {
                     let Some(node) = step.source.remote() else { continue };
+                    // Where the previous file is stays worth knowing.
+                    let kept = outcome.text.trim_start_matches("Active now.").to_owned();
                     match node.sees_all(Duration::from_secs(20)).await {
                         Ok(missing) if missing.is_empty() => {
                             outcome.text =
@@ -187,14 +193,17 @@ impl Engine {
                         }
                         Ok(missing) => {
                             outcome.status = Status::Unconfirmed;
+                            let silent = ["cannot be reached", "did not answer"];
+                            let shut = missing.iter().any(|peer| silent.iter().any(|s| peer.contains(s)));
                             outcome.text = format!(
-                                "Its configuration is ready, but it does not reach {}. Look at the firewall between them.",
-                                missing.join(", ")
+                                "Its configuration is ready, but it does not reach {}.{}{kept}",
+                                missing.join(", "),
+                                if shut { " Look at the firewall between them." } else { "" }
                             );
                         }
                         Err(why) => {
                             outcome.status = Status::Unconfirmed;
-                            outcome.text = sentence(why.text());
+                            outcome.text = format!("{}{kept}", sentence(why.text()));
                         }
                     }
                     let _ = self.journal.add(&action.title(), outcome);
@@ -239,7 +248,10 @@ impl Engine {
                 let (status, text) = node.watch_kernel(load, &step.work).await?;
                 Ok(Outcome::new(node.id(), status, text))
             }
-            None => act(node, action, &step.work, self.is_exempt(&step.node, action)).await,
+            None => {
+                let done = act(node, action, &step.work, self.is_exempt(&step.node, action)).await;
+                if step.join.is_some() { done.map_err(with_keys) } else { done }
+            }
         }
     }
 
@@ -267,7 +279,7 @@ impl Engine {
             self.fleet.set_bans(&step.node, bans);
         }
         if let (Ok(done), Work::Edit { new, shadow, .. }) = (&outcome, &step.work)
-            && done.status == Status::Done
+            && done.taken
         {
             let list = super::toml_edit::allowed(new).iter().map(ToString::to_string).collect();
             self.fleet.update_node(&step.node, |n| (n.shadow, n.allowlist) = (Some(*shadow), list));
@@ -275,16 +287,14 @@ impl Engine {
         let outcome = outcome.unwrap_or_else(|why| match why {
             Trouble::Refused(why) => Outcome::new(&step.node, Status::Failed, sentence(why)),
             Trouble::Lost(why) => {
-                let text = format!("{} It may have happened: look at the node.", sentence(why));
+                let text = format!("{}{MAYBE}", sentence(why));
                 Outcome::new(&step.node, Status::Unconfirmed, text)
             }
         });
-        // Why a file was refused can quote a value from it: that is for the screen only.
         let mut kept = outcome.clone();
-        if let (Action::Configure { .. }, Some((first, _))) = (action, outcome.text.split_once(':'))
-            && outcome.status == Status::Failed
-        {
-            kept.text = format!("{first}.");
+        if let (Action::Configure { .. }, Status::Failed | Status::Unconfirmed) = (action, outcome.status) {
+            let (told, maybe) = outcome.text.strip_suffix(MAYBE).map_or((&*outcome.text, ""), |t| (t, MAYBE));
+            kept.text = format!("{}{maybe}", without_reasons(told));
         }
         if let Err(why) = self.journal.add(&title, &kept) {
             crate::complain(&format!("the outcome of an action was not recorded: {why}."));
@@ -308,6 +318,31 @@ async fn can_begin(step: &Step, at: &Moment) -> Result<(), &'static str> {
     if at.slept() { Err("this computer slept in the meantime, or its clock changed") } else { Ok(()) }
 }
 
+/// Haldir itself lets everybody on its list in, whatever blocks are left. A service such as Cloudflare
+/// does not know that list.
+fn allowed(target: Target, lifted: Result<Ended, Trouble>) -> Ended {
+    match lifted {
+        Ok((Status::Done, _)) => (Status::Done, format!("{target} is never blocked any more.")),
+        Ok((_, text)) => (Status::Unconfirmed, format!("From now on Haldir never blocks {target}. {text}")),
+        Err(why) => {
+            let text = format!(
+                "From now on Haldir never blocks {target}, but an older block may be left: {}.",
+                why.text().trim_end_matches('.')
+            );
+            (Status::Unconfirmed, text)
+        }
+    }
+}
+
+/// The keys of a mesh are written before its configuration.
+fn with_keys(why: Trouble) -> Trouble {
+    const KEYS: &str = "The configuration was not touched, but the new keys of the mesh are on the node";
+    match why {
+        Trouble::Refused(text) => Trouble::Refused(text.replace(UNTOUCHED, KEYS)),
+        lost @ Trouble::Lost(_) => lost,
+    }
+}
+
 async fn act(node: &Remote, action: &Action, work: &Work, exempt: bool) -> Result<Outcome, Trouble> {
     let (status, text): Ended = match (action, work) {
         (Action::Lift { target, mesh, inside }, _) => {
@@ -316,15 +351,10 @@ async fn act(node: &Remote, action: &Action, work: &Work, exempt: bool) -> Resul
         (Action::Ban { target, secs }, _) => node.ban(*target, secs.0).await?,
         (Action::Allow { target }, Work::Edit { old, new, how, shadow }) => {
             node.configure(old, new, *how, *shadow).await?;
-            // The allowlist wins over any block that is left.
-            match node.lift(*target, Reach { exempt: true, ..Reach::default() }).await {
-                Ok((Status::Done, _)) => (Status::Done, format!("{target} is never blocked any more.")),
-                _ => (
-                    Status::Done,
-                    format!("{target} is never blocked any more, even though a block is still in the list."),
-                ),
-            }
+            allowed(*target, node.lift(*target, Reach { exempt: true, ..Reach::default() }).await)
         }
+        (Action::Tetragon { install: true }, _) => node.install_tetragon().await?,
+        (Action::Tetragon { install: false }, _) => node.remove_tetragon().await?,
         (_, Work::Edit { old, new, how, shadow }) => node.configure(old, new, *how, *shadow).await?,
         (Action::Reload, _) => {
             node.reload().await?;
@@ -340,7 +370,10 @@ async fn act(node: &Remote, action: &Action, work: &Work, exempt: bool) -> Resul
         (Action::RevokeCanary { id }, _) => node.revoke_canary(&id.0).await?,
         _ => return Err("this action was prepared in a way that cannot run".into()),
     };
-    Ok(Outcome::new(node.id(), status, text))
+    let mut outcome = Outcome::new(node.id(), status, text);
+    // It came this far only with the new list in use.
+    outcome.taken |= matches!(action, Action::Allow { .. });
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -356,6 +389,26 @@ mod tests {
         assert!(!then.is_fresh());
         then.clock += 7_200_000;
         assert!(!then.is_fresh(), "a clock that was set back says nothing about its age");
+    }
+
+    #[test]
+    fn never_blocked_is_said_only_when_nothing_blocks_it_any_more() {
+        let target = Target::parse("192.0.2.1").unwrap();
+        assert_eq!(allowed(target, Ok((Status::Done, "Lifted.".into()))).0, Status::Done);
+        let kept = "It is still blocked by Cloudflare.";
+        let (status, text) = allowed(target, Ok((Status::Unconfirmed, kept.into())));
+        assert_eq!(status, Status::Unconfirmed);
+        assert_eq!(text, format!("From now on Haldir never blocks 192.0.2.1. {kept}"));
+        let (status, text) = allowed(target, Err("the list cannot be read.".into()));
+        assert_eq!(status, Status::Unconfirmed);
+        assert!(text.ends_with("an older block may be left: the list cannot be read."), "{text}");
+    }
+
+    #[test]
+    fn a_link_that_was_refused_says_what_is_on_the_node() {
+        let why = with_keys(format!("Haldir would refuse it: a mistake. {UNTOUCHED}.").into());
+        let why = why.text();
+        assert!(!why.contains(UNTOUCHED) && why.contains("keys of the mesh are on the node"));
     }
 
     /// Confirmed in time, but it had to wait, and the computer slept meanwhile.

@@ -51,5 +51,10 @@ export function clashes(all: Setting[], values: Values): Map<string, string> {
   say('decoy_services.enabled', at('decoy_services.enabled') === true && !['redis', 'mysql', 'postgres', 'elasticsearch'].some((s) => at(`decoy_services.${s}_listen_addr`)), 'None of them has an address yet, so none runs.');
   say('http.enable_http3', at('http.enable_http3') === true && !(at('http.tls_cert_path') && at('http.tls_key_path')), 'HTTP/3 needs tls_cert_path and tls_key_path.');
   say('enforce.firewall_dry_run', at('enforce.firewall_backend') !== 'none' && at('enforce.firewall_dry_run') === true, 'With this on, the firewall is not changed.');
+  // Only what somebody set: all the others are off as well.
+  for (const name of Object.keys(values)) {
+    const free = name === 'waf.enabled' || name.startsWith('waf.response_dlp_');
+    say(name, name.startsWith('waf.') && !free && values[name] != null && at('waf.enabled') === false && !out.has(name), 'Does nothing while waf.enabled is off.');
+  }
   return out;
 }

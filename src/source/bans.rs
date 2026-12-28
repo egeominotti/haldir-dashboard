@@ -33,6 +33,8 @@ pub struct Reach {
 struct Kept {
     places: Vec<String>,
     peers: Vec<String>,
+    /// Why no peer was asked.
+    unasked: Option<String>,
 }
 
 impl Kept {
@@ -59,7 +61,7 @@ fn add(list: &mut Vec<String>, item: String) {
 }
 
 /// The names Haldir gives to what can block for it.
-fn place(driver: &str) -> String {
+pub(super) fn place(driver: &str) -> String {
     match driver {
         "firewall_nftables" => "the nftables firewall".into(),
         "firewall_pf" => "the pf firewall".into(),
@@ -119,7 +121,15 @@ impl Remote {
         let (mut kept, mut refused) = (Kept::default(), None);
         for way in ways {
             // With a peer that does not answer it fails too, after lifting the ban here.
-            let ran = self.haldir(&format!("unban {way} --json{mesh}")).await?;
+            let mut ran = self.haldir(&format!("unban {way} --json{mesh}")).await?;
+            if reach.mesh && !ran.ok() && serde_json::from_str::<Value>(&ran.text).is_err() {
+                // Haldir itself refused, or was too slow, and that can pass. Otherwise its mesh cannot be
+                // used at all, and here the ban can be lifted all the same.
+                let why = ran.reason();
+                let again = if why.contains("Unban of ") { mesh } else { "" };
+                kept.unasked = again.is_empty().then_some(why).or(kept.unasked);
+                ran = self.haldir(&format!("unban {way} --json{again}")).await?;
+            }
             match serde_json::from_str::<Value>(&ran.text) {
                 Ok(answer) => kept.read(&answer),
                 Err(_) if !ran.ok() => refused = Some(ran.reason()),
@@ -167,18 +177,22 @@ fn told(target: Target, reach: Reach, bans: &[Ban], kept: &Kept) -> Ended {
         let text = format!("{target} is still blocked, by {nets}. Unblock that, or never block {target}.");
         return (Status::Failed, text);
     }
+    let who = if kept.peers.len() == 1 { "mesh peer" } else { "mesh peers" };
+    let mesh = match &kept.unasked {
+        _ if !kept.peers.is_empty() => Some(format!("not confirmed by the {who} {}", kept.peers.join(", "))),
+        Some(why) => Some(format!("its mesh peers were not asked: {why}")),
+        None => None,
+    };
     if !kept.places.is_empty() {
+        let mesh = mesh.map(|mesh| format!(" Also {mesh}.")).unwrap_or_default();
         let text = format!(
-            "Haldir does not block {target} any more, but it is still blocked by {}. Haldir keeps trying.{rest}",
+            "Haldir does not block {target} any more, but it is still blocked by {}. Haldir keeps trying.{mesh}{rest}",
             kept.places.join(", ")
         );
         return (Status::Unconfirmed, text);
     }
-    if !kept.peers.is_empty() {
-        let peers = kept.peers.join(", ");
-        let who = if kept.peers.len() == 1 { "mesh peer" } else { "mesh peers" };
-        let text = format!("Not blocked here any more, but not confirmed by the {who} {peers}.{rest}");
-        return (Status::Unconfirmed, text);
+    if let Some(mesh) = mesh {
+        return (Status::Unconfirmed, format!("Not blocked here any more, but {mesh}.{rest}"));
     }
     if reach.inside && within > 0 {
         let text = format!("Haldir does not block {target} any more.{rest} Do it again to unblock more.");
@@ -259,6 +273,18 @@ mod tests {
         let (status, text) = told(at("192.0.2.1"), Reach::default(), &[], &kept);
         assert_eq!(status, Status::Unconfirmed);
         assert!(text.contains("still blocked by the nftables firewall"), "{text}");
+        assert!(
+            text.ends_with("Also not confirmed by the mesh peer 192.0.2.9 (it cannot be reached)."),
+            "{text}"
+        );
+
+        let kept = Kept { unasked: Some("the key cannot be read".into()), ..Kept::default() };
+        let (status, text) = told(at("192.0.2.1"), Reach::default(), &[], &kept);
+        assert_eq!(status, Status::Unconfirmed);
+        assert!(text.ends_with("its mesh peers were not asked: the key cannot be read."), "{text}");
+        // A network around it counts more.
+        let (status, _) = told(at("192.0.2.1"), Reach::default(), &[ban("192.0.2.0/24")], &kept);
+        assert_eq!(status, Status::Failed);
     }
 
     #[test]

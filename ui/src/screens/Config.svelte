@@ -42,7 +42,7 @@
 <svelte:window onfocus={fresh} />
 <div class="page config">
   <div class="head">
-    <div><h1>Configuration</h1><p class="note">Haldir checks every change before it replaces the file, and the old one comes back if anything goes wrong.</p></div>
+    <div><h1>Configuration</h1><p class="note">Haldir checks every change before it replaces the file, and the old one comes back if Haldir does not run with the new one.</p></div>
     <div class="pick">
       <div class="seg" role="group" aria-label="View"><button aria-pressed={shown === 'settings'} onclick={() => look('settings')}>settings</button><button aria-pressed={shown === 'file'} onclick={() => look('file')}>file</button></div>
       <select class="field" aria-label="Node" value={id} onchange={(e) => (view.node = e.currentTarget.value)}>

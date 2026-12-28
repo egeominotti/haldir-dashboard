@@ -11,13 +11,13 @@ export interface ThreatEvent {
 export interface Counts { trapped: number; dropped: number; seen: number }
 export interface NodeView {
   id: string; link: 'connecting' | 'live' | 'stale' | 'error'; error: string | null; last_seen: number | null;
-  version: string | null; mode: string | null; shadow: boolean | null; supported: boolean; stopped: boolean; service_since: number | null;
+  version: string | null; mode: string | null; shadow: boolean | null; supported: boolean; stopped: boolean; hangs: boolean; service_since: number | null;
   landlock: boolean | null; dead_letters: number | null; bans: number | null; allowed_total: number | null; refused_total: number | null; trouble: Record<string, number>; maze_pages: number | null;
   live_events: boolean; log_refused: boolean; history_from: number | null; unread: boolean; clock_ahead: number | null; same: string | null; peers: string[]; allowlist: string[]; hour: Counts;
   broken: string | null; disk: { free: number; low: boolean } | null; crashes: number;
 }
 export interface Snapshot { demo: boolean; version: string; now: number; nodes: NodeView[]; events: ThreatEvent[] }
-export interface Ban { node: string; kind: string; target: string; session: string | null; verdict: 'trapped' | 'dropped'; expires: number | null }
+export interface Ban { node: string; kind: string; target: string; session: string | null; /** Seen: an order that Haldir only passes on. */ verdict: 'trapped' | 'dropped' | 'seen'; expires: number | null }
 export interface NodeSeries { covered: [number, number] | null; trapped: number[]; dropped: number[]; seen: number[] }
 export interface Series { from: number; to: number; bucket_ms: number; nodes: Record<string, NodeSeries> }
 export interface FlowLink { kind: string; layer: Layer; node: string; verdict: Verdict; count: number }
@@ -51,7 +51,7 @@ export interface Doctor { healthy: boolean; checks: { name: string; status: stri
 export interface CheckResult { decision: string; normalized_path: string; client_ip: string; allowlisted: boolean; shadow_mode: boolean; matched: string | null; detail: string }
 
 /** What the kernel does with intruders, and why it cannot. */
-export interface Kernel { mode: 'report' | 'stop' | null; file: boolean; problem: string | null; deaf: string | null }
+export interface Kernel { mode: 'report' | 'stop' | null; file: boolean; stuck: boolean; problem: string | null; deaf: string | null; install: boolean; remove: boolean }
 /** Mirrors `src/actions` and `src/lookup.rs`. */
 export type Action =
   | { do: 'lift'; target: string; mesh?: boolean; inside?: boolean } | { do: 'ban'; target: string; secs: number }
@@ -59,6 +59,7 @@ export type Action =
   | { do: 'retry_deliveries' | 'test_alert' | 'observe' | 'enforce' | 'reload' | 'restart' | 'update' | 'rollback' }
   | { do: 'new_canary'; kind: string } | { do: 'revoke_canary'; id: string } | { do: 'plant'; place: string }
   | { do: 'kernel'; watch: 'report' | 'stop' | 'off' }
+  | { do: 'tetragon'; install: boolean }
   | { do: 'configure'; text: string; base: string }
   | { do: 'link'; members: { node: string; address: string }[]; port: number } | { do: 'unlink'; node: string; address: string };
 export type SettingValue = string | number | boolean | null | (string | number)[];

@@ -78,7 +78,7 @@
       {#if story.error}<p class="bad">{story.error}</p>
       {:else if events.length}
         <p>{plural(events.length, 'recorded step')} across {plural(new Set(events.map((e) => e.layer)).size, 'kind')} of trap on {list(story.value?.nodes ?? [])}.
-          {held ? `Still inside, out in ${leaves(held)}.` : 'Not in the trap now.'}</p>
+          {held ? `Still inside, out in ${leaves(held)}.` : story.value?.nodes.some((id) => data.value?.missing.includes(id)) ? 'Whether it is still inside is not known now.' : 'Not in the trap now.'}</p>
         {#key chosen}<Journey {events} {decoys} />{/key}
         <p class="note small">Haldir records what catches an attacker, not the maze pages it opens afterwards.
           {#if pages !== null}Those are only counted: {count(pages)} served across the fleet.{/if}</p>

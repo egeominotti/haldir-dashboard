@@ -41,7 +41,10 @@ fn observing_nodes_never_claim_to_stop_anything() {
 
 #[test]
 fn allowlisted_traffic_is_not_a_threat() {
-    let line = line_with("hard_canary_tripped").replace("deny_blocked", "allowlisted");
+    // As a real Haldir writes it: the decision stays what the rule wanted.
+    let line = line_with("hard_canary_tripped")
+        .replace("hard_canary_tripped", "allowlisted_hard_canary")
+        .replace("deny_blocked", "forward_upstream");
     let event = parse::audit_line("n", &line).unwrap();
     assert_eq!(event.verdict, Verdict::Allowed);
     assert!(!event.verdict.is_threat());
@@ -82,7 +85,7 @@ fn the_database_tells_what_the_log_leaves_out() {
         step(1, "deny_blocked", "blocked", "hard_canary_tripped"),
         step(2, "decoy_service", "tarpitted", "decoy_service:redis:info"),
         step(3, "deny_blocked", "blocked", "operator_ban_cidr:203.0.113.0/24"),
-        step(4, "allowlisted", "monitored", "allowlisted_hard_canary_tripped"),
+        step(4, "forward_upstream", "monitored", "allowlisted_hard_canary"),
     ];
     let text = format!(
         r#"{{"timelines":[{{"actor":"::ffff:203.0.113.9","actor_class":"ai_agent","steps":[{}]}}]}}"#,
@@ -114,8 +117,52 @@ fn the_database_tells_what_the_log_leaves_out() {
     let stopped = text.replace("rule=haldir-anti-rce", "rule=haldir-anti-rce-enforce");
     let stopped = stopped.replace("\"shadow_mode\":false", "\"shadow_mode\":true");
     assert_eq!(parse::report("n", &stopped)[0].verdict, Verdict::Dropped);
-    let started = stopped.replace("security_bprm_check", "sys_memfd_create");
+    let started = stopped.replace("security_bprm_check", "__x64_sys_memfd_create");
     assert_eq!(parse::report("n", &started)[0].verdict, Verdict::Seen);
+
+    // Haldir orders that a container that opens bait is cut off, but it does not do it itself.
+    let bait = "kernel_canary_tripped (rule=haldir-canary-monitor hook=security_file_open binary=/bin/cat pid=9 uid=0 target=/srv/bait/key)";
+    let opened = |actor: &str| {
+        let steps = step(1, "deny_blocked", "blocked", bait);
+        let text =
+            format!(r#"{{"timelines":[{{"actor":"{actor}","actor_class":"unknown","steps":[{steps}]}}]}}"#);
+        parse::report("n", &text)[0].verdict
+    };
+    assert_eq!((opened("pod:shop/web-1"), opened("pod:host/web-1")), (Verdict::Seen, Verdict::Seen));
+
+    // The file of the node says which other policies end programs. A mere report of one is no hit.
+    let by = |actor: &str, rule: &str, hook: &str, decision: &str, kills: &[&str]| {
+        let reason =
+            format!("kernel_canary_tripped (rule={rule} hook={hook} binary=/usr/bin/evil pid=9 uid=0)");
+        let steps =
+            step(1, decision, if decision == "deny_blocked" { "blocked" } else { "pass_through" }, &reason);
+        let text =
+            format!(r#"{{"timelines":[{{"actor":"{actor}","actor_class":"unknown","steps":[{steps}]}}]}}"#);
+        let kills: Vec<String> = kills.iter().map(|k| (*k).to_owned()).collect();
+        parse::told("n", &text, &kills).events[0].verdict
+    };
+    let (pod, exec, memory) = ("pod:shop/web-1", "security_bprm_check", "__x64_sys_memfd_create");
+    assert_eq!(by(pod, "mine", exec, "deny_blocked", &["mine"]), Verdict::Dropped);
+    assert_eq!(by(pod, "mine", memory, "deny_blocked", &["mine"]), Verdict::Dropped);
+    assert_eq!(by(pod, "mine", exec, "deny_blocked", &["other"]), Verdict::Seen);
+    assert_eq!(
+        by(pod, "haldir-kernel-deception", exec, "deny_blocked", &["haldir-kernel-deception"]),
+        Verdict::Dropped
+    );
+    assert_eq!(
+        by(pod, "haldir-kernel-deception", exec, "serve_decoy", &["haldir-kernel-deception"]),
+        Verdict::Seen
+    );
+
+    // Whatever an attacker writes in a request, it does not come from inside.
+    let asked = "waf_detection:kernel_canary_tripped rule=haldir-anti-rce binary=/bin/sh";
+    let text = format!(
+        r#"{{"timelines":[{{"actor":"sess:203.0.113.9:00ff00ff00ff00ff","actor_class":"unknown","steps":[{}]}}]}}"#,
+        step(1, "deny_blocked", "blocked", asked)
+    );
+    let [event] = &parse::report("n", &text)[..] else { panic!("one event") };
+    assert_ne!(event.layer, Layer::Kernel);
+    assert_eq!(&*event.actor, "203.0.113.9");
 }
 
 #[test]
@@ -170,6 +217,11 @@ fn bans_are_read() {
     assert_eq!((bans[4].target.as_str(), bans[4].verdict), ("198.51.100.23", Verdict::Dropped));
     let forever = r#"{"bans":[{"kind":"cidr","target":"2001:db8::/64","verdict":"drop","expires_at_ms":0}]}"#;
     assert_eq!(parse::bans("n", forever).unwrap()[0].expires, None);
+    // Haldir only orders this, and its events call the container by another name.
+    let order =
+        r#"{"bans":[{"kind":"workload","target":"unknown/shop/web-1","verdict":"drop","expires_at_ms":9}]}"#;
+    let order = parse::bans("n", order).unwrap().remove(0);
+    assert_eq!((order.target.as_str(), order.verdict), ("pod:shop/web-1", Verdict::Seen));
 }
 
 #[test]

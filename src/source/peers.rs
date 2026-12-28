@@ -6,6 +6,7 @@ use std::sync::{Mutex, PoisonError};
 
 use serde::Deserialize;
 
+use super::bans::place;
 use crate::parse::clean;
 
 /// Haldir's own identifier of each node, and its name in the dashboard.
@@ -78,8 +79,18 @@ pub fn host(url: &str) -> &str {
 pub fn plain_reason(detail: &str) -> String {
     let lower = detail.to_ascii_lowercase();
     let has = |sign: &str| lower.contains(sign);
-    if has("401") || has("403") || has("signature") {
-        "it refused our signature: the shared key differs".into()
+    if let Some((_, places)) = lower.split_once("not lifted yet by ") {
+        // It took the order. A service of its own did not.
+        let names = places.split("; ").filter_map(|one| one.split(':').next());
+        // A reason can have the same signs, so only a name that is known counts.
+        let names: Vec<_> =
+            names.map(|n| (n, place(n))).filter(|(n, name)| n != name).map(|(_, n)| n).collect();
+        let who = if names.is_empty() { "something there".into() } else { names.join(", ") };
+        format!("it lifted the block, but {who} there still has it")
+    } else if has("403") {
+        "it refuses this node: its certificate was revoked, or its address is not allowed there".into()
+    } else if has("401") || has("signature") {
+        "it refused our signature: the shared key differs, or one of the clocks is wrong".into()
     } else if has("certificate") || has("tls") {
         "its certificate was not accepted".into()
     } else if has("timed out") || has("timeout") {
@@ -96,6 +107,15 @@ pub fn plain_reason(detail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_service_of_a_peer_is_not_taken_for_the_peer() {
+        let said = "HTTP 200, not lifted yet by cloudflare_waf_list: webhook returned HTTP 403: {a: b; c: d}; crowdsec_lapi: timed out";
+        let told = plain_reason(said);
+        assert_eq!(told, "it lifted the block, but Cloudflare, CrowdSec there still has it");
+        assert!(plain_reason("HTTP 403").contains("refuses this node"));
+        assert!(plain_reason("HTTP 401").contains("shared key"));
+    }
 
     #[test]
     fn peers_are_called_by_their_name_here() {

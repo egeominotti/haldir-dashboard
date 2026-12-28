@@ -17,6 +17,9 @@ mod log;
 
 use log::Log;
 
+/// Between two files the script runs other programs, which on a busy computer takes a while.
+const QUIET: Duration = Duration::from_secs(1);
+
 const SHELLS: [&[&str]; 4] = [&["/bin/sh"], &["dash"], &["bash", "--posix"], &["busybox", "sh"]];
 
 struct Session {
@@ -63,7 +66,7 @@ impl Session {
         let mut steps = Vec::new();
         let mut wait = Duration::from_secs(5);
         while let Ok(bytes) = self.bytes.recv_timeout(wait) {
-            wait = Duration::from_millis(150);
+            wait = QUIET;
             for step in tail.feed(&bytes) {
                 if step == Step::Again {
                     assert!(self.child.wait().unwrap().success());

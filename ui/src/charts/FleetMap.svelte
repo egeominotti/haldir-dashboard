@@ -14,7 +14,7 @@
   const NOTHING: Counts = { trapped: 0, dropped: 0, seen: 0 };
 
   function reading(node: NodeView): { counts: Counts; known: boolean } {
-    if (view.moment === null) return { counts: node.hour, known: node.link === 'live' };
+    if (view.moment === null) return { counts: node.hour, known: node.link === 'live' && (node.live_events || threats(node.hour) > 0) };
     const s = series?.nodes[node.id];
     if (!s || !series || !s.covered) return { counts: NOTHING, known: false };
     return { counts: trailing(s, series, view.moment, HOUR), known: view.moment >= s.covered[0] && view.moment <= s.covered[1] + series.bucket_ms };
@@ -50,7 +50,7 @@
   const grow = $derived(Math.min(1.7, Math.max(1, 1 / (ground.scale || 1))));
   function words(i: (typeof items)[number]): string {
     const { node, counts } = i;
-    if (view.moment === null && node.stopped) return 'Haldir is down';
+    if (view.moment === null && node.stopped) return node.hangs ? 'Haldir does not answer' : 'Haldir is down';
     if (view.moment === null && node.link === 'connecting') return node.error ? 'not reached yet' : 'connecting';
     if (view.moment === null && node.link !== 'live') return node.last_seen ? `last seen ${span(fleet.now - node.last_seen)} ago` : 'not connected';
     if (!i.known) return 'no data';

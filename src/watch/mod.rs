@@ -401,11 +401,16 @@ pub struct Settings {
     pub outdated: bool,
 }
 
+const LOCK: &str = ".haldir/watch.lock";
+
+/// Whether alerts run on this computer now, as a service or started by hand.
+fn is_running(home: &Path) -> bool {
+    File::open(home.join(LOCK)).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+}
+
 pub fn settings(home: &Path) -> Result<Settings, String> {
     let alerts = config::load(&home.join(".haldir/dashboard.toml"))?.alerts;
-    let lock = home.join(".haldir/watch.lock");
-    let running =
-        File::open(&lock).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
+    let running = is_running(home);
     let memory = Memory::load(&home.join(".haldir/alerts.json"));
     Ok(Settings {
         attacks: alerts.attacks,
@@ -416,7 +421,7 @@ pub fn settings(home: &Path) -> Result<Settings, String> {
         desktop: alerts.desktop,
         installed: service::Manager::here().file(home).is_file(),
         running,
-        outdated: running && fs::read_to_string(&lock).is_ok_and(|version| version != VERSION),
+        outdated: running && fs::read_to_string(home.join(LOCK)).is_ok_and(|version| version != VERSION),
     })
 }
 

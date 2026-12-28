@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::Deserialize;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
-use super::{Config, Host, NodeConfig, RemotePath, UnitName, UserName, parse, read};
+use super::{Config, Host, NodeConfig, RemotePath, UnitName, UserName, parse, read, understand};
 
 /// Adds the hosts that are not listed yet. New entries go at the end of the text, so comments
 /// and settings written by hand stay as they are.
@@ -192,7 +192,8 @@ fn edit(path: &Path, change: impl FnOnce(&mut DocumentMut) -> Result<(), String>
     change(&mut doc)?;
     let text = doc.to_string();
     let text = if windows { text.replace('\n', "\r\n") } else { text };
-    let config = parse(path, &text)?;
+    // The file was right before, so what is wrong now is the change.
+    let config = understand(&text)?;
     replace(path, &text).map_err(|err| format!("Cannot save {}: {err}.", path.display()))?;
     Ok(config)
 }

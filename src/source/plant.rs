@@ -49,7 +49,7 @@ impl Remote {
         }
         let [env, database, key] = FILES;
         let there = format!(
-            "{env}, {database} and {key} are now in {}. Whoever uses what they hold is noticed.",
+            "{env}, {database} and {key} are now in {}. Whoever uses what they hold on a site behind Haldir is noticed.",
             place.dir()
         );
         Ok(match self.reload().await {

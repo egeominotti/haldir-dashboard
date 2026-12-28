@@ -1,7 +1,8 @@
 <script lang="ts">
   import { explain, post } from '../lib/api';
   import { doing } from '../lib/doing.svelte';
-  import type { CheckResult, Verdict } from '../lib/types';
+  import type { CheckResult } from '../lib/types';
+  import { tried } from '../lib/words';
   import Mark from './Mark.svelte';
 
   let { node, here }: { node: string; here: boolean } = $props();
@@ -15,11 +16,7 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
   let result = $state<CheckResult | null>(null);
-  const verdict = $derived.by((): Verdict => {
-    if (!result || result.decision === 'allow') return 'allowed';
-    if (result.shadow_mode) return 'seen';
-    return result.decision === 'tarpit' ? 'trapped' : 'dropped';
-  });
+  const verdict = $derived(tried(result));
   // After an action the rules may be others.
   $effect(() => {
     void doing.done;
@@ -60,7 +57,7 @@
   </details>
   <div aria-live="polite">
     {#if error}<p class="bad">{error}</p>{/if}
-    {#if result}<p>{#if verdict === 'allowed'}No attack rule matches{result.allowlisted ? ', and this address is never blocked' : ''}.{:else}<Mark {verdict} />{/if}</p><p class="note detail">{result.detail}</p>{/if}
+    {#if result}<p>{#if result.allowlisted}This address is never blocked, so no rule was tried.{:else if verdict === 'allowed'}No attack rule matches.{:else}<Mark {verdict} />{/if}</p><p class="note detail">{result.detail}</p>{/if}
   </div>
 </form>
 

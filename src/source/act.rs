@@ -116,6 +116,11 @@ impl Remote {
         again!(self.manage(script, LIMIT).await)
     }
 
+    /// Whether this login may change the service. Nothing is done.
+    pub async fn can_manage(&self) -> Result<(), Trouble> {
+        self.look(":").await.map(|_| ())
+    }
+
     pub fn at(&self) -> Result<super::discover::Installation, String> {
         self.ready().map(|r| r.at)
     }
@@ -132,7 +137,7 @@ impl Remote {
             match self.health().await {
                 Err(Trouble::Refused(_)) if tokio::time::Instant::now() < end => sleep(LOOK).await,
                 Err(Trouble::Refused(why)) => {
-                    return Err(Trouble::Lost(format!("Haldir did not say how it is ({why})")));
+                    return Err(Trouble::Lost(format!("Haldir did not say how it is: {why}")));
                 }
                 other => return other,
             }
@@ -189,7 +194,7 @@ impl Remote {
     }
 
     async fn last_dead_letter(&self) -> Option<String> {
-        let ran = self.haldir("bans dead-letters --json").await.ok()?;
+        let ran = self.haldir("bans dead-letters --limit 500 --json").await.ok()?;
         let rows: Vec<serde_json::Value> = serde_json::from_str(&ran.text).ok()?;
         let why = rows.iter().rev().find_map(|r| r.get("last_error")?.as_str())?;
         Some(parse::without_addresses(&clean(why.trim_end_matches('.'), 700)))

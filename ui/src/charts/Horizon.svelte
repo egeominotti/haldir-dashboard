@@ -9,11 +9,11 @@
   const minute = $derived(Math.floor(fleet.now / 60_000) * 60_000);
   /** 0 to 23: that hour from now. 24: later. 25: permanent. */
   const slots = $derived.by(() => {
-    const out = Array.from({ length: HOURS + 2 }, () => ({ trapped: 0, dropped: 0 }));
+    const out = Array.from({ length: HOURS + 2 }, () => ({ trapped: 0, dropped: 0, seen: 0 }));
     for (const b of bans) out[slotOf(b, minute)]![b.verdict] += 1;
     return out;
   });
-  const peak = $derived(Math.max(1, ...slots.map((s) => s.trapped + s.dropped)));
+  const peak = $derived(Math.max(1, ...slots.map((s) => s.trapped + s.dropped + s.seen)));
   const name = (i: number) => (i === HOURS ? 'later' : i > HOURS ? 'permanent' : `${clock(minute + i * HOUR, false)} to ${clock(minute + (i + 1) * HOUR, false)}`);
 </script>
 
@@ -27,12 +27,13 @@
 
 <div class="horizon" role="group" aria-label="Bans by the hour they lift">
   {#each slots as s, i (i)}
-    {const all = $derived(s.trapped + s.dropped)}
+    {const all = $derived(s.trapped + s.dropped + s.seen)}
     <button class={{ apart: i >= HOURS }} aria-pressed={hour === i} disabled={!all && hour !== i} onclick={() => (hour = hour === i ? null : i)}
-      aria-label="{name(i)}: {plural(all, 'ban')}" title="{name(i)}: {s.trapped} trapped, {s.dropped} dropped">
+      aria-label="{name(i)}: {plural(all, 'ban')}" title="{name(i)}: {s.trapped} trapped, {s.dropped} dropped{s.seen ? `, ${s.seen} only ordered` : ''}">
       <span class="bars">
         {#if all}<em>{all}</em>{/if}
         {#if s.dropped}<i class="dropped" style:height="{Math.max(3, (s.dropped / peak) * 72)}px"></i>{/if}
+        {#if s.seen}<i class="seen" style:height="{Math.max(3, (s.seen / peak) * 72)}px"></i>{/if}
         {#if s.trapped}<i class="trapped" style:height="{Math.max(3, (s.trapped / peak) * 72)}px"></i>{/if}
       </span>
       <small>{i === 0 ? '<1h' : i === HOURS ? 'later' : i > HOURS ? 'never' : i % 6 === 0 ? `${i}h` : ''}</small>
@@ -50,6 +51,7 @@
   i { display: block; }
   .trapped { background: var(--warn); }
   .dropped { background: var(--crit); }
+  .seen { border: 1px dashed var(--ink); }
   button:first-child small { justify-content: flex-start; }
   button:not([disabled]):hover .bars, button[aria-pressed='true'] .bars { background: var(--panel2); }
   button[aria-pressed='true'] small { color: var(--ink); }

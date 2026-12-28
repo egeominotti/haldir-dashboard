@@ -23,6 +23,11 @@ pub struct Taken {
 impl Taken {
     /// Puts what Haldir works with in what was just `read`. Its count of reloads has to be older than
     /// that: one that comes in between is noticed the next time.
+    /// The policies that end programs, for the Haldir that runs.
+    pub fn kills(&self) -> Vec<String> {
+        self.facts.kills.clone()
+    }
+
     pub fn settle(known: &mut Option<Self>, read: Facts, reloads: Reloads) -> Facts {
         let count = match reloads {
             Reloads::Count(count) => Some(count),
@@ -41,7 +46,7 @@ impl Taken {
         let again = match reloads {
             Reloads::Unknown => false,
             Reloads::Hidden => true,
-            // Never since it started, so not since the first look either.
+            // Never, so not since the first look either.
             Reloads::Count(0) => false,
             Reloads::Count(count) => taken.reloads != Some(count),
         };
@@ -61,6 +66,7 @@ impl Taken {
             audit: of.audit,
             peer_urls: of.peer_urls,
             allowlist: of.allowlist,
+            kills: of.kills,
             ..read.clone()
         };
         now.unread = good && reloads != Reloads::Unknown && now != read;
@@ -82,6 +88,7 @@ mod tests {
             audit: None,
             peer_urls: Vec::new(),
             allowlist: Vec::new(),
+            kills: Vec::new(),
             service_since: None,
             run: Some(run),
             same: None,

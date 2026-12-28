@@ -41,8 +41,8 @@
     const direct: Command[] = address ? [
       { name: `Look up ${address}`, hint: 'is it blocked, and why', run: () => view.selectActor(address) },
       { name: `Block ${address}`, hint: 'for a day', run: () => doing.ask({ do: 'ban', target: address, secs: 86_400 }, live) },
-      { name: `Never block ${address}`, hint: 'on every node', run: () => doing.ask({ do: 'allow', target: address }, live) },
-      { name: `Unblock ${address}`, hint: 'on every node', run: () => doing.ask({ do: 'lift', target: address }, live) },
+      { name: `Never block ${address}`, hint: 'on every connected node', run: () => doing.ask({ do: 'allow', target: address }, live) },
+      { name: `Unblock ${address}`, hint: 'on every connected node', run: () => doing.ask({ do: 'lift', target: address }, live) },
     ] : [];
     const first = /^(block|ban)$/.test(verb) ? 'Block' : /^(un|lift)/.test(verb) ? 'Unblock' : /^(allow|exempt)/.test(verb) ? 'Never' : '';
     if (first) direct.sort((a, b) => Number(b.name.startsWith(first)) - Number(a.name.startsWith(first)));

@@ -234,7 +234,9 @@ impl Alert {
                 )
             }
             Self::Observing { node } => {
-                format!("{node} changed from enforcing to observing. It now lets threats through.")
+                format!(
+                    "{node} changed from enforcing to observing. New threats get through now; blocks that are already there stay."
+                )
             }
             Self::Enforcing { node } => format!("{node} is enforcing again."),
             Self::Certificate { node, days } => {
@@ -268,7 +270,7 @@ impl Alert {
             }
             Self::Restarting { node, times } => format!(
                 "Haldir on {node} ended by itself and was started again {times} times in the last hour. \
-                 `journalctl -u haldir` on the node says why."
+                 `journalctl -u haldir` on the node says why, or the name its service has there."
             ),
             Self::DiskLow { node, free } => format!(
                 "The disk of {node} is nearly full: {} MB left. Without room Haldir records nothing.",
@@ -295,8 +297,8 @@ impl Alert {
                 if nodes.len() == 1 { "has" } else { "have" }
             ),
             Self::Blind { node } => format!(
-                "The event log of {node} cannot be read any more. Threats there are stopped as before, but you \
-                 do not see them."
+                "The event log of {node} cannot be read. Haldir goes on as before, but you do not see what \
+                 it finds."
             ),
             Self::BrokenConfig { node, at } => {
                 format!(

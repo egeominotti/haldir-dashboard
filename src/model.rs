@@ -103,6 +103,8 @@ pub struct NodeView {
     pub supported: bool,
     /// The server answers and Haldir does not.
     pub stopped: bool,
+    /// Then: its program runs all the same.
+    pub hangs: bool,
     pub service_since: Option<u64>,
     pub landlock: Option<bool>,
     pub dead_letters: Option<u64>,
@@ -160,6 +162,7 @@ impl NodeView {
             shadow: None,
             supported: true,
             stopped: false,
+            hangs: false,
             service_since: None,
             landlock: None,
             dead_letters: None,

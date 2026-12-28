@@ -34,6 +34,8 @@ pub struct Facts {
     pub peer_urls: Vec<String>,
     /// Networks Haldir never stops.
     pub allowlist: Vec<String>,
+    /// Tetragon policies that end programs. Empty when the file does not name them.
+    pub kills: Vec<String>,
     pub service_since: Option<u64>,
     /// Another number for each time Haldir started: when that was, or its process.
     pub run: Option<u64>,
@@ -130,6 +132,7 @@ pub async fn facts(shell: &Shell, at: &Installation, node: &NodeConfig) -> Resul
         }),
         peer_urls: config.enforce.peer_urls,
         allowlist: config.allowlist_cidrs.iter().map(|net| parse::clean(net, 64)).collect(),
+        kills: config.tetragon.sigkill_policies.iter().map(|name| parse::clean(name, 64)).collect(),
         service_since,
         run: service_since.or(pid),
         same: identity(service),
@@ -169,6 +172,7 @@ struct HaldirToml {
     http: HttpPart,
     observability: ObservabilityPart,
     enforce: EnforcePart,
+    tetragon: TetragonPart,
 }
 
 impl Default for HaldirToml {
@@ -180,6 +184,7 @@ impl Default for HaldirToml {
             http: HttpPart::default(),
             observability: ObservabilityPart::default(),
             enforce: EnforcePart::default(),
+            tetragon: TetragonPart::default(),
         }
     }
 }
@@ -200,6 +205,12 @@ struct ObservabilityPart {
 #[serde(default)]
 struct EnforcePart {
     peer_urls: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct TetragonPart {
+    sigkill_policies: Vec<String>,
 }
 
 #[derive(Deserialize)]

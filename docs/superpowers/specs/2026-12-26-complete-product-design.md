@@ -31,8 +31,7 @@ Haldir is now at 0.3.8. The dashboard supports every 0.3 release from 0.3.6 on, 
   input, is applied and is deleted. Nothing of it reaches the browser or the record of activity.
 - **Haldir's own installer** fixes the owner of the mesh files after `peer apply`. The command alone does not, and the
   service then cannot start. The dashboard does the same as the installer, and puts everything back if Haldir does not start.
-- **Kernel policies** are loaded only into a Tetragon that is already there: installing a program that runs in the kernel stays a
-  decision of the person. The order keeps a kernel that ends programs from ever working unheard: first the policy and a small
+- **Kernel policies** never bring Tetragon with them: installing a program that runs in the kernel is a decision of its own. The order keeps a kernel that ends programs from ever working unheard: first the policy and a small
   probe are tried and taken away again, then Tetragon's log is opened to Haldir's user, then Haldir gets its settings, and only
   then the policy stays, as `haldir-dashboard.yaml` in Tetragon's directory. A step that fails takes back the ones before it.
   With two dashboards at once, a policy is loaded only while Haldir can read the log, and the log is closed again only while
@@ -52,6 +51,10 @@ Haldir is now at 0.3.8. The dashboard supports every 0.3 release from 0.3.6 on, 
   for what happened inside the server, so that many visitors cannot hide it; at most every 10 to 30 seconds. A bare server is
   the actor `inside <name>`. `memfd_create` is no alarm by itself: PHP and Node.js do it when they start. An alert is told
   once for each program and what it did, so that a site that sends mail through a shell does not hide the next intruder.
+- **Containers.** Haldir calls a container that opened bait "blocked", but none of its drivers cuts one off: the order goes to
+  its webhook, and on a real Kubernetes the container went on. So the event is "seen only", and Bans says "isolation ordered"
+  and who has to do it. An alert names the application, not the pod, because every release makes new pods. Tetragon on
+  Kubernetes belongs to the cluster: the dashboard finds it and leaves it alone.
 - **Host decoys** go only in `/var/backups`, `/opt/backup`, `/srv/backup` or `/root`, and never replace a file. Haldir makes them as its own user; only their text goes on to `root`, so that user cannot make `root` follow a link.
 - **Text typed by the person** (header, body) reaches only `haldir check`, limited in length, without control characters, as
   one quoted argument of a script on standard input. Paths follow the same rule and must be absolute.
@@ -80,8 +83,19 @@ Haldir is now at 0.3.8. The dashboard supports every 0.3 release from 0.3.6 on, 
 - **One Haldir under two names** is recognized by the start of its server, its name, its process and when that began. The page says so and takes
   nothing away: which name stays is for the user to choose.
 - **Dark is the default.** The button at the top goes on to light and then to the colours of the system.
-- **Tetragon is not installed from here.** It is a program of others with full power over the kernel, and how to install it
-  depends on the system. The dashboard finds it, checks its version and handles the policy.
+- **Tetragon can be installed from here** since 0.3.0. It was left out before, because it is a program of others with full power
+  over the kernel. Its authors publish one archive for every Linux with systemd, so version and checksum are written in the
+  dashboard, and another archive is refused. The files are those of its own installer, with one more setting: without it,
+  Tetragon listens on port 6789 for everybody. A mark says that it came from here. It goes in first and out last, and
+  gets the size and time of the programs only at the end. So an installation cut halfway is recognized and can be repeated, and
+  a Tetragon that somebody updated by hand is no longer one from here. Only one from here is ever removed. Settings that
+  somebody changed stay.
+- **What Tetragon leaves in the kernel.** When it dies, what it loaded goes on working, and goes on ending programs. Taking the
+  policy or Tetragon away therefore also empties its directory below `/sys/fs/bpf`, and "gone" is said only when that is gone. Only a
+  process of root counts as a Tetragon that still uses it: anybody can call a program so.
+- **An order that is ended on the node.** Every script says why it fails. One that somebody stops puts back what it changed and
+  says so. One that was killed says nothing, and then the dashboard looks at the node before it says how it ended. When a policy
+  is taken away its file goes last, so an order that was cut short can be given again.
 - **One order at a time on a node.** The lock next to `haldir.toml` is a link to the number of the process that holds it, as in
   0.1.0. One left by a crash or from before the last start of the server is taken over. An order that arrives after the node
   has said that it knows nothing of it does nothing.

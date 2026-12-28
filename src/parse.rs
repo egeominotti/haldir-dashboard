@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::kernel::{place, trip};
+use crate::kernel::{place, trip, workload};
 use crate::model::{Ban, Layer, ThreatEvent, Verdict};
 
 const MAX_TEXT: usize = 512;
@@ -109,7 +109,7 @@ pub fn audit_line(node: &str, line: &str) -> Option<ThreatEvent> {
 
 /// What `haldir report --format json` tells of single events.
 pub fn report(node: &str, text: &str) -> Vec<ThreatEvent> {
-    told(node, text).events
+    told(node, text, &[]).events
 }
 
 /// A report has the newest rows, up to a number that who asks for it chooses.
@@ -122,7 +122,8 @@ pub struct Report {
     pub start: Option<u64>,
 }
 
-pub fn told(node: &str, text: &str) -> Report {
+/// `kills`: the policies that end programs, by the file of the node.
+pub fn told(node: &str, text: &str, kills: &[String]) -> Report {
     #[derive(Deserialize)]
     struct Whole {
         timelines: Vec<Timeline>,
@@ -147,13 +148,17 @@ pub fn told(node: &str, text: &str) -> Report {
     let Ok(whole) = serde_json::from_str::<Whole>(text) else { return Report::default() };
     let mut report = Report::default();
     for Timeline { actor, actor_class, steps } in whole.timelines {
-        let ip = actor.parse::<IpAddr>().ok().map(|ip| Arc::<str>::from(ip.to_canonical().to_string()));
-        let actor =
-            ip.clone().unwrap_or_else(|| Arc::from(place(&actor).unwrap_or_else(|| clean(&actor, 128))));
+        // `sess:192.0.2.1:85142c` is a visitor told apart from others behind the same address.
+        let session = actor.strip_prefix("sess:").and_then(|rest| rest.rsplit_once(':'));
+        let address = session.map_or(actor.as_str(), |(address, _)| address);
+        let ip = address.parse::<IpAddr>().ok().map(|ip| Arc::<str>::from(ip.to_canonical().to_string()));
+        let server = place(&actor);
+        let actor = ip.clone().unwrap_or_else(|| Arc::from(server.unwrap_or_else(|| clean(&actor, 128))));
         let class: Arc<str> = Arc::from(clean(actor_class.as_deref().unwrap_or("unknown"), 32));
         for told in steps {
             report.rows += 1;
             report.start = Some(report.start.map_or(told.timestamp_ms, |start| start.min(told.timestamp_ms)));
+            let hit = told.decision == "deny_blocked" || told.reason.starts_with("shadow_kernel_canary");
             let line = AuditLine {
                 decision: Some(told.decision),
                 canary_kind: told.canary_kind,
@@ -169,9 +174,10 @@ pub fn told(node: &str, text: &str) -> Report {
                 _ => Verdict::Trapped,
             };
             let trip = (layer == Layer::Kernel).then(|| trip(line.reason.as_deref().unwrap_or_default()));
-            let verdict = match trip.as_ref().and_then(|t| t.ended) {
-                Some(true) => Verdict::Dropped,
-                Some(false) => Verdict::Seen,
+            let verdict = match &trip {
+                Some(trip) if trip.stopped(hit, kills) => Verdict::Dropped,
+                // "Blocked" is only what Haldir ordered: no part of it cuts off a container or a server.
+                Some(_) => Verdict::Seen,
                 None => verdict,
             };
             let (what, rule, times) = trip.map_or((None, None, 1), |t| (t.what, t.rule, t.times));
@@ -227,8 +233,20 @@ fn security_audit<'a>(l: &'a AuditLine<'_>) -> Option<(Verdict, Layer, &'a str)>
     let (prefix, rest) = reason.split_once(':').unwrap_or((reason, ""));
     let named = if rest.is_empty() { prefix } else { rest };
     let has = |needle: &str| reason.contains(needle);
+    // After these an attacker chooses the words, such as the name of a key in the fake Redis.
+    let outside = matches!(
+        prefix,
+        "decoy_service"
+            | "internal_api"
+            | "edge_sentinel"
+            | "response_dlp"
+            | "zero_rule_waf"
+            | "waf_detection"
+            | "waf_alert"
+            | "exploit_trap"
+    );
     // Same precedence as Haldir's own correlator.
-    let (layer, kind) = if has("tetragon") || has("kernel") || has("kprobe") {
+    let (layer, kind) = if !outside && (has("tetragon") || has("kernel") || has("kprobe")) {
         (Layer::Kernel, trip(reason).kind)
     } else if prefix.starts_with("peer_") || decision.starts_with("peer_") {
         (Layer::Peer, prefix)
@@ -419,12 +437,18 @@ pub fn bans(node: &str, text: &str) -> Result<Vec<Ban>, serde_json::Error> {
             Some((ip, rest)) if e.kind == "session" => (ip, Some(clean(rest.trim_end_matches(')'), 32))),
             _ => (&*e.target, None),
         };
+        let inside = e.kind == "workload";
         Ban {
             node: Arc::clone(&node),
             kind: clean(&e.kind, 32),
-            target: place(target).filter(|_| e.kind == "workload").unwrap_or_else(|| clean(target, 256)),
+            target: if inside { workload(target) } else { clean(target, 256) },
             session,
-            verdict: if e.verdict == "tarpit" { Verdict::Trapped } else { Verdict::Dropped },
+            verdict: match e.verdict.as_str() {
+                // An order that Haldir passes to its webhook. Whether anybody follows it, it does not know.
+                _ if inside => Verdict::Seen,
+                "tarpit" => Verdict::Trapped,
+                _ => Verdict::Dropped,
+            },
             expires: (e.expires_at_ms > 0).then_some(e.expires_at_ms),
         }
     };

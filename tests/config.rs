@@ -182,7 +182,7 @@ fn alerts_are_set_without_showing_the_address() {
     let kept = set(None, true).unwrap().alerts;
     assert!(kept.webhook.is_some() && kept.desktop);
     let wrong = set(Some("http://example.org/hidden"), true).unwrap_err();
-    assert!(wrong.contains("https://") && !wrong.contains("hidden"), "{wrong}");
+    assert_eq!(wrong, "The `webhook` address must start with https://.", "the file has no mistake");
     assert!(fs::read_to_string(&path).unwrap().contains(secret), "a refused address changes nothing");
     let versions =
         |on| config::set_alerts(&path, &AlertChanges { versions: on, ..Default::default() }).unwrap().alerts;

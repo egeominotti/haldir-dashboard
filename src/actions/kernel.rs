@@ -10,6 +10,7 @@ use crate::model::{Layer, NodeView, now_ms};
 use crate::parse;
 use crate::source::kernel::{REPORTS, STOPS, Tetragon, Watch, programs, runs_anything};
 use crate::source::remote::Remote;
+use crate::source::tetragon::{Room, VERSION};
 use crate::source::{ReadCommand, Source};
 use crate::watch::alert::spell;
 
@@ -25,10 +26,16 @@ const LOG: &str = "tetragon.json_log_path";
 pub struct Kernel {
     mode: Option<Watch>,
     file: bool,
+    /// Tetragon does not run, and what it loaded still works in the kernel.
+    stuck: bool,
     /// Why no policy can be loaded.
     problem: Option<String>,
     /// The policy works, and nobody hears it.
     deaf: Option<String>,
+    /// Tetragon is not there, and can be installed.
+    install: bool,
+    /// It came from here, and can be taken away.
+    remove: bool,
 }
 
 pub async fn look(source: &Source) -> Result<Kernel, String> {
@@ -39,15 +46,69 @@ pub async fn look(source: &Source) -> Result<Kernel, String> {
     let values = source.read_config().await.ok().and_then(|text| form::values(&text).ok());
     let reads = values.as_ref().and_then(|v| text(v, LOG));
     let now = node.tetragon(reads).await.map_err(|why| sentence(why.text()))?;
+    if now.missing {
+        let room = node.room_for_tetragon(false).await.map_err(|why| sentence(why.text()))?;
+        return Ok(missing(&now, room));
+    }
+    let (stuck, remove) = (now.stuck, stays(&now).is_none());
     let Some(values) = values else {
-        return Ok(Kernel { mode: now.mode, file: now.file, problem: now.problem, deaf: None });
+        let (mode, file, problem) = (now.mode, now.file, now.problem);
+        return Ok(Kernel { mode, file, stuck, problem, remove, ..Kernel::default() });
     };
     let shut = shut(&values, &now);
     let deaf = now.mode.filter(|mode| shut || !wanted(&values, &now, *mode).is_empty()).map(|_| {
         "Haldir does not hear it, so you do not see what it does. Load it again to put that right.".to_owned()
     });
     let problem = now.problem.or(now.log.closed.filter(|_| shut));
-    Ok(Kernel { mode: now.mode, file: now.file, problem, deaf })
+    Ok(Kernel { mode: now.mode, file: now.file, stuck, problem, deaf, install: false, remove })
+}
+
+/// What the page says when Tetragon is not there, or only a part of it.
+fn missing(now: &Tetragon, room: Room) -> Kernel {
+    let why = if now.file {
+        "Tetragon, the program that watches it, is not here, but a policy from here is. Take that away first."
+    } else if now.half {
+        "The installation of Tetragon, the program that watches it, was interrupted. Install it again."
+    } else {
+        "Tetragon, the program that watches it, is not here."
+    };
+    let install = room.problem.is_none() && comes(now).is_none();
+    let problem = room.problem.or_else(|| Some(why.into()));
+    let remove = stays(now).is_none();
+    Kernel { file: now.file, stuck: now.stuck, problem, install, remove, ..Kernel::default() }
+}
+
+/// Why Tetragon cannot be installed over what is there.
+fn comes(now: &Tetragon) -> Option<String> {
+    if !now.missing {
+        return Some(now.problem.clone().unwrap_or_else(|| "Tetragon is already here.".into()));
+    }
+    now.file.then(|| "A policy from here is still there, and would work at once. Take it away first.".into())
+}
+
+/// Why the Tetragon that is there cannot be taken away.
+fn stays(now: &Tetragon) -> Option<&'static str> {
+    if now.changed {
+        Some(
+            "This Tetragon was updated or changed since the dashboard installed it, so it stays. The \
+             `uninstall.sh` in its own archive takes it away.",
+        )
+    } else if now.missing && !now.ours {
+        Some("Tetragon is not here.")
+    } else if !now.ours {
+        Some("The Tetragon here was not installed by this dashboard, so it stays.")
+    } else if now.file {
+        Some("The policy from here is still loaded. Take it away first.")
+    } else {
+        None
+    }
+}
+
+/// What policies of somebody else do as soon as Tetragon runs.
+fn at_once(now: &Tetragon) -> Option<String> {
+    let names = now.others.join(", ");
+    (!names.is_empty())
+        .then(|| format!("Policies that are already there work at once, and can stop programs: {names}."))
 }
 
 fn text<'a>(values: &'a Values, name: &str) -> Option<&'a str> {
@@ -84,6 +145,62 @@ fn wanted(values: &Values, now: &Tetragon, watch: Watch) -> Values {
 }
 
 impl Step {
+    pub(super) async fn tetragon(&mut self, install: bool) -> Result<(), Problem> {
+        let source = std::sync::Arc::clone(&self.source);
+        let Some(node) = source.remote() else {
+            return Err("This is a demo. Nothing can be installed on it.".into());
+        };
+        let now = node.tetragon(None).await.map_err(|why| sentence(why.text()))?;
+        if !install {
+            if let Some(why) = stays(&now) {
+                return Err(why.into());
+            }
+            self.says(if now.others.is_empty() {
+                "Tetragon stops, and its program is deleted. So are its settings, unless somebody changed them."
+            } else {
+                "Tetragon stops, and its program is deleted. Its settings stay, because policies of somebody else are among them."
+            });
+            self.says(
+                "What it has written stays in /var/log/tetragon. The settings of Haldir stay as they are.",
+            );
+            let ends: Vec<_> = now.others.into_iter().chain(now.by_hand).collect();
+            if !ends.is_empty() {
+                self.warns(format!("Policies that are not from here stop working too: {}.", ends.join(", ")));
+            }
+            return Ok(());
+        }
+        if let Some(why) = comes(&now) {
+            return Err(why);
+        }
+        let room = node.room_for_tetragon(true).await.map_err(|why| sentence(why.text()))?;
+        if let Some(problem) = room.problem {
+            return Err(problem);
+        }
+        self.says(format!("The node downloads Tetragon {VERSION} from github.com, 90 MB, and checks that it is exactly the archive this dashboard knows."));
+        self.says("It goes in /usr/local, 310 MB, with its settings in /etc/tetragon. It starts now, and with the server.");
+        self.says("It uses 100 to 200 MB of memory and opens no port.");
+        if let Some(what) = at_once(&now) {
+            self.warns(what);
+        } else {
+            self.says("It stops nothing: that takes a policy, which you choose afterwards.");
+        }
+        self.says("It writes every program that starts on the server, with its command line, in /var/log/tetragon, and deletes old parts.");
+        self.says(if room.log {
+            "There is a log from before. Who can read that one can read the new lines too."
+        } else {
+            "Only root can read that, until you load a policy: then Haldir can too."
+        });
+        self.says("If it does not start, everything is taken away again.");
+        self.warns(
+            "Tetragon is a program of the Cilium project, not of Haldir, and has full power over the server.",
+        );
+        self.warns("It does not update itself. For a newer one, take it away and install it again with a newer dashboard.");
+        if let Some(memory) = room.tight {
+            self.warns(format!("Only {memory} MB of memory are free on this server."));
+        }
+        Ok(())
+    }
+
     pub(super) async fn kernel(&mut self, watch: Watch, view: &NodeView) -> Result<(), Problem> {
         let source = std::sync::Arc::clone(&self.source);
         let Some(node) = source.remote() else {
@@ -93,10 +210,23 @@ impl Step {
         let values = settings.as_ref().map(|s| form::values(&s.text)).transpose()?.unwrap_or_default();
         let now = node.tetragon(text(&values, LOG)).await.map_err(|why| sentence(why.text()))?;
         let Some(settings) = settings else {
-            if !now.file {
+            if !now.file && !now.stuck {
                 return Err("No policy was loaded from here.".into());
             }
-            self.says("Tetragon forgets the policy, and its file is deleted.");
+            if now.stuck {
+                self.says("Tetragon does not run, but what it loaded still works in the kernel. That is taken away.");
+                if now.file {
+                    self.says("The file of the policy is deleted.");
+                }
+                if !now.others.is_empty() {
+                    self.warns(format!(
+                        "The same goes for policies that are not from here, until Tetragon runs again: {}.",
+                        now.others.join(", ")
+                    ));
+                }
+            } else {
+                self.says("Tetragon forgets the policy, and its file is deleted.");
+            }
             self.says("The settings of Haldir stay as they are, and it may still read the log of Tetragon.");
             self.kernel = Some(now.load(watch, String::new(), false));
             return Ok(());
@@ -130,7 +260,7 @@ impl Step {
             _ => self.says("When one of them starts a shell, reads passwords or tries to become root, you see it here. Nothing is stopped."),
         }
         if watch == Watch::Stop && policy.contains("npm, yarn, pnpm and pm2 start a") {
-            self.warns("Node.js starts through npm, yarn, pnpm or pm2 here, or does not run now. The kernel does not end the shells it starts, because a normal start needs them.");
+            self.warns("Node.js starts through npm, yarn, pnpm or pm2 here, or does not run now. The kernel does not end the shells it starts, because a normal start needs them, and you do not see them here. To change that, start the service as `node server.js` and load the policy again.");
         }
         if now.mode == Some(watch) {
             self.says("One is loaded already. This one takes its place.");
@@ -257,6 +387,37 @@ mod tests {
         let other = of("[tetragon]\nenabled = true\njson_log_path = \"/c\"\nsigkill_policies = [\"mine\"]\n");
         assert_eq!(other.get("tetragon.json_log_path"), Some(&json!("/a/t.log")));
         assert_eq!(other.get("tetragon.sigkill_policies"), Some(&json!(["mine", STOPS])));
+    }
+
+    #[test]
+    fn only_what_came_from_here_is_offered() {
+        let with = |change: &dyn Fn(&mut Tetragon)| {
+            let mut now = Tetragon::default();
+            change(&mut now);
+            now
+        };
+        let gone = || with(&|now| now.missing = true);
+        let page = missing(&gone(), Room::default());
+        assert!(page.install && !page.remove && page.problem.unwrap().contains("not here"));
+        let page =
+            missing(&with(&|now| (now.missing, now.ours, now.half) = (true, true, true)), Room::default());
+        assert!(page.install && page.remove && page.problem.unwrap().contains("interrupted"));
+        let page = missing(&with(&|now| (now.missing, now.file) = (true, true)), Room::default());
+        assert!(!page.install && page.file, "it would work at once");
+        let page = missing(&with(&|now| (now.missing, now.stuck) = (true, true)), Room::default());
+        assert!(page.stuck, "it can be taken out of the kernel");
+        let full = Room { problem: Some("full".into()), ..Room::default() };
+        let page = missing(&gone(), full);
+        assert!(!page.install && page.problem.unwrap() == "full");
+
+        assert!(comes(&Tetragon::default()).unwrap().contains("already here"));
+        let why = |now: &Tetragon| stays(now).unwrap_or_default();
+        assert!(why(&Tetragon::default()).contains("not installed by this dashboard"));
+        assert!(why(&with(&|now| now.changed = true)).contains("uninstall.sh"));
+        assert!(why(&with(&|now| (now.ours, now.file) = (true, true))).contains("still loaded"));
+        assert_eq!(why(&with(&|now| now.ours = true)), "");
+        let theirs = with(&|now| now.others = vec!["a.yaml".into(), "b.yaml".into()]);
+        assert!(at_once(&theirs).unwrap().contains("a.yaml, b.yaml") && at_once(&gone()).is_none());
     }
 
     #[test]

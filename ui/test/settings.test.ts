@@ -3,6 +3,7 @@ import catalogue from '../../src/actions/catalogue.json';
 import { covers } from '../src/lib/series';
 import { clashes, defaultOf, parse, SECTIONS, sectionOf, show } from '../src/lib/settings';
 import type { NodeView, Setting } from '../src/lib/types';
+import { tried } from '../src/lib/words';
 
 const all = catalogue as Setting[];
 const one = (name: string) => all.find((s) => s.name === name)!;
@@ -32,6 +33,22 @@ test('settings that do not go together are named', () => {
   expect(clashes(all, {}).size).toBe(0);
   const wrong = clashes(all, { 'decoy_services.enabled': true, 'enforce.alert_webhook_url': 'x', 'storage.max_event_rows': 10 });
   expect([...wrong.keys()].sort()).toEqual(['decoy_services.enabled', 'enforce.alert_format', 'storage.max_event_rows']);
+});
+
+test('a firewall setting that does nothing says so', () => {
+  expect(clashes(all, { 'waf.rate_limit_rpm': 60 }).get('waf.rate_limit_rpm')).toContain('waf.enabled is off');
+  expect(clashes(all, { 'waf.rate_limit_rpm': 60, 'waf.enabled': true }).size).toBe(0);
+  expect(clashes(all, { 'waf.response_dlp_enabled': true }).size).toBe(0);
+});
+
+test('a tried request is told as Haldir would treat it', () => {
+  const answer = (decision: string, matched: string | null, more = {}) => tried({ decision, matched, allowlisted: false, shadow_mode: false, normalized_path: '/', client_ip: '', detail: '', ...more });
+  expect(answer('tarpit', null)).toBe('allowed');
+  expect(answer('tarpit', 'syntactic_sqli')).toBe('trapped');
+  expect(answer('deny', 'syntactic_sqli')).toBe('dropped');
+  expect(answer('allow', 'syntactic_sqli')).toBe('seen');
+  expect(answer('tarpit', 'syntactic_sqli', { shadow_mode: true })).toBe('seen');
+  expect(answer('tarpit', 'syntactic_sqli', { allowlisted: true })).toBe('allowed');
 });
 
 test('a node says how much of the hour it knows', () => {

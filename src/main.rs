@@ -45,7 +45,7 @@ Usage: haldir-dashboard watch [--check | --test | --install | --uninstall]
     [alerts]
     webhook = \"https://...\"    Slack, Discord, or any address that accepts JSON
     desktop = true               notifications on this computer
-    attacks = false              only about the nodes, not about attackers
+    attacks = false              only about the nodes, not about attackers or intruders
     versions = true              also when a new version of Haldir is out
 
   --check        Connect to every node once, and say which cannot be watched

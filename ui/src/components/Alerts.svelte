@@ -62,11 +62,11 @@
       <dt>This computer</dt>
       <dd><label><input type="checkbox" checked={now.desktop} disabled={busy !== null} onchange={(e) => tick(e.currentTarget, 'desktop')} />Show notifications here</label></dd>
       <dt>Attackers</dt>
-      <dd><label><input type="checkbox" checked={now.attacks} disabled={busy !== null || now.outdated} onchange={(e) => tick(e.currentTarget, 'attacks')} />Also when somebody uses a decoy key, or attacks grow far above the usual</label></dd>
+      <dd><label><input type="checkbox" checked={now.attacks} disabled={busy !== null || now.outdated} onchange={(e) => tick(e.currentTarget, 'attacks')} />Also when somebody uses a decoy key, is inside a server, or attacks grow far above the usual</label></dd>
       <dt>New versions</dt>
       <dd><label><input type="checkbox" checked={now.versions} disabled={busy !== null || now.outdated} onchange={(e) => tick(e.currentTarget, 'versions')} />Also when a new Haldir is out. One of your nodes asks GitHub once a day</label></dd>
       <dt>In the background</dt>
-      <dd>{now.outdated ? 'An older version is watching' : now.running ? 'Watching now' : 'Not watching'}{now.installed ? ', and at every login.' : '.'}
+      <dd>{now.outdated ? 'An older version is watching' : now.running ? 'Watching now' : 'Not watching now'}{now.installed ? (now.running ? ', and at every login.' : ', but it starts at every login.') : '.'}
         {#if now.failed}<p class="bad">{now.failed.lost ? 'A message was refused' : 'Messages do not arrive'} since {stamp(now.failed.at, fleet.now)}: {now.failed.why}.{now.waiting ? ` ${plural(now.waiting, 'message')} waiting.` : ''}</p>{/if}</dd>
     </dl>
     <div class="acts">

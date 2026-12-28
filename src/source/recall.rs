@@ -2,11 +2,13 @@
 //! kernel and a ban by hand are only in its database, and so is how a fake service ended a visit.
 //! `haldir report` reads that database.
 
+use std::sync::PoisonError;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until};
 
+use super::taken::Taken;
 use super::watch::{Forever, Signs, Watcher, millis};
 use super::{ROWS, ReadCommand};
 use crate::model::now_ms;
@@ -105,7 +107,10 @@ impl Watcher {
         let text = self.remote.query(command).await.ok()?;
         // By the clock of the node, which wrote these times.
         let before = by_its_clock(now_ms(), self.ahead()).saturating_sub(millis(SETTLE));
-        let mut told = parse::told(id, &text);
+        let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        let kills = taken.as_ref().map(Taken::kills).unwrap_or_default();
+        drop(taken);
+        let mut told = parse::told(id, &text, &kills);
         told.events.retain(|e| e.ts < before);
         self.fleet.recall(id, std::mem::take(&mut told.events));
         Some(told)

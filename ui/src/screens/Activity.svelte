@@ -11,7 +11,7 @@
 
 <div class="page">
   <h1>Activity</h1>
-  <p>Everything changed from this dashboard, and what the node showed afterwards. {fleet.demo ? 'In the demo it is forgotten when you close it.' : 'Kept in ~/.haldir/dashboard-actions.jsonl.'}</p>
+  <p>Everything done to your nodes from this dashboard, and what the node showed afterwards. {fleet.demo ? 'In the demo it is forgotten when you close it.' : 'Kept in ~/.haldir/dashboard-actions.jsonl.'}</p>
   {#if data.error}<p class="bad">{data.error}</p>
   {:else if data.value?.length}
     <div class="scroll"><table>
@@ -25,6 +25,6 @@
 
 <style>
   td { vertical-align: top; }
-  .ink { color: var(--ink); }
-  .text { white-space: normal; min-width: 260px; overflow-wrap: anywhere; }
+  .ink { color: var(--ink); white-space: normal; min-width: 150px; }
+  .text { white-space: normal; min-width: 200px; overflow-wrap: anywhere; }
 </style>

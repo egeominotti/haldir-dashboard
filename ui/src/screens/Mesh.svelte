@@ -21,7 +21,7 @@
 
 <div class="page">
   <h1>Mesh</h1>
-  <p>Nodes in a mesh share their bans: an attacker stopped on one is stopped on all of them.</p>
+  <p>Nodes in a mesh share their bans: an attacker stopped on one is stopped on all that enforce.</p>
   {#if data.error}<p class="bad">{data.error}</p>
   {:else if !data.value}<p class="note">Asking every node</p>
   {:else}
