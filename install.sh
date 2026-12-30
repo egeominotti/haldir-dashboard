@@ -75,12 +75,26 @@ verify() { # $1 archive
     [ "${got%% *}" = "$want" ] || fail "wrong checksum for $1. Nothing was installed. Try again later"
 }
 
+# Prints the file that starts the alerts at login, if they run the program in this directory.
+service() {
+    real=$(cd "$bin" 2>/dev/null && pwd -P) || real=$bin
+    for file in "$HOME/Library/LaunchAgents/io.github.egeominotti.haldir-dashboard.watch.plist" \
+        "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/haldir-dashboard-watch.service"; do
+        ! grep -qsF -e "/.haldir/bin/$name" -e "$real/$name" "$file" || echo "$file"
+    done
+}
+
 uninstall() {
+    alerts=$(service)
     if [ -f "$bin/$name" ]; then
+        # Only the program can stop them, so it goes last.
+        [ -z "$alerts" ] || "$bin/$name" watch --uninstall </dev/null ||
+            fail "the alerts in the background could not be stopped, so the program stays too"
         rm -f "$bin/$name"
         echo "Removed $bin/$name"
     else
         echo "$name is not installed in $bin"
+        [ -z "$alerts" ] || echo "Its alerts still start at login. Install it again, then uninstall it: $alerts"
     fi
     for left in dashboard.toml dashboard-actions.jsonl mesh; do
         [ ! -e "$home/$left" ] || echo "Your own files stay: $home/$left"
@@ -96,6 +110,11 @@ install() { # $1 version, empty for the latest
     for tool in curl tar; do
         command -v "$tool" >/dev/null || fail "$tool is needed"
     done
+    # On a Mac, sudo keeps the home: ~/.haldir would belong to root, and its owner could not write in it.
+    if [ -n "${SUDO_USER:-}" ] && [ "$(id -u)" = 0 ]; then
+        # shellcheck disable=SC2012 # stat has other options on every system.
+        [ "$(ls -ldn "$HOME" | awk '{ print $3 }')" = 0 ] || fail "run it again without sudo. Nothing was installed"
+    fi
     [ ! -d "$bin/$name" ] || fail "$bin/$name is a directory. Move it away first"
 
     # Next to the final place, so the last step is a rename.
