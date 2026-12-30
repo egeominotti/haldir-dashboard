@@ -22,6 +22,9 @@ const HOUR_MS: u64 = 60 * MINUTE_MS;
 const WEEK_MS: u64 = 7 * 24 * HOUR_MS;
 /// Signs of intruders are told together when they come close to each other.
 const SIGNS_EVERY_MS: u64 = 10 * MINUTE_MS;
+/// Every node is asked for its clock within this time. When the one here was put right, its events seem to
+/// be from another moment until then.
+const ASKED_AGAIN_MS: u64 = 2 * MINUTE_MS;
 /// Signs remembered. More of them are an attack that was told already.
 const SIGNS: usize = 2_000;
 /// Restarts in an hour that are not a coincidence.
@@ -133,8 +136,14 @@ struct Offline {
 pub struct Decider {
     #[serde(skip)]
     pub limits: Limits,
+    /// Nobody wants to hear about intruders.
+    #[serde(skip)]
+    pub quiet: bool,
     #[serde(skip)]
     last: Option<u64>,
+    /// Since when the clock says a time before the first look at some node, which it then took too late.
+    #[serde(skip)]
+    put_right: Option<u64>,
     nodes: BTreeMap<String, Track>,
     offline: Option<Offline>,
     /// Signs of intruders up to here are forgotten and not news.
@@ -157,11 +166,19 @@ impl Decider {
             self.after_a_gap(now);
         }
         self.last = Some(now);
+        if let Some(at) = self.put_right.filter(|at| now - at >= ASKED_AGAIN_MS) {
+            self.put_right = None;
+            self.nodes.values_mut().for_each(|track| track.began = track.began.map(|began| began.min(at)));
+        }
         self.nodes.retain(|name, _| seen.iter().any(|s| s.node == *name));
         for s in seen {
             let track = self.nodes.entry(s.node.clone()).or_default();
             track.observe(now, s);
-            track.remember(now, s, self.forgotten, &mut self.known);
+            if self.quiet {
+                track.forget_signs();
+            } else if self.put_right.is_none() {
+                track.remember(now, s, self.forgotten, &mut self.known);
+            }
         }
         self.forget(now);
         let mut out = Vec::new();
@@ -224,11 +241,16 @@ impl Decider {
     /// The computer slept or the program was stopped: problems have to last again from here.
     fn after_a_gap(&mut self, now: u64) {
         self.version_since = None;
+        let is_ahead = self.nodes.values().any(|track| track.began.is_some_and(|began| began > now));
+        self.put_right = is_ahead.then_some(now);
+        // What began before the clock was set back goes back with it.
+        let back = self.last.map_or(0, |last| last.saturating_sub(now));
         let faults = self.nodes.values_mut().flat_map(|track| track.faults.values_mut());
         for fault in faults.chain(self.faults.values_mut()).filter(|fault| !fault.told) {
             (fault.since, fault.last) = (now, now);
         }
         for track in self.nodes.values_mut() {
+            track.bad_since = track.bad_since.map(|since| since.saturating_sub(back));
             track.live_since = track.live_since.map(|_| now);
             track.problem_since = now;
             if track.told.is_some() {
@@ -238,6 +260,7 @@ impl Decider {
             }
         }
         if let Some(offline) = &mut self.offline {
+            offline.since = offline.since.saturating_sub(back);
             offline.over_since = offline.over_since.map(|_| now);
         }
     }
@@ -315,7 +338,7 @@ impl Decider {
 /// True once, when something has been wrong for long enough.
 fn news(faults: &mut Faults, what: &str, now: u64, wrong: bool, grace: u64) -> bool {
     if !wrong {
-        if faults.get(what).is_some_and(|f| !f.told || now.saturating_sub(f.last) > HOUR_MS) {
+        if faults.get(what).is_some_and(|f| !f.told || now.abs_diff(f.last) > HOUR_MS) {
             faults.remove(what);
         }
         return false;
@@ -397,6 +420,12 @@ impl Track {
                 self.inside.push(sign.what.clone());
             }
         }
+    }
+
+    fn forget_signs(&mut self) {
+        self.signs.clear();
+        self.inside.clear();
+        self.began = None;
     }
 
     fn intruders(&mut self, now: u64, seen: &Seen, out: &mut Vec<Alert>) {
