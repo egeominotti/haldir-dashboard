@@ -284,3 +284,59 @@ fn a_service_that_refuses_to_reload_has_not_failed() {
     assert_eq!(node.text(), "v = 1\n");
     fs::remove_dir_all(&node.dir).unwrap();
 }
+
+/// From 0.3.15 the service asks Haldir how the reload went, and fails when Haldir refused the file or
+/// did not answer in time. The log knows more than that.
+#[test]
+fn a_reload_that_fails_is_judged_by_the_log() {
+    let node = Node::new("answer");
+    let log = node.dir.join("log");
+    let program = |name: &str, text: &str| {
+        fs::write(node.dir.join(name), format!("#!/bin/sh\n{text}\n")).unwrap();
+    };
+    program(
+        "journalctl",
+        &format!(
+            "a=$*\ncase $a in *show-cursor*) echo \"-- cursor: $(wc -l < '{0}' | tr -d ' ')\";;\n\
+             *after-cursor=*) n=${{a#*after-cursor=}}; tail -n +$((${{n%% *}} + 1)) '{0}';; esac",
+            log.display()
+        ),
+    );
+    let reload = |new: &str, log_line: &str| {
+        fs::write(&log, "INFO hot-reloaded haldir configuration\n").unwrap();
+        fs::write(node.dir.join("reloads"), "").unwrap();
+        program(
+            "systemctl",
+            &format!(
+                "[ \"$1\" = reload ] || exit 0\n\
+                 cat \"$CONF\" >> '{dir}/reloads'\n\
+                 if grep -q 'v = 1' \"$CONF\"; then echo 'hot-reloaded haldir configuration' >> '{dir}/log'; exit 0; fi\n\
+                 {log_line}\n\
+                 echo 'Job for haldir.service failed because the control process exited with error code.' >&2\n\
+                 echo 'See \"systemctl status haldir.service\" and \"journalctl -xeu haldir.service\" for details.' >&2\n\
+                 exit 1",
+                dir = node.dir.display()
+            ),
+        );
+        let id = random_hex().unwrap();
+        let work = Work::Configure { old: "v = 1\n", new, how: Apply::Reload };
+        assert_eq!(node.sh(&launch(&node.ready, &work, &id)).0, Some(0));
+        let state = node.end(&id);
+        let said = node.sh(&ask(&node.ready, &id)).1;
+        (state, node.text(), said, fs::read_to_string(node.dir.join("reloads")).unwrap())
+    };
+    let rejected = r#"echo '{"message":"SIGHUP reload rejected; continuing","error":"no such certificate"}' >> "$(dirname "$CONF")/log""#;
+    let (state, text, said, _) = reload("v = 2\n", rejected);
+    assert!(state == "back" && text == "v = 1\n" && said.contains("no such certificate"), "{state} {said}");
+
+    // Nobody knows whether Haldir has the new one, so it must read the one from before again.
+    let (state, text, said, reloads) = reload("v = 2\n", ":");
+    assert_eq!((text.as_str(), reloads.as_str()), ("v = 1\n", "v = 2\nv = 1\n"));
+    assert!(state == "back" && said.contains("Job for haldir.service failed"), "{state} {said}");
+
+    // It took the file, only too slowly for the service.
+    let taken = "echo 'hot-reloaded haldir configuration' >> \"$(dirname \"$CONF\")/log\"";
+    let (state, text, ..) = reload("v = 2\n", taken);
+    assert_eq!((state.as_str(), text.as_str()), ("done", "v = 2\n"));
+    fs::remove_dir_all(&node.dir).unwrap();
+}

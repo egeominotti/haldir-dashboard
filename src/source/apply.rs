@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tokio::time::{Instant, sleep};
 
-use super::act::{Ended, Health, LIMIT, complaint};
+use super::act::{Ended, Health, LIMIT, Ran, complaint};
 use super::job::{End, Work, wake};
 use super::remote::Remote;
 use super::shell::quote;
@@ -131,7 +131,12 @@ impl Remote {
         let before = self.counters_before().await?;
         let ran = self.look(&format!("{}wake", wake(&ready))).await?;
         if !ran.ok() {
-            return Err(ran.reason().into());
+            // The service can also fail because Haldir refused the file, or took it late. Haldir knows.
+            let why = of_systemd(&ran);
+            let now = self.counters().await.ok_or_else(|| Trouble::Lost(why.clone()))?;
+            if now.reloads <= before.reloads && now.reloads_refused <= before.reloads_refused {
+                return Err(why.into());
+            }
         }
         let taken = self.confirmed(&before).await;
         self.changed.notify_one();
@@ -175,17 +180,31 @@ impl Remote {
         }
     }
 
+    /// Asked again right before Haldir stops: the plan can be minutes old, and somebody may have saved
+    /// a mistake since.
+    pub(super) async fn would_start(&self) -> Result<(), Trouble> {
+        let checked = match self.read_config().await {
+            Ok(text) => self.check_config(&text).await,
+            Err(why) => Err(why),
+        };
+        checked.map_err(|why| match why {
+            Trouble::Refused(why) => format!(
+                "Haldir would not start again with its present configuration: {why}. Nothing was done"
+            )
+            .into(),
+            Trouble::Lost(_) => "the connection was lost before it began. Nothing was done".into(),
+        })
+    }
+
     pub async fn restart(&self) -> Result<Ended, Trouble> {
+        self.would_start().await?;
         // Asked for only here: once the order is out, a node that is away must not read as a refusal.
         let unit = quote(self.at()?.unit.as_str());
         let before = self.service(&unit).await?;
         let order = format!("systemctl reset-failed {unit}; systemctl restart {unit}");
         let carried_out = match self.manage(&order, LIMIT * 2).await {
             Ok(ran) if !ran.ok() => {
-                // Its last line only says where to read more.
-                let why = ran.error.lines().find(|l| l.starts_with("Job for "));
-                let why = why.map_or_else(|| ran.reason(), |l| clean(l.trim_end_matches('.'), 300));
-                return Err(format!("Haldir did not start again: {why}").into());
+                return Err(format!("Haldir did not start again: {}", of_systemd(&ran)).into());
             }
             Ok(_) => true,
             // The order may have arrived: the node is asked once it is back.
@@ -306,6 +325,12 @@ impl Service {
             asked: value("Asked").and_then(|at| at.trim().parse().ok()),
         }
     }
+}
+
+/// Why systemd did not do it. Its last line only says where to read more.
+fn of_systemd(ran: &Ran) -> String {
+    let why = ran.error.lines().find(|l| l.starts_with("Job for "));
+    why.map_or_else(|| ran.reason(), |l| clean(l.trim_end_matches('.'), 300))
 }
 
 fn untouched(why: Trouble) -> Trouble {

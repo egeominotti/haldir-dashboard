@@ -82,6 +82,10 @@ impl Remote {
     /// Moves to the version in the plan. The node goes back by itself when it does not run.
     pub async fn change_version(&self, to: &str, up: bool) -> Result<Ended, Trouble> {
         let ready = self.ready()?;
+        // One that does not run has nothing to lose.
+        if self.health().await.is_ok_and(|h| h.online) {
+            self.would_start().await?;
+        }
         let work = if up { Work::Update(to) } else { Work::Rollback };
         let report = self.carry(&ready, &work).await?;
         self.changed.notify_one();

@@ -672,3 +672,57 @@ async fn a_node_leaves_the_mesh_also_when_its_certificate_is_damaged() {
     assert!(stays["problem"].as_str().unwrap().contains("annot read the number of"), "{stays}");
     dashboard.nodes.close().await;
 }
+
+/// The service of Haldir 0.3.15 and later asks Haldir how the reload went, and fails when it did not
+/// take the file. What systemd says about that only names the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_that_haldir_refuses_is_told_in_its_own_words() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let haldir = Haldir::start(&bin, dir.path());
+    let starts = dir.path().join("starts");
+    fs::write(&starts, "").unwrap();
+    let systemctl = format!(
+        "case \"$*\" in reload*)\n\
+           {bin} reload --config {config} --pid $(pgrep -f 'run --quiet --config {config}') >/dev/null 2>&1 && exit 0\n\
+           echo 'Job for haldir.service failed because the control process exited with error code.' >&2\n\
+           echo 'See \"systemctl status haldir.service\" and \"journalctl -xeu haldir.service\" for details.' >&2\n\
+           exit 1;; esac\n{}",
+        systemctl(&bin, &haldir, &starts, "true"),
+        bin = bin.display(),
+        config = haldir.config.display(),
+    );
+    let journalctl = format!("cat {}", haldir.config.with_extension("said").display());
+    let mut sshd = Sshd::start(dir.path());
+    sshd.programs(&[("systemctl", &systemctl), ("journalctl", &journalctl), ("sudo", SUDO)]);
+    let (dashboard, desk) = far_desk(dir.path(), &haldir).await;
+    desk.ends("aurora", json!({"do": "reload"}), Status::Done).await;
+    fs::rename(dir.path().join("data/haldir-node.key"), dir.path().join("data/away.key")).unwrap();
+    let said = desk.ends("aurora", json!({"do": "reload"}), Status::Failed).await;
+    assert!(said.contains("missing canary secret"), "{said}");
+    dashboard.nodes.close().await;
+}
+
+/// Somebody saved a mistake between the plan and the yes, or while other nodes had their turn. A Haldir
+/// that runs must not be stopped for a file it cannot start with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_broke_after_the_plan_does_not_stop_haldir() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let haldir = Haldir::start(&bin, dir.path());
+    let starts = dir.path().join("starts");
+    fs::write(&starts, "").unwrap();
+    let restart = format!("echo x >> {}", starts.display());
+    let mut sshd = Sshd::start(dir.path());
+    sshd.programs(&[("systemctl", &systemctl(&bin, &haldir, &starts, &restart)), ("sudo", SUDO)]);
+    let (dashboard, desk) = far_desk(dir.path(), &haldir).await;
+    let plan = desk.plan(&["aurora"], json!({"do": "restart"})).await;
+    assert!(plan["steps"][0]["problem"].is_null(), "{plan}");
+    let text = fs::read_to_string(&haldir.config).unwrap();
+    fs::write(&haldir.config, format!("nonsense = 1\n{text}")).unwrap();
+    let out = desk.engine.run(plan["id"].as_str().unwrap()).await.unwrap().remove(0);
+    assert_eq!(fs::read_to_string(&starts).unwrap(), "", "it was restarted: {}", out.text);
+    assert!(out.status == Status::Failed && out.text.contains("line 1: unknown field"), "{}", out.text);
+    assert!(out.text.ends_with("Nothing was done."), "{}", out.text);
+    dashboard.nodes.close().await;
+}
