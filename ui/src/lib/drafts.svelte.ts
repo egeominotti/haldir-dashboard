@@ -20,7 +20,7 @@ export class Draft {
   /** The text sent to the node last: finding it there is no news. */
   tried: string | null = null;
   #turn = 0;
-  #last: Promise<void> = Promise.resolve();
+  #last: Promise<unknown> = Promise.resolve();
 
   constructor(readonly node: string) {}
 
@@ -54,10 +54,12 @@ export class Draft {
     return this.read(this.file?.text);
   }
 
-  /** Changes settings, or only reads the text again when there are none. */
-  set(changes: Record<string, SettingValue> = {}): Promise<void> {
+  /** Changes settings, or only reads the text again when there are none. False when that failed. */
+  set(changes: Record<string, SettingValue> = {}): Promise<boolean> {
     // One after the other: each starts from the text that the one before it left.
-    return (this.#last = this.#last.then(() => this.#set(changes)));
+    const done = this.#last.then(() => this.#set(changes));
+    this.#last = done;
+    return done;
   }
   async #set(changes: Record<string, SettingValue>) {
     try {
@@ -69,8 +71,10 @@ export class Draft {
       } while (this.text !== text);
       this.error = null;
       this.#show(form);
+      return true;
     } catch (err) {
       this.error = explain(err);
+      return false;
     }
   }
   /** Reads the file again and repeats the changed settings on it. */

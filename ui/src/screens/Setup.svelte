@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import Alerts from '../components/Alerts.svelte';
   import NodeSettings from '../components/NodeSettings.svelte';
   import { ApiError, explain, get, post } from '../lib/api';
@@ -22,7 +23,11 @@
       problem = explain(err);
     }
   }
-  void read();
+  // Again when the dashboard is back, if it was away.
+  $effect(() => {
+    void fleet.epoch;
+    untrack(() => hosts || void read());
+  });
   const others = $derived([...new Set([...(hosts?.hosts ?? []), ...extra])].filter((h) => !hosts?.configured.includes(h)));
   const chosen = $derived(others.filter((h) => picked[h]));
   let filter = $state('');

@@ -22,8 +22,8 @@
 <div class="page">
   <h1>Mesh</h1>
   <p>Nodes in a mesh share their bans: an attacker stopped on one is stopped on all that enforce.</p>
-  {#if data.error}<p class="bad">{data.error}</p>
-  {:else if !data.value}<p class="note">Asking every node</p>
+  {#if data.error}<p class="bad">{data.error}</p>{/if}
+  {#if !data.value}{#if !data.error}<p class="note">Asking every node</p>{/if}
   {:else}
     <div class="scroll"><table>
       <thead><tr><th>Node</th><th>Peer</th><th>Link</th><th>Delay</th><th>Its certificate</th><th>Peer certificate</th></tr></thead>

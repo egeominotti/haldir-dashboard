@@ -20,7 +20,9 @@
   });
   function block(e: SubmitEvent) {
     e.preventDefault();
-    doing.ask({ do: 'ban', target: target.trim(), secs: Number(secs) }, fleet.live.map((n) => n.id), () => (target = ''));
+    const asked = target;
+    // Another one may have been typed in the meantime.
+    doing.ask({ do: 'ban', target: asked.trim(), secs: Number(secs) }, fleet.live.map((n) => n.id), () => (target = target === asked ? '' : target));
   }
   /** Everywhere it is blocked, and on the peers of those nodes. */
   function lift(what: string) {

@@ -61,3 +61,9 @@ test('typing goes on after a change was applied', async () => {
   await draft.refresh();
   expect([draft.text, draft.changed, draft.outdated, draft.file?.base]).toEqual(['mine and more\n', true, false, '2']);
 });
+
+test('a setting that could not be changed says so', async () => {
+  expect(await draft.set({ mode: 'inline' })).toBe(true);
+  vi.stubGlobal('fetch', async () => new Response('{"error":"No."}', { status: 500 }));
+  expect([await draft.set({ mode: 'standalone' }), draft.error]).toEqual([false, 'No.']);
+});

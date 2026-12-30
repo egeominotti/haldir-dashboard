@@ -1,18 +1,18 @@
 <script lang="ts">
   /** Puts nodes in one mesh. Nothing happens before the plan is read and confirmed. */
-  import { explain, get } from '../lib/api';
+  import { get } from '../lib/api';
   import { doing } from '../lib/doing.svelte';
+  import { once } from '../lib/load.svelte';
   import type { Member } from '../lib/mesh';
   import { fleet } from '../lib/store.svelte';
   import type { MeshStart } from '../lib/types';
 
   let { linked }: { linked: Map<string, Member> } = $props();
-  let start = $state<MeshStart | null>(null);
-  let problem = $state<string | null>(null);
-  let picked = $state<Record<string, boolean>>({});
-  let typed = $state<Record<string, string>>({});
+  const found = once(() => get<MeshStart>('/api/mesh/start'));
+  const start = $derived(found.value);
+  let picked = $state<Record<string, boolean | undefined>>({});
+  let typed = $state<Record<string, string | undefined>>({});
   let port = $state(9092);
-  get<MeshStart>('/api/mesh/start').then((s) => (start = s), (err) => (problem = explain(err)));
 
   const nodes = $derived(fleet.nodes.map((n) => {
     const member = linked.get(n.id);
@@ -28,13 +28,16 @@
   function link(e: SubmitEvent) {
     e.preventDefault();
     const members = chosen.map((n) => ({ node: n.id, address: n.address.trim() }));
-    doing.ask({ do: 'link', members, port }, members.map((m) => m.node), () => ([picked, typed] = [{}, {}]));
+    doing.ask({ do: 'link', members, port }, members.map((m) => m.node), () => {
+      // Others may have been picked in the meantime.
+      for (const { node } of members) [picked[node], typed[node]] = [undefined, undefined];
+    });
   }
 </script>
 
 <h2>{linked.size ? 'Add a node' : 'Make a mesh'}</h2>
 <p>Each node gets a certificate made on this computer. The key that signs them stays in ~/.haldir/mesh and is never sent anywhere.</p>
-{#if problem}<p class="bad">{problem}</p>
+{#if found.error}<p class="bad">{found.error}</p>
 {:else if !start}<p class="note">Looking for the addresses of your nodes</p>
 {:else if start.problem}<p class="bad">{start.problem}</p>
 {:else}
