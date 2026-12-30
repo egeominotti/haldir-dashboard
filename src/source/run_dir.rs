@@ -29,12 +29,17 @@ impl RunDir {
         if base.as_os_str().len() + NAME > MAX_SOCKET {
             base = PathBuf::from(format!("/tmp/haldir-dashboard-{owner}"));
         }
-        private(&base, owner)?;
+        let named = |err: io::Error| io::Error::new(err.kind(), format!("{}: {err}", base.display()));
+        Self::within(&base, owner).await.map_err(named)
+    }
+
+    async fn within(base: &Path, owner: u32) -> io::Result<Self> {
+        private(base, owner)?;
         // Between creating a directory and locking it, another dashboard could take it for a
         // leftover. This lock makes them take turns.
         let turn = File::create(base.join("lock"))?;
         turn.lock()?;
-        for entry in fs::read_dir(&base)?.flatten().filter(|e| e.path().is_dir()) {
+        for entry in fs::read_dir(base)?.flatten().filter(|e| e.path().is_dir()) {
             clean_leftover(&entry.path()).await;
         }
         let path = base.join(unique()?);
@@ -78,8 +83,7 @@ fn private(path: &Path, owner: u32) -> io::Result<()> {
     }
     let found = fs::symlink_metadata(path)?;
     if !found.is_dir() || found.uid() != owner {
-        let text = format!("{} belongs to someone else", path.display());
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, text));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "it belongs to someone else"));
     }
     fs::set_permissions(path, Permissions::from_mode(0o700))
 }

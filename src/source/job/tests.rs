@@ -130,6 +130,12 @@ fn two_changes_at_once_take_turns() {
     assert_eq!(node.change("v = 1\n", "v = 2\n", &b), Some(0));
     assert_eq!((node.end(&a).as_str(), node.end(&b).as_str()), ("back", "done"));
     assert_eq!(node.text(), "v = 2\n");
+    // It says how it went, and only then gives up its turn.
+    let end = Instant::now() + Duration::from_secs(10);
+    while fs::symlink_metadata(node.dir.join("haldir.toml.haldir-dashboard")).is_ok() {
+        assert!(Instant::now() < end, "its turn never ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let left = fs::read_dir(&node.dir).unwrap().filter_map(|f| f.unwrap().file_name().into_string().ok());
     let left: Vec<_> = left.filter(|f| f.starts_with("haldir.toml") && !f.ends_with(".bak")).collect();
     assert_eq!(left, ["haldir.toml"]);
