@@ -215,7 +215,7 @@ fn launch(ready: &Ready, work: &Work<'_>, id: &str) -> String {
     format!(
         "{place}find \"$d\" -type f -mmin +60 -exec rm -f {{}} + 2>/dev/null\n\
          start=$(date +%s)\n\
-         t= mine= late=\n\
+         t= b= mine= late=\n\
          (set -C; echo \"waiting $$\" > \"$r\") 2>/dev/null || {{\n\
            [ \"$(head -n 1 \"$r\" 2>/dev/null)\" != nothing ] || exit {BUSY}\n\
            rm -f \"$r\"; echo \"nothing can be written in $d\" >&2; exit 4\n\
@@ -223,6 +223,7 @@ fn launch(ready: &Ready, work: &Work<'_>, id: &str) -> String {
          trap 'if [ -z \"$mine\" ] || [ \"$(readlink \"$l\")\" = $$ ]; then\n\
            [ -n \"$late\" ] || rm -f \"$r\" \"$r.job\" \"$r.of\"\n\
            [ -z \"$t\" ] || rm -f \"$t\"\n\
+           [ -z \"$b\" ] || rm -f \"$b\"\n\
            [ -z \"$mine\" ] || rm -f \"$l\"\n\
          fi' EXIT\n\
          trap 'exit {BUSY}' HUP INT TERM PIPE\n\
@@ -290,10 +291,11 @@ fn copies(ready: &Ready, old: &str, new: &str) -> String {
          (cd {dir} 2>/dev/null; {haldir} validate-config --config \"$t\" >/dev/null) || exit {REFUSED}\n\
          sync \"$t\" 2>/dev/null\n\
          s=$(date -u +%Y%m%d-%H%M%S)\n\
-         b=\"$f.$s.bak\"\n\
+         o=\"$f.$s.bak\"\n\
          n=1\n\
-         while [ -e \"$b\" ]; do n=$((n + 1)); b=\"$f.$s-$n.bak\"; done\n\
-         cp -a \"$f\" \"$b\" && printf %s {old} | cmp -s - \"$b\" || {{ rm -f \"$b\"; exit 4; }}\n\
+         while [ -e \"$o\" ]; do n=$((n + 1)); o=\"$f.$s-$n.bak\"; done\n\
+         b=$o\n\
+         cp -a \"$f\" \"$b\" && printf %s {old} | cmp -s - \"$b\" || exit 4\n\
          n='[0-9][0-9][0-9][0-9]'\n\
          set -- \"$f\".$n$n-$n[0-9][0-9]*.bak\n\
          while [ $# -gt {BACKUPS} ]; do [ \"$1\" = \"$b\" ] || rm -f \"$1\"; shift; done\n",
@@ -343,7 +345,7 @@ fn common(ready: &Ready) -> String {
 
 fn configure(ready: &Ready, how: Apply) -> String {
     // Asked before anything changes: a Haldir that nobody can signal never stopped running.
-    const KNOWN: &str = "if deaf; then w=$(one 2>&1) || { tell refused \"$w\"; exit; }; fi\n";
+    const KNOWN: &str = "if deaf; then w=$(one 2>&1) || untouched refused \"$w\"; fi\n";
     // Haldir says in its log whether it took the file. A service that asks it on the way fails also when
     // the answer was late, so the log counts more.
     const LISTEN: &str = "n=0\n\
@@ -367,10 +369,12 @@ fn configure(ready: &Ready, how: Apply) -> String {
     // may have taken the new one without saying so. What somebody else saved meanwhile stays under
     // another name.
     format!(
-        "fails=\n{take}\
-         cmp -s \"$b\" \"$f\" || {{ tell changed ''; exit; }}\n\
+        "fails=\n\
+         untouched() {{ rm -f \"$b\"; b=; tell \"$1\" \"$2\"; exit; }}\n\
+         {take}\
+         cmp -s \"$b\" \"$f\" || untouched changed ''\n\
          put=$(cksum < \"$t\")\n\
-         mv -f \"$t\" \"$f\" || {{ tell refused 'error: the file cannot be replaced'; exit; }}\n\
+         mv -f \"$t\" \"$f\" || untouched refused 'error: the file cannot be replaced'\n\
          t=\n\
          if take; then tell done ''; exit; fi\n\
          if [ -z \"$fails\" ]; then w=$(heard); else w=\"error: Haldir could not be told to read its file again: ${{fails#error: }}\"; fi\n\
@@ -440,11 +444,12 @@ fn rollback(ready: &Ready, to: &str) -> String {
 }
 
 /// `haldir reload` signals the first Haldir it finds, which can be another one. This one is told
-/// by its configuration. Of `sudo haldir run` and what it started only the last is Haldir.
+/// by its configuration. Of `sudo haldir run` and what it started only the last is Haldir. Busybox
+/// has a `ps` with fewer options, which shows every process as it is.
 fn one(ready: &Ready) -> String {
     format!(
         "one() {{\n\
-           set -- $(ps -axo pid=,ppid=,args= | H={} awk '\n\
+           set -- $({{ ps -axo pid=,ppid=,args= 2>/dev/null || ps -o pid,ppid,args; }} | H={} awk '\n\
              index($0, ENVIRON[\"H\"]) && / run / && !index($0, \"ENVIRON\") {{ own[$1]; up[$2] }}\n\
              END {{ for (p in own) if (!(p in up)) print p }}')\n\
            [ $# = 1 ] || {{ echo 'error: it is not clear which process is this Haldir, so reload it by hand' >&2; return 1; }}\n\

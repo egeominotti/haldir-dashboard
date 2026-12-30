@@ -267,6 +267,9 @@ fn a_service_that_cannot_reload_is_told_by_a_signal() {
     node.sh(&launch(&node.ready, &work, &id));
     assert_eq!((node.end(&id).as_str(), node.text().as_str()), ("refused", "v = 2\n"));
     assert_eq!(node.number(), file, "it was changed and put back");
+    let files = fs::read_dir(&node.dir).unwrap().map(|f| f.unwrap().path());
+    let copies = files.filter(|f| f.extension().is_some_and(|e| e == "bak")).count();
+    assert_eq!(copies, 1, "a copy of a file that never changed");
     fs::remove_dir_all(&node.dir).unwrap();
 }
 
@@ -426,5 +429,24 @@ fn what_the_system_noted_about_the_file_stays() {
         let kept = note(&["getfattr", "-n", "user.note"]).unwrap();
         assert!(String::from_utf8_lossy(&kept.stdout).contains("ours"), "{kept:?}");
     }
+    fs::remove_dir_all(&node.dir).unwrap();
+}
+
+/// Alpine has the `ps` of Busybox.
+#[test]
+fn haldir_is_found_where_ps_knows_few_options() {
+    let node = Node::new("ps");
+    let ps = "#!/bin/sh\n[ \"$1\" = -o ] || { echo 'ps: unrecognized option: x' >&2; exit 1; }\n\
+        PATH=/bin:/usr/bin exec ps -axo pid,ppid,args\n";
+    fs::write(node.dir.join("ps"), ps).unwrap();
+    fs::set_permissions(node.dir.join("ps"), fs::Permissions::from_mode(0o755)).unwrap();
+    let config = node.config.to_str().unwrap();
+    let script = ["-c", "while :; do sleep 0.1; done", "haldir", "run", "--config", config];
+    let mut haldir = Command::new("sh").args(script).spawn().unwrap();
+    let (code, said) = node.sh(&format!("{}one", one(&node.ready)));
+    let id = haldir.id().to_string();
+    haldir.kill().unwrap();
+    haldir.wait().unwrap();
+    assert_eq!((code, said.trim()), (Some(0), &*id));
     fs::remove_dir_all(&node.dir).unwrap();
 }
