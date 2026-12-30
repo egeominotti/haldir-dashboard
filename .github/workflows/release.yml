@@ -1,4 +1,4 @@
-# Runs only when a tag such as v0.1.0 is pushed. The tag must match the version in Cargo.toml.
+# Runs only when a tag such as v0.1.0 is pushed. The tag must be on main and match the version in Cargo.toml.
 # Nothing is published until the installer has worked with these exact archives on Linux and on an Intel Mac.
 # Apple silicon runners can stay in the queue until GitHub gives up. That archive is therefore built on an
 # Intel Mac, and its installer test does not hold the release back: try it on an Apple silicon Mac yourself.
@@ -18,7 +18,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  RUSTUP_TOOLCHAIN: "1.98"
+  RUSTUP_TOOLCHAIN: "1.98.1"
 
 jobs:
   version:
@@ -31,6 +31,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: The tag must be on main
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main, so nobody has reviewed and tested what it holds"
+            exit 1
+          fi
       - name: Compare the tag with Cargo.toml
         id: version
         run: |
@@ -62,7 +69,7 @@ jobs:
       - name: Build
         working-directory: ui
         run: |
-          npm install --global pnpm@12
+          npm install --global "$(node -p 'require("./package.json").packageManager')"
           pnpm install --frozen-lockfile
           pnpm run build
           pnpm run size
@@ -200,18 +207,33 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write # With attestations: signs where and from what the files were built.
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
           path: release
+      - name: The files are whole, and the tag has not moved since they were built
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd release && sha256sum --check --strict SHA256SUMS)
+          now=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [ "$now" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF_NAME is now $now, but these files were built from $GITHUB_SHA"
+            exit 1
+          fi
+      - name: Attest where the files come from
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: release/SHA256SUMS
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          (cd release && sha256sum --check --strict SHA256SUMS)
           # A version such as 0.2.0-rc.1 never becomes "latest", which the installer follows.
           case $VERSION in *-*) kind=--prerelease ;; *) kind=--latest ;; esac
           gh release create "v$VERSION" release/* --verify-tag --title "v$VERSION" --generate-notes "$kind"
