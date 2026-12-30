@@ -685,7 +685,7 @@ fn who_turns_attacks_off_hears_no_more_of_them() {
         at,
         who: format!("203.0.113.{n}"),
         what: "a decoy AWS key".into(),
-        inside: n % 2 == 0,
+        inside: n.is_multiple_of(2),
     };
     let mut w = Watch::new(&["a"]);
     w.nodes[0].signs = vec![sign(w.now, 1)];
