@@ -44,9 +44,11 @@ impl Remote {
         if !done.ok() {
             return Err(format!("the keys could not be saved: {}", done.reason()).into());
         }
+        // The one from before stays until the new one is whole: the disk can be full.
         let script = format!(
-            "umask 077\nf={file}\n[ ! -f \"$f\" ] || printf %s {shared} | cmp -s - \"$f\" || mv -f \"$f\" \"$f.old\" || exit\n\
-             printf %s {shared} > \"$f\"",
+            "umask 077\nf={file}\n! printf %s {shared} | cmp -s - \"$f\" || exit 0\n\
+             printf %s {shared} > \"$f.new\" && {{ [ ! -f \"$f\" ] || mv -f \"$f\" \"$f.old\"; }} && mv -f \"$f.new\" \"$f\" ||\n\
+             {{ rm -f \"$f.new\"; exit 1; }}",
             file = quote(&join.shared),
             shared = quote(&papers.shared),
         );
