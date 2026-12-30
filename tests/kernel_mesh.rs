@@ -4,6 +4,7 @@
 mod support;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,6 +23,24 @@ fn computer(bin: &Path, home: &Path) -> Keys {
     fs::create_dir_all(&programs).unwrap();
     std::os::unix::fs::symlink(fs::canonicalize(bin).unwrap(), programs.join("haldir")).unwrap();
     Keys::new(home)
+}
+
+/// An sshd on a server where systemd runs this Haldir, and starts it again in no time.
+fn server(dir: &Path, bin: &Path, haldir: &Haldir) -> Sshd {
+    let mut sshd = Sshd::start(dir);
+    let systemctl = format!(
+        "echo x >> {starts}\ncase \"$*\" in\n\
+         *ExecStart*) echo LoadState=loaded; echo \"User=$(id -un)\"\n\
+           echo 'ExecStart={{ path={bin} ; argv[]={bin} run --config {config} ; }}';;\n\
+         show*) echo ActiveState=active; echo SubState=running;;\n\
+         esac",
+        starts = dir.join("starts").display(),
+        bin = bin.display(),
+        config = haldir.config.display()
+    );
+    let sudo = "while [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"";
+    sshd.programs(&[("systemctl", &systemctl), ("sudo", sudo), ("runuser", "shift 3; exec \"$@\"")]);
+    sshd
 }
 
 /// The page takes `user@server` as the name of a node, so a mesh has to take it too.
@@ -127,20 +146,7 @@ async fn a_node_that_was_half_taken_out_can_come_back() {
     keys.make(&[member("aurora", "192.0.2.2"), cirrus.clone()]).await.unwrap();
     let refused = keys.serials("cirrus").await.unwrap().unwrap();
 
-    let mut sshd = Sshd::start(dir.path());
-    // A systemd that runs this Haldir, and starts it again in no time.
-    let systemctl = format!(
-        "echo x >> {starts}\ncase \"$*\" in\n\
-         *ExecStart*) echo LoadState=loaded; echo \"User=$(id -un)\"\n\
-           echo 'ExecStart={{ path={bin} ; argv[]={bin} run --config {config} ; }}';;\n\
-         show*) echo ActiveState=active; echo SubState=running;;\n\
-         esac",
-        starts = dir.path().join("starts").display(),
-        bin = bin.display(),
-        config = haldir.config.display()
-    );
-    let sudo = "while [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"";
-    sshd.programs(&[("systemctl", &systemctl), ("sudo", sudo), ("runuser", "shift 3; exec \"$@\"")]);
+    let _sshd = server(dir.path(), &bin, &haldir);
     configure(dir.path(), "aurora", &haldir);
     // Another name for the same server: what the first step writes, the second one does not expect.
     for (file, name) in [("ssh_config", "Host "), (".haldir/dashboard.toml", "host = \"")] {
@@ -171,5 +177,45 @@ async fn a_node_that_was_half_taken_out_can_come_back() {
     assert_eq!(keys.retired(), refused, "one node refuses it, so nobody may get it again");
     keys.make(std::slice::from_ref(&cirrus)).await.unwrap();
     assert!(!refused.contains(&keys.serials("cirrus").await.unwrap().unwrap()[0]));
+    dashboard.nodes.close().await;
+}
+
+/// Everything a node needs, and nothing that others could read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_gets_its_keys_before_its_configuration() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let haldir = Haldir::start(&bin, dir.path());
+    let keys = computer(&bin, dir.path());
+    let shared = dir.path().join("data/haldir-peer.key");
+    fs::write(&shared, "of an older mesh").unwrap();
+    let _sshd = server(dir.path(), &bin, &haldir);
+    configure(dir.path(), "aurora", &haldir);
+    let dashboard = Dashboard::open(dir.path()).await;
+    dashboard.live("aurora").await;
+    let engine = Arc::new(Engine::new(dashboard.fleet.clone(), Some(dir.path())));
+    let action = serde_json::json!({"do": "link", "port": support::free_port(), "members": [
+        {"node": "aurora", "address": "192.0.2.2"}, {"node": "root@borea", "address": "192.0.2.3"}]});
+    let nodes = vec![("aurora".to_owned(), dashboard.source("aurora").await)];
+    let plan = engine.prepare(serde_json::from_value(action).unwrap(), nodes).await.unwrap();
+    assert!(!dir.path().join("peer-pki").exists(), "nothing happens before a yes");
+    let out = engine.run(plan["id"].as_str().unwrap()).await.unwrap();
+    assert!(
+        out[0].text.starts_with("Its configuration is ready, but it does not reach 192.0.2.3"),
+        "{out:?}"
+    );
+
+    let papers = keys.papers("aurora").unwrap();
+    assert_eq!(fs::read_to_string(&shared).unwrap(), papers.shared);
+    assert_eq!(fs::read_to_string(shared.with_extension("key.old")).unwrap(), "of an older mesh");
+    assert!(!shared.with_extension("key.new").exists());
+    let own = fs::read_dir(dir.path().join("peer-pki")).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(fs::read_to_string(own.join("node.key")).unwrap(), papers.key);
+    for file in [&own.join("node.key"), &shared, &dir.path().join(".haldir/mesh/peer-ca.key")] {
+        assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600, "{}", file.display());
+    }
+    let told = fs::read_to_string(dir.path().join(".haldir/dashboard-actions.jsonl")).unwrap();
+    let secrets = [papers.shared.trim(), papers.key.lines().nth(1).unwrap()];
+    assert!(secrets.iter().all(|secret| !told.contains(secret) && !plan.to_string().contains(secret)));
     dashboard.nodes.close().await;
 }
