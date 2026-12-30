@@ -130,8 +130,10 @@ async fn every_promised_alert_arrives_once() {
         "echo ActiveState=active\necho 'ActiveEnterTimestamp=Thu 2026-12-24 13:20:43 UTC'\necho NRestarts=$(cat {d}/restarts)"
     );
     let df = format!("echo header\necho \"/dev/x 100000000 1 $(cat {d}/free) 99% /\"");
-    let date = format!("echo now=$(($(/bin/date +%s) + $(cat {d}/ahead)))");
-    sshd.programs(&[("systemctl", &systemctl), ("df", &df), ("date", &date)]);
+    let date = format!("echo asked > {d}/asked\necho now=$(($(/bin/date +%s) + $(cat {d}/ahead)))");
+    // One server under two names is known by this on Linux. Here they have to pass for two.
+    let uname = "[ \"$1\" = -n ] || exec /usr/bin/uname \"$@\"";
+    sshd.programs(&[("systemctl", &systemctl), ("df", &df), ("date", &date), ("uname", uname)]);
     altered(&bin, home);
     configure(home, "aurora", &haldir);
     let settings = home.join(".haldir/dashboard.toml");
@@ -205,6 +207,12 @@ async fn every_promised_alert_arrives_once() {
     // From `borea`: for `aurora` ten minutes have to pass.
     inbox.expect(&["intruder", "attack_burst"]).await;
     inbox.says("intruder", "198.51.100.7 used a decoy AWS key on borea");
+    // Both are asked for their clock once a minute, almost together. Between the two, only one of them
+    // would seem wrong for longer than this test waits.
+    let age = || fs::metadata(home.join("asked")).unwrap().modified().unwrap().elapsed().unwrap();
+    while !(5..45).contains(&age().as_secs()) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     put("ahead", "3600");
     inbox.expect(&["own_clock_wrong"]).await;
     inbox.says("own_clock_wrong", "1 hour behind");
