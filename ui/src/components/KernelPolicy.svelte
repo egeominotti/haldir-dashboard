@@ -2,12 +2,15 @@
   /** Lets the kernel watch the programs of a site, through Tetragon. */
   import { explain, get, save, text } from '../lib/api';
   import { doing } from '../lib/doing.svelte';
+  import { fleet } from '../lib/store.svelte';
   import type { Kernel } from '../lib/types';
   import Copy from './Copy.svelte';
 
   let { node }: { node: string } = $props();
   const at = $derived(`/api/nodes/${encodeURIComponent(node)}/kernel`);
-  const now = $derived((void doing.done, get<Kernel>(at)));
+  const link = $derived(fleet.node(node)?.link);
+  // Again after an action, and when the node or the dashboard is back.
+  const now = $derived((void [doing.done, link, fleet.epoch], get<Kernel>(at)));
   let open = $state(false);
   let enforce = $state(false);
   const params = $derived({ enforce: String(enforce) });

@@ -73,7 +73,7 @@
   .config > :global(.editor), .config > :global(.form) { min-height: 320px; }
   .head { display: flex; flex-wrap: wrap; gap: 10px 24px; justify-content: space-between; align-items: flex-start; margin-bottom: 14px; }
   .head p { max-width: 74ch; }
-  .pick { display: flex; flex-wrap: wrap; gap: 10px; }
+  .pick { display: flex; flex-wrap: wrap; gap: 10px; min-width: 0; }
   select { width: auto; background: var(--bg); }
   .say { margin-bottom: 12px; }
   .foot { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 14px; }

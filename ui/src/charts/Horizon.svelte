@@ -1,6 +1,7 @@
 <script lang="ts">
   /** When bans lift, hour by hour. */
   import { clock, HOUR, plural } from '../lib/format';
+  import { readable } from '../lib/series';
   import { fleet } from '../lib/store.svelte';
   import type { Ban } from '../lib/types';
 
@@ -13,7 +14,11 @@
     for (const b of bans) out[slotOf(b, minute)]![b.verdict] += 1;
     return out;
   });
-  const peak = $derived(Math.max(1, ...slots.map((s) => s.trapped + s.dropped + s.seen)));
+  const totals = $derived(slots.map((s) => s.trapped + s.dropped + s.seen));
+  const peak = $derived(Math.max(1, ...totals));
+  let width = $state(0);
+  /** The last two are wide enough for any number. */
+  const labels = $derived([...readable(totals.slice(0, HOURS), width / (HOURS + 5)), true, true]);
   const name = (i: number) => (i === HOURS ? 'later' : i > HOURS ? 'permanent' : `${clock(minute + i * HOUR, false)} to ${clock(minute + (i + 1) * HOUR, false)}`);
 </script>
 
@@ -25,13 +30,13 @@
   }
 </script>
 
-<div class="horizon" role="group" aria-label="Bans by the hour they lift">
+<div class="horizon" role="group" aria-label="Bans by the hour they lift" bind:clientWidth={width}>
   {#each slots as s, i (i)}
-    {const all = $derived(s.trapped + s.dropped + s.seen)}
+    {const all = $derived(totals[i] ?? 0)}
     <button class={{ apart: i >= HOURS }} aria-pressed={hour === i} disabled={!all && hour !== i} onclick={() => (hour = hour === i ? null : i)}
       aria-label="{name(i)}: {plural(all, 'ban')}" title="{name(i)}: {s.trapped} trapped, {s.dropped} dropped{s.seen ? `, ${s.seen} only ordered` : ''}">
       <span class="bars">
-        {#if all}<em>{all}</em>{/if}
+        {#if all && labels[i]}<em>{all}</em>{/if}
         {#if s.dropped}<i class="dropped" style:height="{Math.max(3, (s.dropped / peak) * 72)}px"></i>{/if}
         {#if s.seen}<i class="seen" style:height="{Math.max(3, (s.seen / peak) * 72)}px"></i>{/if}
         {#if s.trapped}<i class="trapped" style:height="{Math.max(3, (s.trapped / peak) * 72)}px"></i>{/if}

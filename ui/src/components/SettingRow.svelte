@@ -4,7 +4,7 @@
   import type { Setting, SettingValue } from '../lib/types';
 
   let { setting, values, was, full, clash, later, onset }: {
-    setting: Setting; values: Values; was: Values; full: boolean; clash: string | undefined; later: boolean; onset: (value: SettingValue) => void;
+    setting: Setting; values: Values; was: Values; full: boolean; clash: string | undefined; later: boolean; onset: (value: SettingValue) => Promise<boolean>;
   } = $props();
   const id = $props.id();
   const written = $derived(setting.name in values);
@@ -18,11 +18,16 @@
   let wrong = $state<string | null>(null);
   let bare = $state(false);
 
-  function commit(typed: string) {
-    if (typed === text) return void (wrong = null);
-    const read = parse(setting, typed);
+  type Box = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+  /** A change that was not taken over leaves the box as the draft is. */
+  async function send(box: Box, next: SettingValue) {
+    if (!(await onset(next))) box.value = setting.type === 'enum' ? String(value ?? '') : text;
+  }
+  function commit(box: Box) {
+    if (box.value === text) return void (wrong = null);
+    const read = parse(setting, box.value);
     wrong = 'wrong' in read ? read.wrong : null;
-    if ('value' in read) onset(read.value);
+    if ('value' in read) void send(box, read.value);
   }
 </script>
 
@@ -45,15 +50,15 @@
         {#each [true, false] as on (on)}<button id={on ? id : undefined} aria-pressed={value === on} disabled={later} onclick={() => onset(on)}>{on ? 'on' : 'off'}</button>{/each}
       </div>
     {:else if setting.type === 'enum'}
-      <select {id} class="field" value={value ?? ''} disabled={later} aria-describedby="{id}-help" onchange={(e) => onset(e.currentTarget.value || null)}>
+      <select {id} class="field" value={value ?? ''} disabled={later} aria-describedby="{id}-help" onchange={(e) => send(e.currentTarget, e.currentTarget.value || null)}>
         {#if standard === null}<option value="">not set</option>{/if}
         {#each setting.choices ?? [] as choice (choice)}<option>{choice}</option>{/each}
       </select>
     {:else if setting.type === 'list' && (!setting.secret || bare)}
-      <textarea {id} class="field" rows={Math.min(8, Math.max(2, text.split('\n').length + 1))} value={text} disabled={later} placeholder={Array.isArray(standard) && standard.length ? standard.join('\n') : 'one on each line'} aria-describedby="{id}-help" spellcheck="false" onchange={(e) => commit(e.currentTarget.value)}></textarea>
+      <textarea {id} class="field" rows={Math.min(8, Math.max(2, text.split('\n').length + 1))} value={text} disabled={later} placeholder={Array.isArray(standard) && standard.length ? standard.join('\n') : 'one on each line'} aria-describedby="{id}-help" spellcheck="false" onchange={(e) => commit(e.currentTarget)}></textarea>
     {:else if setting.type === 'list'}<p>{written && Array.isArray(value) ? `${value.length} hidden` : 'not set'}</p>
     {:else}
-      <input {id} class="field" type={setting.secret && !bare ? 'password' : 'text'} inputmode={setting.type === 'integer' ? 'numeric' : undefined} value={text} placeholder={hint} disabled={later} aria-describedby="{id}-help" aria-invalid={wrong !== null} spellcheck="false" autocomplete="off" onchange={(e) => commit(e.currentTarget.value)} />
+      <input {id} class="field" type={setting.secret && !bare ? 'password' : 'text'} inputmode={setting.type === 'integer' ? 'numeric' : undefined} value={text} placeholder={hint} disabled={later} aria-describedby="{id}-help" aria-invalid={wrong !== null} spellcheck="false" autocomplete="off" onchange={(e) => commit(e.currentTarget)} />
     {/if}
     {#if setting.secret && !odd}<button class="word" onclick={() => (bare = !bare)}>{bare ? 'hide' : 'show'}</button>{/if}
   </div>

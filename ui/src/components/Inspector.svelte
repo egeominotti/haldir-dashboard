@@ -13,6 +13,7 @@
   });
   const open = $derived(view.sheet || doing.deed !== null);
   let close = $state<HTMLElement>();
+  let panel = $state<HTMLElement>();
   let before: Element | null = null;
   /** On a phone the panel covers the page, so the keyboard goes in with it and comes back after. */
   $effect(() => {
@@ -22,11 +23,15 @@
       close?.focus({ preventScroll: true });
     } else if (before instanceof HTMLElement && before.isConnected) before.focus({ preventScroll: true });
   });
+  /** The page behind it cannot be seen, so the keyboard does not go there. */
+  function stay(e: FocusEvent) {
+    if (covers && open && !view.palette && !panel?.contains(e.target as Node)) close?.focus({ preventScroll: true });
+  }
   const node = $derived(fleet.node(view.node) ?? fleet.nodes[0]);
 </script>
 
-<svelte:window onkeydown={(e) => e.key === 'Escape' && covers && view.sheet && !doing.deed && !view.actor && (view.sheet = false)} />
-<aside class={{ open }} aria-label="Details" role={covers ? 'dialog' : undefined} aria-modal={covers && open ? 'true' : undefined}>
+<svelte:window onfocusin={stay} />
+<aside bind:this={panel} class={{ open }} aria-label="Details" role={covers ? 'dialog' : undefined} aria-modal={covers && open ? 'true' : undefined}>
   <button class="close" bind:this={close} onclick={() => { view.sheet = false; doing.close(); }}>Close</button>
   {#if doing.deed}{#key doing.deed}<ActionPanel deed={doing.deed} />{/key}{/if}
   <!-- What was typed here is still there after an action. -->
@@ -48,7 +53,7 @@
   aside :global(dt) { color: var(--muted); }
   aside :global(dd) { text-align: right; overflow-wrap: anywhere; }
   aside :global(dd:not(.bad)) { color: var(--ink); }
-  .back { padding: 14px 24px 0; color: var(--muted); }
+  .back { padding: 14px 24px 0; color: var(--muted); overflow-wrap: anywhere; }
   .back:hover { color: var(--ink); }
   .close { display: none; }
   @media (max-width: 900px) {

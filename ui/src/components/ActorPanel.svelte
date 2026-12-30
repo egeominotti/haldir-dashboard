@@ -14,6 +14,8 @@
   const data = live((signal) => get<Actor>('/api/actors', { id }, signal));
   const actor = $derived(data.value?.actor === id ? data.value : null);
 
+  const none = $derived(data.gone && addressIn(id) !== null);
+
   let decoys = $state.raw<Decoys | null>(null);
   Decoys.load().then((d) => (decoys = d), () => {});
   const story = $derived(steps(actor?.events ?? []));
@@ -37,7 +39,7 @@
   {:else if actor}
     <p>{actor.class === 'unknown' ? 'Not classified' : classWord(actor.class).replace(/^./, (c) => c.toUpperCase())}, seen on {list(actor.nodes)}.
       {plural(actor.count, 'event')} in {span(Math.max(1000, actor.last - actor.first))}{actor.canaries.length ? `, ${plural(actor.canaries.length, 'decoy')} tripped` : ''}.</p>
-  {:else if data.error}<p class={{ bad: !addressIn(id) }}>{addressIn(id) ? 'No events in memory for this address.' : data.error}</p>{:else}<p class="note">Loading</p>{/if}
+  {:else if data.error}<p class={{ bad: !none }}>{none ? 'No events in memory for this address.' : data.error}</p>{:else}<p class="note">Loading</p>{/if}
 </div>
 {#if addressIn(id)}<AddressPanel {id} />{/if}
 {#if actor}

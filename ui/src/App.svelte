@@ -17,35 +17,44 @@
   import Setup from './screens/Setup.svelte';
   import Trapped from './screens/Trapped.svelte';
 
-  const empty = $derived(fleet.phase === 'ready' && !fleet.nodes.length);
+  /** Out of sight and not gone while the pass is asked again, with all that was typed. */
+  const locked = $derived(fleet.phase === 'locked');
+  const empty = $derived(fleet.process > 0 && !fleet.nodes.length);
   const screen = $derived(empty ? 'setup' : view.screen);
   const command = /Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘K' : 'Ctrl K';
 
   $effect(() => {
     if (fleet.phase === 'ready' && !empty) view.record();
   });
+  $effect(() => {
+    if (locked) view.palette = false;
+  });
 
   function onkeydown(e: KeyboardEvent) {
+    if (fleet.phase !== 'ready') return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       view.palette = !view.palette;
       return;
     }
     if (e.key === 'Escape' && doing.deed && !view.palette) return doing.close();
-    if (view.palette || e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement).matches('input:not([type=range]), select, textarea')) return;
+    if (view.palette || e.metaKey || e.ctrlKey || e.altKey) return;
+    const typing = (e.target as HTMLElement).matches('input:not([type=range]), select, textarea');
+    // One step back at a time. Whoever is typing only leaves the panel that covers the page.
+    if (e.key === 'Escape') {
+      if (view.actor && !typing) return view.back();
+      if (!typing) view.range = null;
+      view.sheet = false;
+    }
+    if (typing) return;
     const target = /^\d$/.test(e.key) ? SCREENS[(Number(e.key) + 9) % 10] : undefined;
     if (target) view.go(target.id);
-    else if (e.key === 'Escape') {
-      if (view.actor) view.back();
-      else if (view.range) view.range = null;
-      else view.sheet = false;
-    }
   }
 </script>
 
 <svelte:window {onkeydown} onpopstate={() => view.follow()} />
-{#if fleet.phase === 'ready'}
-  <div class="app">
+{#if fleet.process}
+  <div class="app" hidden={locked}>
     <TopBar {screen} />
     <main class={{ alone: empty }}>
       <div class="view">
@@ -63,7 +72,8 @@
     </footer>
   </div>
   <CommandBar />
-{:else if fleet.phase === 'locked'}
+{/if}
+{#if locked}
   <div class="page"><h1>Not connected</h1><p>{fleet.problem}</p>
     {#if drafts.waiting.length}<p>What you changed in the configuration of {list(drafts.waiting)} is still here. Open the new address in this tab or in another one, and this page goes on.</p>{/if}
   </div>
@@ -71,6 +81,7 @@
 
 <style>
   .app { height: 100%; display: grid; grid-template-rows: 48px minmax(0, 1fr) 28px; }
+  .app[hidden] { display: none; }
   main { display: grid; grid-template-columns: minmax(0, 1fr) 408px; min-height: 0; }
   main.alone { grid-template-columns: minmax(0, 1fr); }
   .view { min-width: 0; min-height: 0; display: flex; flex-direction: column; }

@@ -15,6 +15,7 @@
   let shown = $state<'flow' | 'table'>('flow');
   let width = $state(0);
   let hot = $state<string | null>(null);
+  let limit = $state(100);
   const data = live((signal) => {
     void view.range;
     const [from, to] = window_(untrack(() => fleet.now) + 1000);
@@ -90,9 +91,10 @@
   {#if shown === 'table'}
     <div class="scroll"><table>
       <thead><tr><th>Attack</th><th>Node</th><th>Outcome</th><th class="num">Events</th></tr></thead>
-      <tbody>{#each (data.value ?? []).slice(0, 100) as l (`${l.kind}|${l.layer}|${l.node}|${l.verdict}`)}
+      <tbody>{#each (data.value ?? []).slice(0, limit) as l (`${l.kind}|${l.layer}|${l.node}|${l.verdict}`)}
         <tr><td>{kindWord(l.kind)}</td><td>{l.node}</td><td><Mark verdict={l.verdict} /></td><td class="num">{count(l.count)}</td></tr>{/each}</tbody>
     </table></div>
+    {#if (data.value?.length ?? 0) > limit}<button class="btn more" onclick={() => (limit += 500)}>Show {Math.min(500, (data.value?.length ?? 0) - limit)} more</button>{/if}
   {:else}
     <div bind:clientWidth={width}>
       {#if width}
@@ -108,6 +110,7 @@
 
 <style>
   svg { display: block; }
+  .more { margin-top: 14px; }
   .ribbon { opacity: .3; transition: opacity 140ms; pointer-events: none; }
   .ribbon.on { opacity: .62; }
   .ribbon.off { opacity: .07; }

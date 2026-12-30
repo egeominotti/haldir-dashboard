@@ -37,7 +37,7 @@ b { font-weight: 600; color: var(--ink); }
 .btn.go { background: var(--ink); color: var(--bg); border-color: var(--ink); }
 .btn.go:hover { opacity: .88; }
 .btn.go[disabled] { background: none; color: var(--dim); border-color: var(--line); opacity: 1; }
-.field { border: 1px solid var(--line2); padding: 6px 10px; color: var(--ink); min-width: 0; width: 100%; }
+.field { border: 1px solid var(--line2); padding: 6px 10px; color: var(--ink); min-width: 0; width: 100%; max-width: 100%; }
 textarea.field { background: var(--panel); padding: 10px 14px; resize: vertical; white-space: pre; overflow: auto; }
 .field::placeholder { color: var(--dim); }
 .seg { display: inline-flex; border: 1px solid var(--line2); }
@@ -49,6 +49,8 @@ textarea.field { background: var(--panel); padding: 10px 14px; resize: vertical;
 .page { overflow: auto; padding: 24px; flex: 1; min-height: 0; }
 .page h1 { font-size: 1.375rem; margin-bottom: 6px; }
 .page > p { max-width: 82ch; margin-bottom: 20px; }
+/* A host name can be longer than a phone is wide. */
+.page :is(h1, h2, p) { overflow-wrap: anywhere; min-width: 0; }
 .scroll { overflow-x: auto; position: relative; }
 table { border-collapse: collapse; width: 100%; }
 th { font-weight: 400; color: var(--muted); text-align: left; }

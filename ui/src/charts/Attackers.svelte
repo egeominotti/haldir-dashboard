@@ -21,7 +21,9 @@
   });
   const rows = $derived(data.value?.attackers ?? []);
   const nodes = $derived(fleet.nodes.map((n) => n.id));
-  const wide = $derived(nodes.length <= 14);
+  let [across, screen] = $state([0, 0]);
+  /** A column for every node, where they fit beside the rest of the row. */
+  const wide = $derived(nodes.length <= 14 && (screen > 1180 ? 496 + nodes.length * 24 : 344 + nodes.length * 20) <= across);
   const most = $derived(Math.max(1, ...rows.flatMap((r) => Object.values(r.nodes))));
   const dot = (n: number) => 4 + 12 * Math.sqrt(n / most);
   const place = (ms: number) => `calc(6px + (100% - 12px) * ${gapPosition(ms)})`;
@@ -34,9 +36,10 @@
   });
 </script>
 
+<svelte:window bind:innerWidth={screen} />
 <ChartPanel title="Attackers" {finding} error={data.error} views={[['events', 'busiest'], ['nodes', 'most nodes'], ['recent', 'latest']]} bind:shown={sort}>
   {#if rows.length}
-    <div class={['grid', { wide }]} style:--nodes={nodes.length}>
+    <div class={['grid', { wide }]} style:--nodes={nodes.length} bind:clientWidth={across}>
       <div class="row head" aria-hidden="true">
         <span>Address</span><span class="class">Looks like</span>
         <span class="nodes">{#if wide}{#each nodes as n (n)}<i>{n}</i>{/each}{:else}Nodes{/if}</span>
@@ -83,7 +86,7 @@
   .axis em.after { transform: translateX(5px); }
   .num { padding-right: 8px; }
   .more { margin-top: 14px; }
-  @media (max-width: 1180px) { .row, .wide .row { grid-template-columns: 140px calc(var(--nodes) * 20px) minmax(110px, 1fr) 52px; } .class { display: none; } .nodes i { width: 20px; } }
+  @media (max-width: 1180px) { .row { grid-template-columns: 140px 70px minmax(110px, 1fr) 52px; } .wide .row { grid-template-columns: 140px calc(var(--nodes) * 20px) minmax(110px, 1fr) 52px; } .class { display: none; } .nodes i { width: 20px; } }
   @media (max-width: 700px) {
     .row, .wide .row { grid-template-columns: minmax(0, 1fr) auto; padding: 7px 0; }
     .head { display: none; }
