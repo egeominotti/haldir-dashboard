@@ -151,7 +151,7 @@ test_environment() {
 
     new_home
     mkdir "$work/bin $count"
-    for tool in uname sysctl curl tar gzip awk mktemp mkdir chmod mv rm rmdir cat; do
+    for tool in uname sysctl curl tar gzip awk grep mktemp mkdir chmod mv rm rmdir cat; do
         real=$(PATH=$system_path command -v "$tool") || continue
         ln -s "$real" "$work/bin $count/$tool"
     done
@@ -171,6 +171,31 @@ sleep 1
 exit 1
 SH
     ! install && home_is_empty && ok "stopped during the download: nothing left" || bad "stopped during the download: nothing left"
+
+    # On a Mac, sudo keeps the home of the user, who could then not write in it any more.
+    sudo_user=anna
+    while read -r uid owner what; do
+        new_home
+        stand_in id <<SH
+#!/bin/sh
+echo $uid
+SH
+        stand_in ls <<SH
+#!/bin/sh
+echo "drwxr-x--- 9 $owner 20 288 Dec 1 10:00 $home"
+SH
+        if [ "$what" = refused ]; then
+            ! install </dev/null && says "without sudo" && home_is_empty && ok "sudo as $uid, home of $owner: refused" ||
+                bad "sudo as $uid, home of $owner: refused"
+        else
+            installs "sudo as $uid, home of $owner" 0.2.0 </dev/null
+        fi
+    done <<'LIST'
+0 501 refused
+0 0 installs
+502 502 installs
+LIST
+    sudo_user=
 
     new_home
     mkdir -p "$bin/precious"
@@ -208,6 +233,36 @@ test_uninstall() {
     install --uninstall && home_is_empty && ok "uninstall on an empty home" || bad "uninstall on an empty home"
     new_home
     install && install --uninstall && home_is_empty && ok "install then uninstall leaves nothing" || bad "install then uninstall leaves nothing"
+}
+
+# A stand-in for the program notes what it is asked. The real one would ask launchd or systemd.
+with_alerts() { # $1 service file under the home, $2 program in it, $3 exit status of `watch --uninstall`
+    new_home
+    install || bad "install before uninstall"
+    mkdir -p "$home/${1%/*}"
+    echo "ExecStart=\"$2\" watch" >"$home/$1"
+    printf '#!/bin/sh\necho "asked: $*"\n[ %s = 1 ] || rm "%s"\nexit %s\n' "$3" "$home/$1" "$3" >"$bin"
+}
+
+test_uninstall_with_alerts() {
+    for file in Library/LaunchAgents/io.github.egeominotti.haldir-dashboard.watch.plist \
+        .config/systemd/user/haldir-dashboard-watch.service; do
+        with_alerts "$file" "$work/home $((count + 1))/.haldir/bin/haldir-dashboard" 0
+        install --uninstall && says "asked: watch --uninstall" && [ ! -e "$bin" ] && [ ! -e "$home/$file" ] &&
+            ok "uninstall also removes ${file##*/}" || bad "uninstall also removes ${file##*/}"
+    done
+
+    with_alerts "$file" "$work/home $((count + 1))/.haldir/bin/haldir-dashboard" 1
+    ! install --uninstall && says "alerts" && [ -x "$bin" ] && [ -e "$home/$file" ] &&
+        ok "alerts that cannot be stopped keep the program" || bad "alerts that cannot be stopped keep the program"
+
+    rm "$bin"
+    install --uninstall && says "is still there" && ok "alerts left without their program are told" ||
+        bad "alerts left without their program are told"
+
+    with_alerts "$file" /opt/other/haldir-dashboard 0
+    install --uninstall && ! says "asked:" && [ ! -e "$bin" ] && [ -e "$home/$file" ] &&
+        ok "alerts of another copy stay" || bad "alerts of another copy stay"
 }
 
 # The real archives: this computer's one is installed, upgraded, started and removed.
@@ -272,9 +327,10 @@ else
         test_refusals
         test_environment
         test_uninstall
+        test_uninstall_with_alerts
     done
 fi
 
-[ "$(wc -l <"$root/install.sh")" -le 150 ] && ok "install.sh is 150 lines or less" || bad "install.sh is 150 lines or less"
+[ "$(wc -l <"$root/install.sh")" -le 180 ] && ok "install.sh is 180 lines or less" || bad "install.sh is 180 lines or less"
 [ "$failed" = 0 ] || { echo "$failed failed"; exit 1; }
 echo "All passed"

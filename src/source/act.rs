@@ -58,6 +58,9 @@ pub(super) fn complaint(said: &str) -> Option<String> {
                 found = why.lines().map(str::to_owned).collect();
             }
             goes_on = false;
+        } else if !found.is_empty() && line.contains("its log has the reason") {
+            // `haldir reload` in the unit says this below the reason itself.
+            goes_on = false;
         } else if let Some(why) = line.strip_prefix("error: ").or_else(|| line.strip_prefix("Error: ")) {
             found = vec![why.to_owned()];
             goes_on = true;
@@ -86,12 +89,23 @@ pub type Ended = (Status, String);
 #[derive(Debug, Clone, Deserialize)]
 pub struct Health {
     pub online: bool,
-    pub version: String,
+    version: String,
+    /// The program that answers. From 0.3.9 `version` is what the running Haldir says in its counters,
+    /// and `unknown` when they are off or late.
+    command_version: Option<String>,
     /// What its file says, also when Haldir has not read it yet.
     pub shadow_mode: bool,
     pub outbox_dead_letter: u64,
     #[serde(default)]
     pub outbox_pending: u64,
+}
+
+impl Health {
+    /// The version that runs, or that of the program when the running one does not say it.
+    pub(super) fn version(&self) -> &str {
+        let own = self.command_version.as_deref().filter(|_| self.version == "unknown");
+        own.unwrap_or(&self.version)
+    }
 }
 
 impl Remote {
@@ -284,6 +298,11 @@ mod tests {
         assert_eq!(complaint(json).unwrap(), "line 1: unknown field `a`");
         let start = "error: HTTP server error: failed to bind listener `nonsense`: invalid socket address\nhaldir.service: Failed";
         assert!(complaint(start).unwrap().ends_with("`nonsense`: invalid socket address"));
+        // From 0.3.14 the unit reloads with `haldir reload`, which writes in the same log.
+        let refused = "error: the daemon refused `/etc/haldir/haldir.toml` and keeps its old configuration; its log has the reason: journalctl -u haldir";
+        let log = format!("{json}\n{refused}\nhaldir.service: Control process exited");
+        assert_eq!(complaint(&log).unwrap(), "line 1: unknown field `a`");
+        assert!(complaint(refused).unwrap().starts_with("the daemon refused `"));
         assert_eq!(complaint("{\"message\":\"all is well\"}\nStopped"), None);
         // Started again, and cut there.
         for start in ["Started haldir.service - Haldir.", "Started Haldir Honeypot.", "Stopped Haldir."] {

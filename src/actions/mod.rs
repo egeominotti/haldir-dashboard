@@ -9,6 +9,7 @@ pub mod journal;
 pub mod kernel;
 pub mod mesh;
 pub mod plan;
+mod rows;
 pub mod settings;
 pub mod target;
 pub mod toml_edit;

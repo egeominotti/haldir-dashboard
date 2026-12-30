@@ -75,9 +75,13 @@ fn word(value: impl Serialize) -> String {
 }
 
 /// Attackers choose what is in a path. A spreadsheet would run a cell that starts like a formula.
+/// Where a comma is the decimal sign it divides at `;` instead, so every part counts as a cell.
 fn cell(text: &str) -> String {
-    let formula = text.starts_with(['=', '+', '-', '@', '\t', '\r']);
-    let text = if formula { format!("'{text}") } else { text.to_owned() };
+    let safe = |part: &str| {
+        let formula = part.trim_start_matches(['"', ' ']).starts_with(['=', '+', '-', '@', '\t', '\r']);
+        if formula { format!("'{part}") } else { part.to_owned() }
+    };
+    let text = text.split(';').map(safe).collect::<Vec<_>>().join(";");
     if text.contains([',', '"', '\n', '\r']) { format!("\"{}\"", text.replace('"', "\"\"")) } else { text }
 }
 
@@ -154,5 +158,15 @@ mod tests {
         assert_eq!(cell("=HYPERLINK(\"x\")"), "\"'=HYPERLINK(\"\"x\"\")\"");
         assert_eq!((cell("+1"), cell("-1"), cell("@a")), ("'+1".into(), "'-1".into(), "'@a".into()));
         assert_eq!(cell("a,\"b\""), "\"a,\"\"b\"\"\"");
+    }
+
+    /// Where a comma is the decimal sign, a spreadsheet divides at `;`, also inside our quotes.
+    #[test]
+    fn no_part_of_a_cell_is_a_formula_either() {
+        assert_eq!(cell("/a;=1+1"), "/a;'=1+1");
+        assert_eq!(cell("/a;b;@x"), "/a;b;'@x");
+        assert_eq!(cell("/a;\"=1+1\""), "\"/a;'\"\"=1+1\"\"\"");
+        assert_eq!(cell("/a; +1"), "/a;' +1");
+        assert_eq!(cell("/a;v=1"), "/a;v=1");
     }
 }

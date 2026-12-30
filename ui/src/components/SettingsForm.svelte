@@ -1,18 +1,17 @@
 <script lang="ts">
   /** Every setting of Haldir, by section or by what is searched. */
-  import { explain, get } from '../lib/api';
+  import { get } from '../lib/api';
   import type { Draft } from '../lib/drafts.svelte';
   import { count, list, plural } from '../lib/format';
+  import { once } from '../lib/load.svelte';
   import { clashes, SECTIONS, sectionOf } from '../lib/settings';
   import type { Setting } from '../lib/types';
   import KernelPolicy from './KernelPolicy.svelte';
   import SettingRow from './SettingRow.svelte';
 
   let { draft, version }: { draft: Draft; version: string | null } = $props();
-  const catalogue = get<Setting[]>('/api/settings');
-  let all = $state.raw<Setting[]>([]);
-  let failed = $state<string | null>(null);
-  catalogue.then((read) => (all = read), (err) => (failed = explain(err)));
+  const catalogue = once(() => get<Setting[]>('/api/settings'));
+  const all = $derived(catalogue.value ?? []);
   let section = $state('');
   let search = $state('');
   let mine = $state(false);
@@ -42,7 +41,7 @@
     {/each}
   </nav>
   <div class="rows">
-    {#if failed}<p class="bad">{failed}</p>{/if}
+    {#if catalogue.error}<p class="bad">{catalogue.error}</p>{/if}
     {#if filtered}<p class="note found">{plural(shown.length, 'setting')}{query ? ` with "${search.trim()}"` : ' in the file'}</p>{/if}
     {#if filtered ? query.length > 3 && 'tetragon kernel policy'.includes(query) : section === 'tetragon'}<KernelPolicy node={draft.node} />{/if}
     {#each shown as s (s.name)}

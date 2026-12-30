@@ -672,3 +672,113 @@ async fn a_node_leaves_the_mesh_also_when_its_certificate_is_damaged() {
     assert!(stays["problem"].as_str().unwrap().contains("annot read the number of"), "{stays}");
     dashboard.nodes.close().await;
 }
+
+/// The service of Haldir 0.3.15 and later asks Haldir how the reload went, and fails when it did not
+/// take the file. What systemd says about that only names the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_that_haldir_refuses_is_told_in_its_own_words() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let haldir = Haldir::start(&bin, dir.path());
+    let starts = dir.path().join("starts");
+    fs::write(&starts, "").unwrap();
+    let systemctl = format!(
+        "case \"$*\" in reload*)\n\
+           {bin} reload --config {config} --pid $(pgrep -f 'run --quiet --config {config}') >/dev/null 2>&1 && exit 0\n\
+           echo 'Job for haldir.service failed because the control process exited with error code.' >&2\n\
+           echo 'See \"systemctl status haldir.service\" and \"journalctl -xeu haldir.service\" for details.' >&2\n\
+           exit 1;; esac\n{}",
+        systemctl(&bin, &haldir, &starts, "true"),
+        bin = bin.display(),
+        config = haldir.config.display(),
+    );
+    let journalctl = format!("cat {}", haldir.config.with_extension("said").display());
+    let mut sshd = Sshd::start(dir.path());
+    sshd.programs(&[("systemctl", &systemctl), ("journalctl", &journalctl), ("sudo", SUDO)]);
+    let (dashboard, desk) = far_desk(dir.path(), &haldir).await;
+    desk.ends("aurora", json!({"do": "reload"}), Status::Done).await;
+    fs::rename(dir.path().join("data/haldir-node.key"), dir.path().join("data/away.key")).unwrap();
+    let said = desk.ends("aurora", json!({"do": "reload"}), Status::Failed).await;
+    assert!(said.contains("missing canary secret"), "{said}");
+    dashboard.nodes.close().await;
+}
+
+/// Somebody saved a mistake between the plan and the yes, or while other nodes had their turn. A Haldir
+/// that runs must not be stopped for a file it cannot start with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_broke_after_the_plan_does_not_stop_haldir() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let haldir = Haldir::start(&bin, dir.path());
+    let starts = dir.path().join("starts");
+    fs::write(&starts, "").unwrap();
+    let restart = format!("echo x >> {}", starts.display());
+    let mut sshd = Sshd::start(dir.path());
+    sshd.programs(&[("systemctl", &systemctl(&bin, &haldir, &starts, &restart)), ("sudo", SUDO)]);
+    let (dashboard, desk) = far_desk(dir.path(), &haldir).await;
+    let plan = desk.plan(&["aurora"], json!({"do": "restart"})).await;
+    assert!(plan["steps"][0]["problem"].is_null(), "{plan}");
+    let text = fs::read_to_string(&haldir.config).unwrap();
+    fs::write(&haldir.config, format!("nonsense = 1\n{text}")).unwrap();
+    let out = desk.engine.run(plan["id"].as_str().unwrap()).await.unwrap().remove(0);
+    assert_eq!(fs::read_to_string(&starts).unwrap(), "", "it was restarted: {}", out.text);
+    assert!(out.status == Status::Failed && out.text.contains("line 1: unknown field"), "{}", out.text);
+    assert!(out.text.ends_with("Nothing was done."), "{}", out.text);
+    dashboard.nodes.close().await;
+}
+
+/// The address this dashboard comes from must not end behind the firewall of a node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_firewall_does_not_cut_off_this_dashboard() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let haldir = Haldir::start(&bin, dir.path());
+    let starts = dir.path().join("starts");
+    fs::write(&starts, "").unwrap();
+    let mut sshd = Sshd::start(dir.path());
+    sshd.programs(&[("systemctl", &systemctl(&bin, &haldir, &starts, "true")), ("sudo", SUDO)]);
+    let text = fs::read_to_string(&haldir.config).unwrap();
+    let walls = text.replace("firewall_backend = \"none\"", "firewall_backend = \"pf\"");
+    let walls = walls.replace("firewall_dry_run = true", "firewall_dry_run = false");
+    let mine = walls.replace("allowlist_cidrs = []", "allowlist_cidrs = [\"127.0.0.1/32\"]");
+    assert!(mine.contains("127.0.0.1/32") && walls.contains("dry_run = false") && walls.contains("\"pf\""));
+    let (dashboard, desk) = far_desk(dir.path(), &haldir).await;
+    let problem = async |config: &str, version: &str, action: Value| {
+        fs::write(&haldir.config, config).unwrap();
+        dashboard.fleet.update_node("aurora", |n| (n.unread, n.version) = (true, Some(version.into())));
+        let step = desk.plan(&["aurora"], action).await["steps"][0].take();
+        step["problem"].as_str().unwrap_or_default().to_owned()
+    };
+
+    // Before 0.3.8 the firewall got the whole network, whoever was never blocked inside it.
+    let ban = json!({"do": "ban", "target": "127.0.0.0/8", "secs": 600});
+    assert!(problem(&walls, "0.3.18", ban.clone()).await.contains("would cut the connection"));
+    assert_eq!(problem(&mine, "0.3.18", ban.clone()).await, "");
+    let why = problem(&mine, "0.3.7", ban).await;
+    assert!(why.contains("would cut the connection") && why.contains("0.3.8"), "{why}");
+
+    // Somebody turned the firewall on in the file, and Haldir has not read it yet.
+    let blocked = || {
+        let ban = haldir_dashboard::model::Ban {
+            node: Arc::from("aurora"),
+            session: None,
+            kind: "cidr".into(),
+            target: "127.0.0.0/8".into(),
+            verdict: haldir_dashboard::model::Verdict::Dropped,
+            expires: None,
+        };
+        dashboard.fleet.set_bans("aurora", vec![ban]);
+    };
+    blocked();
+    let why = problem(&walls, "0.3.18", json!({"do": "restart"})).await;
+    assert!(why.contains("would cut the connection"), "{why}");
+    blocked();
+    assert_eq!(problem(&mine, "0.3.18", json!({"do": "restart"})).await, "");
+    blocked();
+    assert_eq!(problem(&text, "0.3.18", json!({"do": "restart"})).await, "");
+    // There "never block" does not help, so nobody is told to do what they are doing.
+    blocked();
+    let why = problem(&walls, "0.3.7", json!({"do": "allow", "target": "127.0.0.1"})).await;
+    assert!(why.contains("Unblock it first") && !why.contains("never block 127.0.0.1"), "{why}");
+    dashboard.nodes.close().await;
+}

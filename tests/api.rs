@@ -434,6 +434,95 @@ async fn texts_and_questions_about_a_node_need_that_node() {
     assert_eq!(get(&router, "/api/mesh/start", &cookie).await.0, StatusCode::OK);
 }
 
+/// Browsers send cookies to every port of this computer, so those of other programs come along.
+#[tokio::test]
+async fn a_cookie_of_another_program_does_not_lock_the_page() {
+    let app = app();
+    let (router, pass) = (router(app.clone()), cookie(&app));
+    let (cookie, token) = pass.split_once('|').unwrap();
+    let all = format!("city=Forl\u{ec}; {cookie}").into_bytes();
+    let request = Request::get("/api/bans").header("host", HOST).header("x-haldir-token", token);
+    let request = request.header("cookie", all).body(Body::empty()).unwrap();
+    assert_eq!(read(&router, request).await.0, StatusCode::OK);
+}
+
+/// Browsers leave the usual port out of `Host` and `Origin`.
+#[tokio::test]
+async fn the_link_works_on_the_usual_port_of_the_web() {
+    let app = App { session: Arc::new(Session::new(80).unwrap()), ..app() };
+    let router = router(app);
+    let ask = async |host: &str, origin: &str| {
+        let request = Request::get("/").header("host", host).header("origin", origin);
+        router.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap().status()
+    };
+    assert_ne!(ask("127.0.0.1", "http://127.0.0.1").await, StatusCode::FORBIDDEN);
+    assert_ne!(ask("localhost:80", "http://localhost:80").await, StatusCode::FORBIDDEN);
+    assert_eq!(ask("evil.test", "http://127.0.0.1").await, StatusCode::FORBIDDEN);
+    assert_eq!(ask("127.0.0.1", "http://evil.test").await, StatusCode::FORBIDDEN);
+}
+
+/// The program itself, with a home of its own and nothing to connect to.
+struct Running {
+    child: std::process::Child,
+    _home: tempfile::TempDir,
+}
+
+impl Running {
+    fn start(before: &str) -> Self {
+        let home = tempfile::TempDir::new().unwrap();
+        let line = format!("{before} exec \"$0\" --demo --no-open --port 0");
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", &line, env!("CARGO_BIN_EXE_haldir-dashboard")])
+            .env("HOME", home.path())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        let out = child.stdout.as_mut().unwrap();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut said).unwrap();
+        assert!(said.contains("#code="), "{said}");
+        Self { child, _home: home }
+    }
+
+    /// Whether it ended within a moment of this signal.
+    fn ends_on(&mut self, signal: &str) -> bool {
+        // It listens for signals right after it says that it runs.
+        std::thread::sleep(Duration::from_secs(1));
+        let pid = self.child.id().to_string();
+        assert!(std::process::Command::new("kill").args([signal, &pid]).status().unwrap().success());
+        (0..30).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            self.child.try_wait().unwrap().is_some_and(|status| status.success())
+        })
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn a_closed_terminal_ends_it_unless_it_was_started_with_nohup() {
+    assert!(Running::start("").ends_on("-HUP"));
+    let mut kept = Running::start("trap '' HUP;");
+    assert!(!kept.ends_on("-HUP"));
+    assert!(kept.ends_on("-TERM"));
+}
+
+#[tokio::test]
+async fn campaigns_come_without_the_rest_of_the_report() {
+    let app = app();
+    let (router, cookie) = (router(app.clone()), cookie(&app));
+    let (status, all) = get(&router, "/api/campaigns", &cookie).await;
+    let all = all.as_array().unwrap();
+    assert_eq!((status, all.len()), (StatusCode::OK, demo::DemoNode::all().count()));
+    assert!(all.iter().filter(|one| one["ok"] == true).all(|one| one["data"].is_array()), "{all:?}");
+    assert!(all.iter().any(|one| one["ok"] == true));
+}
+
 /// What it did can be long out of memory.
 #[tokio::test]
 async fn whoever_is_still_blocked_is_found_without_events() {

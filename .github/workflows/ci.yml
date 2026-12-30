@@ -14,7 +14,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  RUSTUP_TOOLCHAIN: "1.98"
+  RUSTUP_TOOLCHAIN: "1.98.1"
 
 jobs:
   rust:
@@ -38,6 +38,23 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
+  # Without a real Haldir the tests that need one pass without doing anything.
+  haldir:
+    name: Tests with a real Haldir
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tests
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          [ -x /usr/sbin/sshd ] || { sudo apt-get -q update && sudo apt-get -qy install openssh-server; }
+          HALDIR_BIN=$(./scripts/get-haldir.sh "$RUNNER_TEMP/haldir")
+          export HALDIR_BIN
+          cargo test --locked
+
   ui:
     name: Interface
     runs-on: ubuntu-latest
@@ -55,7 +72,7 @@ jobs:
       - name: Install
         working-directory: ui
         run: |
-          npm install --global pnpm@12
+          npm install --global "$(node -p 'require("./package.json").packageManager')"
           pnpm install --frozen-lockfile
       - name: Licenses of the libraries inside
         run: |
@@ -88,7 +105,9 @@ jobs:
           persist-credentials: false
       - name: Lint
         if: runner.os == 'Linux'
-        run: shellcheck -x install.sh scripts/*.sh
+        run: |
+          shellcheck -x install.sh scripts/*.sh
+          docker run --rm -v "$PWD:/src:ro" -w /src rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
       - name: sh, dash and bash
         run: ./scripts/test-install.sh sh dash bash
       - name: BusyBox ash, on Alpine

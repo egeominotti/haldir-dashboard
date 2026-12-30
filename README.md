@@ -8,7 +8,7 @@ It is one program that runs on your own computer, macOS or Linux. It reaches you
 
 ## Status
 
-Made for Haldir 0.3, and tested with 0.3.6 and 0.3.8. The programs are not signed; the installer checks their checksums.
+Made for Haldir 0.3, and tested with 0.3.6, 0.3.8 and 0.3.18. The programs are not signed; the installer checks their checksums.
 
 ## Install
 
@@ -19,6 +19,18 @@ curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/downl
 This puts `haldir-dashboard` in `~/.haldir/bin`. It needs no `sudo`, asks nothing and leaves your shell files alone. If that directory is not on your `PATH`, it prints the line to add.
 
 The download is compared with the release's `SHA256SUMS`. If the checksum is missing or different, nothing is installed. There are builds for macOS and Linux, on arm64 and x86_64. The Linux build is static and works on any distribution.
+
+### Check a download
+
+Releases from 0.4.0 on also carry an attestation, signed by the workflow on GitHub that built them. With the [GitHub CLI](https://cli.github.com) anybody can check that an archive, or `install.sh`, was made from this repository:
+
+```bash
+gh release download --repo egeominotti/haldir-dashboard --pattern '*aarch64-apple-darwin*'
+gh attestation verify haldir-dashboard-aarch64-apple-darwin.tar.gz --repo egeominotti/haldir-dashboard \
+  --signer-workflow egeominotti/haldir-dashboard/.github/workflows/release.yml
+```
+
+The installer does not do this by itself. It is not a signature of Apple either: macOS treats the program as before.
 
 ## First run
 
@@ -163,11 +175,11 @@ Anyone who can use your account on this computer can already use your SSH keys. 
 Run the install command again to update. To choose a version or to uninstall:
 
 ```bash
-curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --version 0.3.0
+curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --version 0.4.0
 curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --uninstall
 ```
 
-Uninstalling removes the program. It keeps your settings in `~/.haldir/dashboard.toml`, the list of what you did in `~/.haldir/dashboard-actions.jsonl` and, if you linked nodes, `~/.haldir/mesh` with the key that signs their certificates. If you use alerts in the background, run `haldir-dashboard watch --uninstall` first.
+Uninstalling removes the program. It keeps your settings in `~/.haldir/dashboard.toml`, the list of what you did in `~/.haldir/dashboard-actions.jsonl` and, if you linked nodes, `~/.haldir/mesh` with the key that signs their certificates. Alerts in the background are stopped and removed first; if that does not work, the program stays and says why. If you uninstalled an older version while its alerts were on, install it again and uninstall once more.
 
 ## License
 
@@ -196,4 +208,6 @@ cargo test                      # server
 ./scripts/check-ui.sh           # patterns the interface must not contain
 ```
 
-To release, set the version in `Cargo.toml`, commit, and push a tag with the same number, such as `v0.3.0`. GitHub Actions builds the four archives, tries the installer with them on Linux and on Intel Macs, and only then publishes. On Apple silicon the same try does not stop a release.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the rest, such as the tests that need a real Haldir. What changed in each version is in [CHANGELOG.md](CHANGELOG.md), and how to report a vulnerability in [SECURITY.md](SECURITY.md).
+
+To release, set the version in `Cargo.toml`, name it in `CHANGELOG.md`, bring both to `main`, and push a tag with the same number, such as `v0.4.0`. GitHub Actions builds the four archives, tries the installer with them on Linux and on Intel Macs, and only then attests and publishes them. A tag that is not on `main`, or that moved in the meantime, is not published. On Apple silicon the same try does not stop a release.

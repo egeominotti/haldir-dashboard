@@ -20,6 +20,12 @@ export function stamp(ts: number, now = Date.now()): string {
   return `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })} ${clock(ts, false)}`;
 }
 
+/** For the name of a file: `2026-12-31`, where the reader is. */
+export function day(ts: number): string {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 /** Two largest units: `11d 4h`, `48m`, `12s`. */
 export function span(ms: number): string {
   if (ms < MINUTE) return `${Math.max(0, Math.floor(ms / SECOND))}s`;

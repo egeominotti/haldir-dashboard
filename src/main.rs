@@ -244,14 +244,28 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
 /// Ctrl+C, a closed terminal or a polite `kill`.
 async fn stopped() -> std::io::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut hangup = signal(SignalKind::hangup())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    // Listening for this one would undo what `nohup` did.
+    let mut hangup = if outlives_the_terminal() { None } else { Some(signal(SignalKind::hangup())?) };
+    let closed = async {
+        match &mut hangup {
+            Some(hangup) => hangup.recv().await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         _ = interrupt.recv() => {}
-        _ = hangup.recv() => {}
+        _ = closed => {}
         _ = terminate.recv() => {}
     }
     Ok(())
+}
+
+/// Started with `nohup`. A program inherits which signals are ignored, so a shell that hangs up on
+/// itself can tell.
+fn outlives_the_terminal() -> bool {
+    let shell = std::process::Command::new("sh").args(["-c", "kill -HUP $$"]).status();
+    shell.is_ok_and(|status| status.success())
 }
 
 async fn publish(fleet: Fleet) {

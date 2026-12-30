@@ -39,6 +39,8 @@ pub enum Outcome {
     Sent,
     /// Worth trying again.
     Later(String),
+    /// It got the whole message and never answered, so it may have it.
+    Unanswered(String),
     /// This message will never be accepted.
     Refused(String),
 }
@@ -105,10 +107,19 @@ impl Webhook {
                 // Not the user's own options, which could follow redirects or print the address.
                 .args(["-q", "-K", "-"])
                 .args(["--silent", "--show-error", "--globoff", "--proto", "=http,https"])
-                .args(["--connect-timeout", "10", "--max-time", "20", "--write-out", "\n%{http_code}"])
+                .args([
+                    "--connect-timeout",
+                    "10",
+                    "--max-time",
+                    "20",
+                    "--write-out",
+                    "\n%{http_code} %{size_upload}",
+                ])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
+                // Ctrl+C is for all programs of a terminal. This one may have to finish first.
+                .process_group(0)
                 .kill_on_drop(true)
                 .spawn()
                 .map_err(|err| format!("`curl` cannot start: {err}"))?;
@@ -135,8 +146,14 @@ impl Webhook {
             Ok(Err(why)) => return Outcome::Later(why),
             Err(_) => return Outcome::Later("it took too long".into()),
         };
-        let (answer, code) = said.rsplit_once('\n').unwrap_or(("", ""));
-        self.outcome(code.parse().unwrap_or(0), answer, &wrong)
+        let (answer, numbers) = said.rsplit_once('\n').unwrap_or(("", ""));
+        let (code, sent) = numbers.split_once(' ').unwrap_or((numbers, ""));
+        match self.outcome(code.parse().unwrap_or(0), answer, &wrong) {
+            Outcome::Later(why) if wrong.contains("timed out") && sent.parse() == Ok(body.len()) => {
+                Outcome::Unanswered(why)
+            }
+            other => other,
+        }
     }
 
     fn outcome(&self, code: u16, answer: &str, wrong: &str) -> Outcome {

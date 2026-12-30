@@ -19,6 +19,7 @@
   let waiting = $state.raw<ThreatEvent[]>([]);
   let more = $state(false);
   let error = $state<string | null>(null);
+  let reading = $state(true);
   /** History was read again while the reader was further down. */
   let stale = $state(false);
   let loading = false;
@@ -73,6 +74,7 @@
   $effect(() => {
     void turn;
     const asked = params;
+    reading = true;
     const controller = new AbortController();
     const timer = setTimeout(() => void read(asked, controller.signal), asked.q ? 160 : 0);
     return () => (clearTimeout(timer), controller.abort());
@@ -104,6 +106,7 @@
     } catch (err) {
       if (!signal.aborted) error = explain(err);
     }
+    if (!signal.aborted) reading = false;
   }
   async function older() {
     const last = rows.at(-1);
@@ -112,6 +115,7 @@
     const asked = params;
     try {
       const { found, news, ...rest } = await page({ ...asked, before: last.id, limit: 500 });
+      error = null;
       if (asked === params && rows.at(-1)?.id === last.id) {
         const all = rows.concat(found);
         rows = merge(all, within(all, news.filter((e) => isAfter(e, last)), rest.more));
@@ -137,7 +141,7 @@
     if (rows.length + news.length > MAX) more = true;
     rows = merge(rows, news).slice(0, MAX);
   }
-  const keep = (format: 'csv' | 'json') => save(`haldir-threats.${format}`, '/api/events/export', { ...params, format }).catch((err) => (error = explain(err)));
+  const keep = (format: 'csv' | 'json') => save(`haldir-threats.${format}`, '/api/events/export', { ...params, format }).then(() => (error = null), (err) => (error = explain(err)));
   function flush() {
     if (waiting.length) add(waiting.toReversed());
     waiting = [];
@@ -189,7 +193,7 @@
         {/each}
       </div>
       {#if more && rows.length >= MAX}<p class="note none">The list ends here. Older threats show up when you search or filter.</p>{/if}
-    {:else}<p class="note none">{fleet.nodes.length ? 'No threats match.' : 'No nodes yet.'}</p>{/if}
+    {:else}<p class="note none">{!fleet.nodes.length ? 'No nodes yet.' : reading ? 'Loading' : error ? 'Not known.' : 'No threats match.'}</p>{/if}
   </div>
 </section>
 

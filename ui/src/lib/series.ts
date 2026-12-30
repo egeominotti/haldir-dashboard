@@ -41,6 +41,10 @@ export function barsPath(values: number[], base: number[] | null, scale: number,
   return d;
 }
 
+/** Which numbers can be written over bars `room` pixels wide: those that end before the next one. */
+export const readable = (counts: number[], room: number): boolean[] =>
+  counts.map((n, i) => n > 0 && String(n).length * 7.3 <= (counts[i + 1] === 0 ? 2 : 1) * room);
+
 /** How much of the last hour the counts of a node cover, when it is not all of it. */
 export function covers(node: NodeView, now: number): number | null {
   if (node.history_from === null) return null;

@@ -37,6 +37,10 @@ pub(super) enum End {
     Back(String),
     /// It did not work, and Haldir does not run with what was there before either.
     Down(String),
+    /// It did not work, and what was there before could not be put back.
+    Stuck(String),
+    /// What was there before is back, and nobody knows which of the two Haldir works with.
+    Unsure(String),
     /// Nothing was touched.
     Untouched(String),
 }
@@ -44,14 +48,15 @@ pub(super) enum End {
 /// What a job left behind, besides how it ended.
 pub(super) struct Report {
     pub end: End,
-    /// Where the configuration from before is kept.
+    /// Where the configuration from before is kept. After going back: what somebody else saved while
+    /// Haldir tried the new one.
     pub backup: Option<String>,
 }
 
 pub(super) enum Work<'a> {
     Configure { old: &'a str, new: &'a str, how: Apply },
     Update(&'a str),
-    Rollback,
+    Rollback(&'a str),
 }
 
 impl Remote {
@@ -60,7 +65,7 @@ impl Remote {
         let id = random_hex().map_err(|_| "this computer cannot make random numbers")?;
         let limit = match work {
             Work::Configure { .. } => Duration::from_secs(150),
-            Work::Update(_) | Work::Rollback => Duration::from_secs(420),
+            Work::Update(_) | Work::Rollback(_) => Duration::from_secs(420),
         };
         let untouched = |why: &str| Report { end: End::Untouched(why.into()), backup: None };
         let mut started = false;
@@ -115,10 +120,16 @@ impl Remote {
                 "done" => End::Done,
                 "back" => End::Back(why()),
                 "down" => End::Down(why()),
+                "stuck" => End::Stuck(why()),
+                "unsure" => End::Unsure(why()),
                 "changed" => End::Untouched("the configuration on the node changed in the meantime".into()),
                 "refused" => End::Untouched(why()),
                 "nothing" if started || is_newer(running, now_ms().saturating_sub(sent)) => {
                     let why = "the node forgot how the change ended, as after a restart of the server";
+                    return Err(Trouble::Lost(why.into()));
+                }
+                "gone" => {
+                    let why = "the change was interrupted on the node, so nobody knows how far it came";
                     return Err(Trouble::Lost(why.into()));
                 }
                 "nothing" => End::Untouched("the connection was lost before the node got the change".into()),
@@ -201,13 +212,13 @@ fn launch(ready: &Ready, work: &Work<'_>, id: &str) -> String {
     let (prepare, body) = match work {
         Work::Configure { old, new, how } => (copies(ready, old, new), configure(ready, *how)),
         Work::Update(to) => ("t= b=\n".to_owned(), update(ready, to)),
-        Work::Rollback => ("t= b=\n".to_owned(), rollback(ready)),
+        Work::Rollback(to) => ("t= b=\n".to_owned(), rollback(ready, to)),
     };
     let job = quote(&format!("{}{body}", common(ready)));
     format!(
         "{place}find \"$d\" -type f -mmin +60 -exec rm -f {{}} + 2>/dev/null\n\
          start=$(date +%s)\n\
-         t= mine= late=\n\
+         t= b= mine= late=\n\
          (set -C; echo \"waiting $$\" > \"$r\") 2>/dev/null || {{\n\
            [ \"$(head -n 1 \"$r\" 2>/dev/null)\" != nothing ] || exit {BUSY}\n\
            rm -f \"$r\"; echo \"nothing can be written in $d\" >&2; exit 4\n\
@@ -215,6 +226,7 @@ fn launch(ready: &Ready, work: &Work<'_>, id: &str) -> String {
          trap 'if [ -z \"$mine\" ] || [ \"$(readlink \"$l\")\" = $$ ]; then\n\
            [ -n \"$late\" ] || rm -f \"$r\" \"$r.job\" \"$r.of\"\n\
            [ -z \"$t\" ] || rm -f \"$t\"\n\
+           [ -z \"$b\" ] || rm -f \"$b\"\n\
            [ -z \"$mine\" ] || rm -f \"$l\"\n\
          fi' EXIT\n\
          trap 'exit {BUSY}' HUP INT TERM PIPE\n\
@@ -243,14 +255,14 @@ fn launch(ready: &Ready, work: &Work<'_>, id: &str) -> String {
 }
 
 /// Asks how a job is doing, and waits a little for news. `nothing` is final, and comes with the
-/// seconds since the server started.
+/// seconds since the server started. `gone` is a job that somebody ended before it could say more.
 fn ask(ready: &Ready, id: &str) -> String {
     format!(
         "{place}n=0\n\
          while :; do\n\
            s=$(head -n 1 \"$r\" 2>/dev/null)\n\
            case $s in\n\
-             working) ;;\n\
+             'working '*) kill -0 \"${{s#working }}\" 2>/dev/null || break;;\n\
              'waiting '*) kill -0 \"${{s#waiting }}\" 2>/dev/null || break;;\n\
              ''|nothing) break;;\n\
              *) cat \"$r\"; exit 0;;\n\
@@ -262,6 +274,7 @@ fn ask(ready: &Ready, id: &str) -> String {
          case $(head -n 1 \"$r\" 2>/dev/null) in\n\
            ''|waiting*|nothing)\n\
              echo nothing > \"$r\" && echo \"nothing $(cut -d. -f1 /proc/uptime 2>/dev/null)\";;\n\
+           'working '*) echo gone;;\n\
            *) cat \"$r\";;\n\
          esac",
         place = place(id),
@@ -270,20 +283,22 @@ fn ask(ready: &Ready, id: &str) -> String {
 }
 
 /// The new text next to the file under a name nobody can guess, accepted by Haldir, and a copy
-/// of the present one. Both keep owner and permissions.
+/// of the present one. Both keep owner, permissions and what the system noted about the file, such
+/// as the label that lets a confined Haldir read it.
 fn copies(ready: &Ready, old: &str, new: &str) -> String {
     let (old, new) = (quote(old), quote(new));
     format!(
         "printf %s {old} | cmp -s - \"$f\" || exit {CHANGED}\n\
-         t=$(mktemp \"$f.XXXXXX\") && cp -p \"$f\" \"$t\" && printf %s {new} > \"$t\" || exit 4\n\
+         t=$(mktemp \"$f.XXXXXX\") && cp -a \"$f\" \"$t\" && printf %s {new} > \"$t\" || exit 4\n\
          printf %s {new} | cmp -s - \"$t\" || {{ echo 'the disk is full' >&2; exit 4; }}\n\
          (cd {dir} 2>/dev/null; {haldir} validate-config --config \"$t\" >/dev/null) || exit {REFUSED}\n\
          sync \"$t\" 2>/dev/null\n\
          s=$(date -u +%Y%m%d-%H%M%S)\n\
-         b=\"$f.$s.bak\"\n\
+         o=\"$f.$s.bak\"\n\
          n=1\n\
-         while [ -e \"$b\" ]; do n=$((n + 1)); b=\"$f.$s-$n.bak\"; done\n\
-         cp -p \"$f\" \"$b\" && printf %s {old} | cmp -s - \"$b\" || {{ rm -f \"$b\"; exit 4; }}\n\
+         while [ -e \"$o\" ]; do n=$((n + 1)); o=\"$f.$s-$n.bak\"; done\n\
+         b=$o\n\
+         cp -a \"$f\" \"$b\" && printf %s {old} | cmp -s - \"$b\" || exit 4\n\
          n='[0-9][0-9][0-9][0-9]'\n\
          set -- \"$f\".$n$n-$n[0-9][0-9]*.bak\n\
          while [ $# -gt {BACKUPS} ]; do [ \"$1\" = \"$b\" ] || rm -f \"$1\"; shift; done\n",
@@ -305,7 +320,7 @@ fn common(ready: &Ready) -> String {
          trap 'rm -f \"$l\"; [ -z \"$t\" ] || rm -f \"$t\"' EXIT\n\
          trap '' HUP PIPE\n\
          tell() {{ {{ echo \"$1\"; echo \"$b\"; printf '%s\\n' \"$2\"; }} > \"$r.new\" && mv -f \"$r.new\" \"$r\"; }}\n\
-         tell working ''\n\
+         tell \"working $$\" ''\n\
          {LIMITED}\
          haldir() {{ (cd {dir} 2>/dev/null; limited 10 {haldir} \"$@\"); }}\n\
          mark() {{ c=$(journalctl -u {unit} -n 0 --show-cursor 2>/dev/null | sed -n 's/^-- cursor: //p'); }}\n\
@@ -333,36 +348,55 @@ fn common(ready: &Ready) -> String {
 
 fn configure(ready: &Ready, how: Apply) -> String {
     // Asked before anything changes: a Haldir that nobody can signal never stopped running.
-    const KNOWN: &str = "if deaf; then w=$(one 2>&1) || { tell refused \"$w\"; exit; }; fi\n";
-    // Haldir says in its log whether it took the file.
+    const KNOWN: &str = "if deaf; then w=$(one 2>&1) || untouched refused \"$w\"; fi\n";
+    // Haldir says in its log whether it took the file. From 0.3.14 the order to reload also fails when
+    // Haldir refuses the file or does not answer in time: then too the log knows better.
     const LISTEN: &str = "n=0\n\
         while [ $n -lt 12 ]; do\n\
           case $(heard) in\n\
-            *'reload rejected'*) return 1;;\n\
-            *'hot-reloaded haldir'*|*'hot-reloaded policy'*) return 0;;\n\
+            *'reload rejected'*|*'the daemon refused'*) fails=; return 1;;\n\
+            *'hot-reloaded haldir'*|*'hot-reloaded policy'*) fails=; return 0;;\n\
           esac\n\
           n=$((n + 1)); sleep 0.25\n\
-        done\n";
+        done\n\
+        case $fails in 'Job for '*)\n\
+          said=$(heard | sed -n 's/^error: //p' | tail -n 1)\n\
+          fails=${said:-$fails};;\n\
+        esac\n";
     let take = match how {
         Apply::Restart => "take() { begin; }\n".to_owned(),
         Apply::Reload => format!(
-            "{}take() {{\nmark\nfails=$(wake 2>&1) || {{ fails=${{fails:-it gave no reason}}; return 1; }}\nfails=\n{}}}\n{KNOWN}",
+            "{}take() {{\nmark\nif fails=$(wake 2>&1); then fails=; else fails=${{fails:-it gave no reason}}; fi\n{}\
+             [ -z \"$fails\" ]\n}}\n{KNOWN}",
             wake(ready),
             if ready.at.service { LISTEN } else { "" },
         ),
     };
-    // The way back is a rename: it works on a full disk too.
+    // The way back is a rename: it works on a full disk too. Haldir reads that file as well, because it
+    // may have taken the new one without saying so. What somebody else saved meanwhile stays under
+    // another name. When Haldir said no to the new one, it still works with the old one, even if the second
+    // order does not reach it.
     format!(
-        "fails=\n{take}\
-         cmp -s \"$b\" \"$f\" || {{ tell changed ''; exit; }}\n\
-         mv -f \"$t\" \"$f\" || {{ tell refused 'error: the file cannot be replaced'; exit; }}\n\
+        "fails=\n\
+         untouched() {{ rm -f \"$b\"; b=; tell \"$1\" \"$2\"; exit; }}\n\
+         {take}\
+         cmp -s \"$b\" \"$f\" || untouched changed ''\n\
+         put=$(cksum < \"$t\")\n\
+         mv -f \"$t\" \"$f\" || untouched refused 'error: the file cannot be replaced'\n\
          t=\n\
          if take; then tell done ''; exit; fi\n\
-         w=$(heard)\n\
-         mv -f \"$b\" \"$f\"\n\
-         b=\n\
-         [ -z \"$fails\" ] || {{ tell refused \"error: Haldir could not be told to read its file again: ${{fails#error: }}\"; exit; }}\n\
-         if take; then tell back \"$w\"; else tell down \"$w\"; fi"
+         w=$(heard) why=${{fails#error: }}\n\
+         [ -z \"$why\" ] || w=\"$w\nerror: $why\"\n\
+         e=\n\
+         if [ -f \"$f\" ] && [ \"$(cksum < \"$f\")\" != \"$put\" ]; then\n\
+           e=\"${{b%.bak}}-edited.bak\"\n\
+           ln -f \"$f\" \"$e\" 2>/dev/null || cp -a \"$f\" \"$e\"\n\
+         fi\n\
+         mv -f \"$b\" \"$f\" || {{ [ -f \"$b\" ] || b=; tell stuck \"$w\"; exit; }}\n\
+         b=$e\n\
+         if take; then tell back \"$w\"\n\
+         elif [ -z \"$why\" ]; then if [ -n \"$fails\" ]; then tell back \"$w\"; else tell down \"$w\"; fi\n\
+         else tell unsure \"error: Haldir could not be told to read its file again: $why\"; fi"
     )
 }
 
@@ -373,21 +407,22 @@ fn keep(ready: &Ready) -> String {
         "p=$(readlink -f {binary}) && [ -f \"$p\" ] || {{ tell refused 'error: the program is not there'; exit; }}\n\
          k=\"$p.haldir-dashboard\"\n\
          trap 'rm -f \"$l\" \"$k\" \"$k.prev\" \"$k.new\"' EXIT\n\
-         ln -f \"$p\" \"$k\" 2>/dev/null || cp -p \"$p\" \"$k\" || {{ tell refused 'error: the present program cannot be kept'; exit; }}\n",
+         ln -f \"$p\" \"$k\" 2>/dev/null || cp -a \"$p\" \"$k\" || {{ tell refused 'error: the present program cannot be kept'; exit; }}\n",
         binary = quote(ready.at.binary.as_str()),
     )
 }
 
+/// Going back restores the previous program too: the updater puts the present one in its place.
 fn update(ready: &Ready, to: &str) -> String {
     format!(
         "{keep}\
-         [ ! -f \"$p.prev\" ] || cp -p \"$p.prev\" \"$k.prev\"\n\
-         back() {{ mv -f \"$k\" \"$p\"; [ ! -f \"$k.prev\" ] || mv -f \"$k.prev\" \"$p.prev\"; }}\n\
+         [ ! -f \"$p.prev\" ] || cp -a \"$p.prev\" \"$k.prev\" || {{ tell refused 'error: the previous program cannot be kept'; exit; }}\n\
+         back() {{ cmp -s \"$k\" \"$p\" || mv -f \"$k\" \"$p\"; if [ -f \"$k.prev\" ]; then mv -f \"$k.prev\" \"$p.prev\"; else rm -f \"$p.prev\"; fi; }}\n\
          w=$(limited 300 \"$p\" update --version {to} --json 2>&1)\n\
          c=$?\n\
          if [ $c != 0 ]; then\n\
            [ $c != 124 ] || w='error: the download took more than five minutes'\n\
-           cmp -s \"$k\" \"$p\" || back\n\
+           back\n\
            tell refused \"$w\"; exit\n\
          fi\n\
          if begin; then tell done ''; exit; fi\n\
@@ -399,11 +434,15 @@ fn update(ready: &Ready, to: &str) -> String {
     )
 }
 
-/// The program that is replaced becomes the previous one, so that this can be undone too.
-fn rollback(ready: &Ready) -> String {
+/// The program that is replaced becomes the previous one, so that this can be undone too. For the
+/// same reason it must still be the version in the plan: another step back leads forward again.
+fn rollback(ready: &Ready, to: &str) -> String {
     format!(
         "{keep}\
-         cp -p \"$p.prev\" \"$k.new\" && mv -f \"$k.new\" \"$p\" || {{ tell refused 'error: the previous program cannot be copied'; exit; }}\n\
+         v=$(limited 10 \"$p.prev\" --version 2>/dev/null)\n\
+         v=${{v#haldir }}\n\
+         [ \"${{v#v}}\" = {to} ] || {{ tell refused 'error: the previous version on the node is another one by now'; exit; }}\n\
+         cp -a \"$p.prev\" \"$k.new\" && mv -f \"$k.new\" \"$p\" || {{ tell refused 'error: the previous program cannot be copied'; exit; }}\n\
          if begin; then\n\
            ! limited 10 \"$k\" --version >/dev/null 2>&1 || mv -f \"$k\" \"$p.prev\"\n\
            tell done ''; exit\n\
@@ -412,15 +451,17 @@ fn rollback(ready: &Ready) -> String {
          mv -f \"$k\" \"$p\"\n\
          if begin; then tell back \"$w\"; else tell down \"$w\"; fi",
         keep = keep(ready),
+        to = quote(to),
     )
 }
 
 /// `haldir reload` signals the first Haldir it finds, which can be another one. This one is told
-/// by its configuration. Of `sudo haldir run` and what it started only the last is Haldir.
+/// by its configuration. Of `sudo haldir run` and what it started only the last is Haldir. Busybox
+/// has a `ps` with fewer options, which shows every process as it is.
 fn one(ready: &Ready) -> String {
     format!(
         "one() {{\n\
-           set -- $(ps -axo pid=,ppid=,args= | H={} awk '\n\
+           set -- $({{ ps -axo pid=,ppid=,args= 2>/dev/null || ps -o pid,ppid,args; }} | H={} awk '\n\
              index($0, ENVIRON[\"H\"]) && / run / && !index($0, \"ENVIRON\") {{ own[$1]; up[$2] }}\n\
              END {{ for (p in own) if (!(p in up)) print p }}')\n\
            [ $# = 1 ] || {{ echo 'error: it is not clear which process is this Haldir, so reload it by hand' >&2; return 1; }}\n\

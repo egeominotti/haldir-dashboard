@@ -70,3 +70,66 @@ async fn every_certificate_a_node_ever_had_is_known() {
     let left = fs::read_dir(home.path().join(".haldir/mesh")).unwrap();
     assert!(!left.filter_map(Result::ok).any(|f| f.file_name().to_string_lossy().starts_with(".serial")));
 }
+
+fn home_with_haldir(bin: std::path::PathBuf) -> tempfile::TempDir {
+    let home = temp_dir();
+    let programs = home.path().join(".haldir/bin");
+    fs::create_dir_all(&programs).unwrap();
+    std::os::unix::fs::symlink(fs::canonicalize(bin).unwrap(), programs.join("haldir")).unwrap();
+    home
+}
+
+/// It is the only place that knows which certificates must be refused.
+#[tokio::test]
+async fn a_list_of_members_that_cannot_be_read_is_never_replaced() {
+    let Some(bin) = haldir_bin() else { return };
+    let home = home_with_haldir(bin);
+    let keys = Keys::new(home.path());
+    keys.make(&[member("192.0.2.1")]).await.unwrap();
+    let list = home.path().join(".haldir/mesh/members.json");
+    fs::write(&list, "{ \"issued\": ").unwrap();
+    for why in [
+        keys.make(&[member("192.0.2.2")]).await.unwrap_err(),
+        keys.retire("aurora").await.unwrap_err(),
+        keys.serials("aurora").await.unwrap_err(),
+    ] {
+        assert!(why.contains("members.json"), "{why}");
+    }
+    assert_eq!(fs::read_to_string(&list).unwrap(), "{ \"issued\": ");
+}
+
+/// Haldir writes one file after the other, and can be stopped between two of them.
+#[tokio::test]
+async fn an_authority_that_was_made_halfway_is_made_again() {
+    let Some(bin) = haldir_bin() else { return };
+    let home = home_with_haldir(bin);
+    let keys = Keys::new(home.path());
+    let mesh = home.path().join(".haldir/mesh");
+    keys.make(&[member("192.0.2.1")]).await.unwrap();
+    let first = keys.authority();
+    // As it is on disk when that happens: nobody was written down as a member yet.
+    for missing in ["members.json", "haldir-peer.key"] {
+        fs::remove_file(mesh.join(missing)).unwrap();
+    }
+    keys.make(&[member("192.0.2.1")]).await.unwrap();
+    assert!(keys.papers("aurora").is_ok());
+    assert_eq!(fs::read_to_string(mesh.join("peer-ca.crt.unfinished")).ok(), first, "it could be somebody's");
+    // Once somebody has a certificate, the authority behind it is never replaced.
+    let authority = keys.authority();
+    fs::remove_file(mesh.join("haldir-peer.key")).unwrap();
+    let _ = keys.make(&[member("192.0.2.2")]).await;
+    assert_eq!(keys.authority(), authority);
+}
+
+#[tokio::test]
+async fn two_dashboards_make_certificates_in_turns() {
+    let Some(bin) = haldir_bin() else { return };
+    let home = home_with_haldir(bin);
+    let (one, other) = (Keys::new(home.path()), Keys::new(home.path()));
+    let borea = [toml::from_str("node = \"borea\"\naddress = \"192.0.2.2\"").unwrap()];
+    let aurora = [member("192.0.2.1")];
+    let (a, b) = tokio::join!(one.make(&aurora), other.make(&borea));
+    a.unwrap();
+    b.unwrap();
+    assert_eq!((one.addresses("aurora").len(), one.addresses("borea").len()), (1, 1));
+}

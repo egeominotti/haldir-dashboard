@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use ::toml_edit::{Array, DocumentMut, Item, Value, value};
 
+use super::rows::Rows;
 use super::target::Target;
 use super::{catalogue, form};
 
@@ -33,22 +34,19 @@ pub fn allowed(text: &str) -> Vec<Target> {
 pub fn allow(text: &str, who: Target) -> Edited {
     let mut doc = open(text)?;
     let list = allowlist(&mut doc)?;
-    // With one entry per line, the new one gets its own line too.
-    let before = list.iter().last().and_then(|v| v.decor().prefix()).and_then(|p| p.as_str());
-    let before = before.map(str::to_owned).filter(|p| p.contains('\n') && !p.contains('#'));
-    let mut entry = Value::from(who.network().to_string());
-    match before {
-        Some(prefix) => entry.decor_mut().set_prefix(prefix),
-        None if !list.is_empty() => entry.decor_mut().set_prefix(" "),
-        None => {}
-    }
-    list.push_formatted(entry);
+    let old = Rows::read(list);
+    let mut rows = old.rows.clone();
+    rows.push(old.new_row(who.network().to_string().into()));
+    old.write(rows, list);
     Ok(doc.to_string())
 }
 
 pub fn disallow(text: &str, who: Target) -> Edited {
     let mut doc = open(text)?;
-    allowlist(&mut doc)?.retain(|entry| target(entry) != Some(who));
+    let list = allowlist(&mut doc)?;
+    let old = Rows::read(list);
+    let rows = old.rows.iter().filter(|row| target(&row.value) != Some(who)).cloned().collect();
+    old.write(rows, list);
     Ok(doc.to_string())
 }
 
@@ -181,6 +179,25 @@ mod tests {
         let new = allow("[http]\nenabled = true\n", t("192.0.2.1")).unwrap();
         assert_eq!(allowed(&new), [t("192.0.2.1")], "{new}");
         assert!(allow("allowlist_cidrs = 3", t("192.0.2.1")).is_err());
+    }
+
+    #[test]
+    fn a_comment_stays_with_its_address() {
+        let list = |lines: &str| format!("allowlist_cidrs = [\n{lines}]\n");
+        let old = list(
+            "  # ours\n  \"10.0.0.0/8\", # office\n  \"192.0.2.1/32\", # bob\n  \"192.0.2.2/32\" # alice\n",
+        );
+        let without = |who: &str| disallow(&old, t(who)).unwrap();
+        assert_eq!(without("192.0.2.1"), old.replace("  \"192.0.2.1/32\", # bob\n", ""));
+        assert_eq!(without("10.0.0.0/8"), old.replace("  # ours\n  \"10.0.0.0/8\", # office\n", ""));
+        assert_eq!(
+            without("192.0.2.2"),
+            old.replace("  \"192.0.2.2/32\" # alice\n", "").replace("1/32\",", "1/32\"")
+        );
+        assert_eq!(
+            allow(&old, t("192.0.2.3")).unwrap(),
+            old.replace("# alice\n", "# alice\n  \"192.0.2.3/32\"\n").replace("2/32\" #", "2/32\", #")
+        );
     }
 
     #[test]

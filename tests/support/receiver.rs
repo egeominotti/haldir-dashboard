@@ -97,9 +97,13 @@ fn serve(stream: TcpStream, shared: &Shared) {
 impl Drop for Receiver {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(("127.0.0.1", self.port));
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        // One connection wakes it up. On a busy computer that can fail, and it would be waited for for ever.
+        for _ in 0..250 {
+            if self.thread.as_ref().is_none_or(std::thread::JoinHandle::is_finished) {
+                return;
+            }
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }

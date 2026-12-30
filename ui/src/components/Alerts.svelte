@@ -1,6 +1,7 @@
 <script lang="ts">
   import { explain, get, post, put } from '../lib/api';
   import { plural, stamp } from '../lib/format';
+  import { once } from '../lib/load.svelte';
   import { fleet } from '../lib/store.svelte';
   import type { AlertSettings } from '../lib/types';
 
@@ -9,7 +10,10 @@
   let busy = $state<string | null>(null);
   let problem = $state<string | null>(null);
   let said = $state<string[]>([]);
-  get<AlertSettings>('/api/alerts').then((a) => (now = a), (err) => (problem = explain(err)));
+  const saved = once(() => get<AlertSettings>('/api/alerts'));
+  $effect(() => {
+    [now, problem] = [saved.value, saved.error];
+  });
 
   async function work(name: string, run: () => Promise<string[]>) {
     busy = name;

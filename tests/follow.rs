@@ -539,3 +539,66 @@ fn a_new_log_that_may_not_be_read_is_noticed() {
         session.close();
     });
 }
+
+/// A power cut right after a rotation leaves the first line without its end, and the next one is
+/// behind it.
+#[test]
+fn a_first_line_cut_inside_its_time_does_not_hide_the_log() {
+    everywhere(|shell, dir| {
+        for cut in ["{\"timestamp\":\"2026-12-24T13:2", "{\"timestamp\":\"2026-12-24T13:20:48.062139Z"] {
+            let dir = dir.join(cut.len().to_string());
+            fs::create_dir(&dir).unwrap();
+            let mut log = Log::new(&dir, 100_000, 5);
+            log.raw(cut.as_bytes());
+            log.append(3, 60_000);
+            let mut tail = Tail::new("n");
+            let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+            let steps = session.read(&mut tail);
+            assert_eq!(numbers(&steps), [1, 2, 3]);
+            assert!(from(&steps).is_some());
+            log.append(1, 0);
+            assert_eq!(numbers(&session.step(&mut tail)), [4]);
+            session.close();
+            log.append(1, 0);
+            let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+            let steps = session.read(&mut tail);
+            assert_eq!((numbers(&steps), from(&steps)), (vec![5], None));
+            session.close();
+        }
+    });
+}
+
+/// The space of a log that was compressed and removed is free only once nobody has it open.
+#[test]
+fn an_old_log_is_not_kept_open() {
+    everywhere(|shell, dir| {
+        let mut log = Log::new(dir, u64::MAX, 5);
+        log.append(2, 60_000);
+        log.rotate();
+        log.append(2, 60_000);
+        let mut tail = Tail::new("n");
+        let mut session = Session::open(shell, &mut tail, &log, BUDGET);
+        assert_eq!(numbers(&session.read(&mut tail)), range(1, 4));
+        let open = |session: &Session| {
+            let pid = session.child.id().to_string();
+            let mut list = Command::new("lsof");
+            list.args(["-n", "-P", "-p", &pid]);
+            if Path::new("/proc/self/fd").exists() {
+                list = Command::new("ls");
+                list.args(["-l", &format!("/proc/{pid}/fd")]);
+            }
+            let text = String::from_utf8(list.output().unwrap().stdout).unwrap();
+            let mut files: Vec<_> =
+                text.lines().filter_map(|l| l.split("audit.jsonl").nth(1)).map(str::to_owned).collect();
+            files.dedup();
+            files
+        };
+        assert_eq!(open(&session), [""], "the log and nothing else");
+        log.append(1, 0);
+        log.rotate();
+        log.append(1, 0);
+        assert_eq!(numbers(&session.step(&mut tail)), [5, 6]);
+        assert_eq!(open(&session), [""], "after a rotation");
+        session.close();
+    });
+}

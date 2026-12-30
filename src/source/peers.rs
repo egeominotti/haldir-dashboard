@@ -7,6 +7,7 @@ use std::sync::{Mutex, PoisonError};
 use serde::Deserialize;
 
 use super::bans::place;
+use crate::actions::target::Target;
 use crate::parse::clean;
 
 /// Haldir's own identifier of each node, and its name in the dashboard.
@@ -75,10 +76,18 @@ pub fn host(url: &str) -> &str {
     }
 }
 
+/// The wider blocks a peer still has, which this node may know nothing of. Only from 0.3.15.
+fn blocks_around(detail: &str) -> String {
+    let named = detail.split_once("still blocked by the ban of ").map_or("", |(_, nets)| nets);
+    let nets: Vec<_> = named.split(", ").take_while(|net| Target::parse(net).is_ok()).collect();
+    nets.join(", ")
+}
+
 /// Why a peer did not do its part, in place of the words of the network library.
 pub fn plain_reason(detail: &str) -> String {
     let lower = detail.to_ascii_lowercase();
     let has = |sign: &str| lower.contains(sign);
+    let around = blocks_around(&lower);
     if let Some((_, places)) = lower.split_once("not lifted yet by ") {
         // It took the order. A service of its own did not.
         let names = places.split("; ").filter_map(|one| one.split(':').next());
@@ -86,7 +95,14 @@ pub fn plain_reason(detail: &str) -> String {
         let names: Vec<_> =
             names.map(|n| (n, place(n))).filter(|(n, name)| n != name).map(|(_, n)| n).collect();
         let who = if names.is_empty() { "something there".into() } else { names.join(", ") };
-        format!("it lifted the block, but {who} there still has it")
+        let first = if around.is_empty() {
+            "it lifted the block, but".into()
+        } else {
+            format!("the block of {around} there covers it too, and")
+        };
+        format!("{first} {who} there still has it")
+    } else if !around.is_empty() {
+        format!("the block of {around} there covers it too")
     } else if has("403") {
         "it refuses this node: its certificate was revoked, or its address is not allowed there".into()
     } else if has("401") || has("signature") {
@@ -114,6 +130,14 @@ mod tests {
         let told = plain_reason(said);
         assert_eq!(told, "it lifted the block, but Cloudflare, CrowdSec there still has it");
         assert!(plain_reason("HTTP 403").contains("refuses this node"));
+        // From 0.3.15 a peer also names what is wider and counts what is inside.
+        let both = "HTTP 200, still blocked by the ban of 2001:db8:403::/48, 203.0.113.0/24, not lifted yet by crowdsec_lapi: timed out, 2 ban(s) inside it still apply";
+        assert_eq!(
+            plain_reason(both),
+            "the block of 2001:db8:403::/48, 203.0.113.0/24 there covers it too, and CrowdSec there still has it"
+        );
+        let wider = "HTTP 200, still blocked by the ban of 2001:db8:403::/48, 1 ban(s) inside it still apply";
+        assert_eq!(plain_reason(wider), "the block of 2001:db8:403::/48 there covers it too");
         assert!(plain_reason("HTTP 401").contains("shared key"));
     }
 

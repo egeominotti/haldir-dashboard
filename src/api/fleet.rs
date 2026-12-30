@@ -7,6 +7,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use futures_util::future::join_all;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -120,10 +121,14 @@ pub async fn mesh_start(State(app): State<App>) -> Json<MeshStart> {
 }
 
 pub async fn campaigns(State(app): State<App>) -> Json<Vec<Answer>> {
-    let mut answers = ask_all(&app, &ReadCommand::Report { hours: 24, rows: ROWS }).await;
-    for answer in &mut answers {
-        answer.data = answer.data.as_mut().and_then(|d| d.get_mut("coordinated_campaigns")).map(Value::take);
+    /// The rest of a report can take a hundred megabytes for each node, and is skipped.
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Report {
+        coordinated_campaigns: Option<Value>,
     }
+    let command = ReadCommand::Report { hours: 24, rows: ROWS };
+    let answers = ask_all_for(&app, &command, |report: Report| report.coordinated_campaigns).await;
     Json(answers)
 }
 
@@ -164,20 +169,36 @@ pub(super) async fn source(app: &App, id: &str) -> Result<Arc<Source>, ApiError>
 }
 
 async fn ask(source: &Source, command: &ReadCommand) -> Result<Value, SourceError> {
-    let text = source.query(command).await?;
-    let mut value = serde_json::from_str(&text)
-        .map_err(|_| SourceError::Unavailable("The node answered with something that is not JSON.".into()))?;
+    let mut value = read(source, command).await?;
     cleaned(&mut value);
     Ok(value)
 }
 
+async fn read<T: DeserializeOwned>(source: &Source, command: &ReadCommand) -> Result<T, SourceError> {
+    let text = source.query(command).await?;
+    serde_json::from_str(&text)
+        .map_err(|_| SourceError::Unavailable("The node answered with something that is not JSON.".into()))
+}
+
 async fn ask_all(app: &App, command: &ReadCommand) -> Vec<Answer> {
+    ask_all_for(app, command, Some).await
+}
+
+/// Only a part of each answer.
+async fn ask_all_for<T: DeserializeOwned>(
+    app: &App,
+    command: &ReadCommand,
+    part: fn(T) -> Option<Value>,
+) -> Vec<Answer> {
     let mut sources: Vec<(String, Arc<Source>)> =
         app.sources.read().await.iter().map(|(id, s)| (id.clone(), Arc::clone(s))).collect();
     sources.sort_by(|a, b| a.0.cmp(&b.0));
     join_all(sources.into_iter().map(|(node, source)| async move {
-        match ask(&source, command).await {
-            Ok(data) => Answer { node, ok: true, error: None, data: Some(data) },
+        match read(&source, command).await.map(part) {
+            Ok(mut data) => {
+                data.iter_mut().for_each(cleaned);
+                Answer { node, ok: true, error: None, data }
+            }
             Err(err) => Answer { node, ok: false, error: Some(err.to_string()), data: None },
         }
     }))

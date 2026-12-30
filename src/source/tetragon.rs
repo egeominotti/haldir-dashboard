@@ -162,7 +162,8 @@ fn read(said: &str) -> Room {
     Room { problem, tight: number("memory").filter(|memory| *memory < TIGHT), log: one("log").is_some() }
 }
 
-/// `clean` takes away what came from here. `$w` is a private directory on the same disk.
+/// `clean` takes away what came from here. `$w` is a private directory on the same disk. An empty mark
+/// says that only a part is left, so what stops halfway can be done again. It needs no space.
 fn common() -> String {
     format!(
         r#"umask 022
@@ -172,8 +173,8 @@ trap '' HUP PIPE
 {OURS}answers() {{ limited 30 tetra tracingpolicy list >/dev/null 2>&1; }}
 clean() {{
   systemctl disable --now --quiet tetragon 2>/dev/null
-  rm -f "$U" /usr/local/bin/tetragon /usr/local/bin/tetra
-  mv "$L" "$w/old" || return 1
+  true 2>/dev/null > "$L/.haldir-dashboard"
+  rm -f "$U" /usr/local/bin/tetragon /usr/local/bin/tetra 2>/dev/null && mv "$L" "$w/old" || return 1
   systemctl daemon-reload
   systemctl reset-failed tetragon 2>/dev/null
   if ! mountpoint -q /run/tetragon/cgroup2 || umount /run/tetragon/cgroup2; then rm -rf /run/tetragon; fi
@@ -605,6 +606,34 @@ pub(super) mod tests {
         let files = server.files();
         assert!(files.contains(&"enabled".to_owned()), "{files:?}");
         assert!(!files.iter().any(|f| f.contains(".haldir-dashboard.")), "{files:?}");
+    }
+
+    /// The server went down, or a file could not be deleted: it can be done again.
+    #[test]
+    fn an_interrupted_removal_can_be_repeated() {
+        for (program, real) in [("rm", "/bin/rm"), ("mv", "/bin/mv")] {
+            let server = Server::new(&format!("cut-{program}"));
+            assert_eq!(server.run(&install()), None);
+            // Ends the script in the middle, as a power cut does.
+            let cut = "case \"$*\" in *usr/local/bin/tetra|*lib/tetragon\\ *) kill -9 $PPID; exit 1;; esac";
+            server.program(program, &format!("{cut}; exec {real} \"$@\""));
+            assert!(server.run(&remove()).is_some());
+            std::fs::remove_file(server.0.join("fake").join(program)).unwrap();
+            assert_eq!(server.run(&remove()), None, "{program}");
+            assert_eq!(server.files(), [""; 0]);
+        }
+
+        let server = Server::new("kept");
+        assert_eq!(server.run(&install()), None);
+        server.program(
+            "rm",
+            "case \"$*\" in *usr/local/bin/tetra) /bin/rm \"$2\" \"$3\"; exit 1;; esac; exec /bin/rm \"$@\"",
+        );
+        let said = server.run(&remove()).unwrap();
+        assert!(said.contains("cannot be taken away"), "{said}");
+        std::fs::remove_file(server.0.join("fake/rm")).unwrap();
+        assert_eq!(server.run(&remove()), None);
+        assert_eq!(server.files(), [""; 0]);
     }
 
     #[test]

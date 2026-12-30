@@ -199,6 +199,14 @@ fn a_file_that_cannot_be_saved_is_told_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn who_takes_a_message_and_says_nothing_is_not_taken_for_unreachable() {
+    let receiver = Receiver::start();
+    receiver.answer(200, "ok", Duration::from_secs(22));
+    let outcome = webhook(&receiver.url("x")).send(&lost("aurora", ""), 0).await;
+    assert!(matches!(outcome, Outcome::Unanswered(_)), "{outcome:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_server_of_its_own_is_not_named() {
     let hook = webhook("https://alerts.private-name.invalid/x");
     let Outcome::Later(why) = hook.send(&lost("aurora", ""), 0).await else { panic!("nobody is there") };
