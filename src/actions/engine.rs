@@ -163,7 +163,10 @@ impl Engine {
                 out.push(self.step(&action, step, &at).await);
             }
         }
-        if out.iter().all(|o| o.status == Status::Done) {
+        // Where one node may refuse the certificate of who leaves, nobody may hand it out again.
+        let begun = matches!(action, Action::Unlink { .. })
+            && out.iter().any(|o| matches!(o.status, Status::Done | Status::Unconfirmed));
+        if begun || out.iter().all(|o| o.status == Status::Done) {
             self.finish(&action, &steps, &mut out).await;
         }
         out.extend(left);

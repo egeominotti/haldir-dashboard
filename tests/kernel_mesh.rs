@@ -5,9 +5,12 @@ mod support;
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
+use haldir_dashboard::actions::Status;
+use haldir_dashboard::actions::engine::Engine;
 use haldir_dashboard::keys::{Keys, Member};
-use support::{haldir_bin, temp_dir};
+use support::{Dashboard, Haldir, Sshd, configure, haldir_bin, temp_dir};
 
 fn member(node: &str, address: &str) -> Member {
     toml::from_str(&format!("node = \"{node}\"\naddress = \"{address}\"")).unwrap()
@@ -104,4 +107,69 @@ async fn a_certificate_that_was_cut_off_is_made_again() {
     keys.make(std::slice::from_ref(&moved)).await.unwrap();
     assert!(keys.is_current(&moved, &keys.papers("aurora").unwrap().certificate));
     assert_eq!(keys.serials("aurora").await.unwrap().unwrap().len(), 2);
+}
+
+/// The second node of three fails while one is taken out. The first refuses its certificate already, so
+/// it must get another one when it comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_was_half_taken_out_can_come_back() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let haldir = Haldir::start(&bin, dir.path());
+    let text = fs::read_to_string(&haldir.config).unwrap();
+    let peer = |n: u8| format!("\"https://192.0.2.{n}:9092/_haldir/ingest/peer-sync\"");
+    let secret = "peer_secret_env = \"HALDIR_PEER_SECRET\"";
+    let urls = format!("[enforce]\n{secret}\npeer_urls = [{}, {}]\n", peer(3), peer(4));
+    fs::write(&haldir.config, text.replacen("[enforce]\n", &urls, 1)).unwrap();
+    haldir.reload_and_wait();
+    let keys = computer(&bin, dir.path());
+    let cirrus = member("cirrus", "192.0.2.3");
+    keys.make(&[member("aurora", "192.0.2.2"), cirrus.clone()]).await.unwrap();
+    let refused = keys.serials("cirrus").await.unwrap().unwrap();
+
+    let mut sshd = Sshd::start(dir.path());
+    // A systemd that runs this Haldir, and starts it again in no time.
+    let systemctl = format!(
+        "echo x >> {starts}\ncase \"$*\" in\n\
+         *ExecStart*) echo LoadState=loaded; echo \"User=$(id -un)\"\n\
+           echo 'ExecStart={{ path={bin} ; argv[]={bin} run --config {config} ; }}';;\n\
+         show*) echo ActiveState=active; echo SubState=running;;\n\
+         esac",
+        starts = dir.path().join("starts").display(),
+        bin = bin.display(),
+        config = haldir.config.display()
+    );
+    let sudo = "while [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"";
+    sshd.programs(&[("systemctl", &systemctl), ("sudo", sudo), ("runuser", "shift 3; exec \"$@\"")]);
+    configure(dir.path(), "aurora", &haldir);
+    // Another name for the same server: what the first step writes, the second one does not expect.
+    for (file, name) in [("ssh_config", "Host "), (".haldir/dashboard.toml", "host = \"")] {
+        let file = dir.path().join(file);
+        let text = fs::read_to_string(&file).unwrap();
+        let more = if name == "Host " {
+            text.replace("Host aurora", "Host aurora borea")
+        } else {
+            let node = text.split_once("[[nodes]]").unwrap().1.replace("aurora", "borea");
+            format!("{text}[[nodes]]{node}")
+        };
+        fs::write(&file, more).unwrap();
+    }
+    let dashboard = Dashboard::open(dir.path()).await;
+    let mut nodes = Vec::new();
+    for name in ["aurora", "borea"] {
+        dashboard.live(name).await;
+        nodes.push((name.to_owned(), dashboard.source(name).await));
+    }
+    let engine = Arc::new(Engine::new(dashboard.fleet.clone(), Some(dir.path())));
+    let action = serde_json::json!({"do": "unlink", "node": "cirrus", "address": "192.0.2.3"});
+    let plan = engine.prepare(serde_json::from_value(action).unwrap(), nodes).await.unwrap();
+    let out = engine.run(plan["id"].as_str().unwrap()).await.unwrap();
+    let ends: Vec<_> = out.iter().map(|o| o.status).collect();
+    assert_eq!(ends, [Status::Done, Status::Failed], "{out:?}");
+    assert!(fs::read_to_string(&haldir.config).unwrap().contains(&refused[0]));
+
+    assert_eq!(keys.retired(), refused, "one node refuses it, so nobody may get it again");
+    keys.make(std::slice::from_ref(&cirrus)).await.unwrap();
+    assert!(!refused.contains(&keys.serials("cirrus").await.unwrap().unwrap()[0]));
+    dashboard.nodes.close().await;
 }
