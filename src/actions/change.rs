@@ -19,16 +19,7 @@ impl Step {
                 "Sentinel is experimental. The dashboard does not run it on an enforcing node.".into()
             );
         }
-        if let Some((from, ban)) = &self.at_risk
-            && !next.walls().is_empty()
-            && !toml_edit::allowed(&next.text).iter().any(|net| net.network().contains(from))
-        {
-            return Err(format!(
-                "{ban} is blocked there and includes {from}, the address this dashboard connects from: {} would \
-                 cut the connection to the whole server. Unblock it or never block {from} first.",
-                next.walls().join(" and ")
-            ));
-        }
+        self.stays_connected(&next)?;
         // The keys of a mesh reach the node only after a yes, so their files are not there yet.
         if self.join.is_none()
             && let Some(node) = self.source.remote()

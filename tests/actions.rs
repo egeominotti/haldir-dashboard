@@ -726,3 +726,55 @@ async fn a_file_that_broke_after_the_plan_does_not_stop_haldir() {
     assert!(out.text.ends_with("Nothing was done."), "{}", out.text);
     dashboard.nodes.close().await;
 }
+
+/// The address this dashboard comes from must not end behind the firewall of a node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_firewall_does_not_cut_off_this_dashboard() {
+    let Some(bin) = haldir_bin() else { return };
+    let dir = temp_dir();
+    let haldir = Haldir::start(&bin, dir.path());
+    let starts = dir.path().join("starts");
+    fs::write(&starts, "").unwrap();
+    let mut sshd = Sshd::start(dir.path());
+    sshd.programs(&[("systemctl", &systemctl(&bin, &haldir, &starts, "true")), ("sudo", SUDO)]);
+    let text = fs::read_to_string(&haldir.config).unwrap();
+    let walls = text.replace("firewall_backend = \"none\"", "firewall_backend = \"pf\"");
+    let walls = walls.replace("firewall_dry_run = true", "firewall_dry_run = false");
+    let mine = walls.replace("allowlist_cidrs = []", "allowlist_cidrs = [\"127.0.0.1/32\"]");
+    assert!(mine.contains("127.0.0.1/32") && walls.contains("dry_run = false") && walls.contains("\"pf\""));
+    let (dashboard, desk) = far_desk(dir.path(), &haldir).await;
+    let problem = async |config: &str, version: &str, action: Value| {
+        fs::write(&haldir.config, config).unwrap();
+        dashboard.fleet.update_node("aurora", |n| (n.unread, n.version) = (true, Some(version.into())));
+        let step = desk.plan(&["aurora"], action).await["steps"][0].take();
+        step["problem"].as_str().unwrap_or_default().to_owned()
+    };
+
+    // Before 0.3.8 the firewall got the whole network, whoever was never blocked inside it.
+    let ban = json!({"do": "ban", "target": "127.0.0.0/8", "secs": 600});
+    assert!(problem(&walls, "0.3.18", ban.clone()).await.contains("would cut the connection"));
+    assert_eq!(problem(&mine, "0.3.18", ban.clone()).await, "");
+    let why = problem(&mine, "0.3.7", ban).await;
+    assert!(why.contains("would cut the connection") && why.contains("0.3.8"), "{why}");
+
+    // Somebody turned the firewall on in the file, and Haldir has not read it yet.
+    let blocked = || {
+        let ban = haldir_dashboard::model::Ban {
+            node: Arc::from("aurora"),
+            session: None,
+            kind: "cidr".into(),
+            target: "127.0.0.0/8".into(),
+            verdict: haldir_dashboard::model::Verdict::Dropped,
+            expires: None,
+        };
+        dashboard.fleet.set_bans("aurora", vec![ban]);
+    };
+    blocked();
+    let why = problem(&walls, "0.3.18", json!({"do": "restart"})).await;
+    assert!(why.contains("would cut the connection"), "{why}");
+    blocked();
+    assert_eq!(problem(&mine, "0.3.18", json!({"do": "restart"})).await, "");
+    blocked();
+    assert_eq!(problem(&text, "0.3.18", json!({"do": "restart"})).await, "");
+    dashboard.nodes.close().await;
+}
