@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, copy, sink};
 use tokio::process::{Child, Command};
 
 use crate::config::UserName;
@@ -121,27 +121,29 @@ impl Shell {
             };
             (out, error, start, lost)
         };
-        let (out, error, start, lost) =
+        let (mut out, error, start, lost) =
             tokio::time::timeout(limit, work).await.map_err(|_| "a command took too long".to_owned())?;
-        Ok(Output {
-            started: start.is_some(),
-            lost,
-            before: out
-                .get(..start.map_or(out.len(), |at| at - START.len() - 1))
-                .unwrap_or_default()
-                .to_owned(),
-            text: start.and_then(|at| out.get(at..)).unwrap_or_default().to_owned(),
-            error,
-        })
+        let (before, text) = match start {
+            Some(at) => {
+                let before = out.get(..at - START.len() - 1).unwrap_or_default().to_owned();
+                // A report can have many megabytes: it is not copied.
+                out.drain(..if out.is_char_boundary(at) { at } else { out.len() });
+                (before, out)
+            }
+            None => (out, String::new()),
+        };
+        Ok(Output { started: start.is_some(), lost, before, text, error })
     }
 }
 
 async fn collect(pipe: Option<impl AsyncRead + Unpin>, limit: u64) -> String {
     let mut bytes = Vec::new();
-    if let Some(pipe) = pipe {
-        let _ = pipe.take(limit).read_to_end(&mut bytes).await;
+    if let Some(mut pipe) = pipe {
+        let _ = (&mut pipe).take(limit).read_to_end(&mut bytes).await;
+        // What nobody reads any more ends in the middle of its work.
+        let _ = copy(&mut pipe, &mut sink()).await;
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    String::from_utf8(bytes).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
 /// An `ssh` that can only use an open connection. Without `ProxyCommand` it would quietly open a
@@ -153,4 +155,24 @@ pub fn client(control: &Path) -> Command {
         .args(["-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-S"])
         .arg(control);
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_command_with_much_to_complain_about_goes_on_to_its_end() {
+        let script = "i=0\nwhile [ $i -lt 3000 ]; do echo 'warning: one more row that cannot be read' >&2; i=$((i + 1)); done\necho done";
+        let output = Shell::Local.run(&RunAs::Myself, script, Duration::from_secs(5)).await;
+        assert_eq!(output.map(|o| (o.text, o.error.len())), Ok(("done\n".to_owned(), 64 << 10)));
+    }
+
+    #[tokio::test]
+    async fn the_answer_begins_where_the_script_does() {
+        for (script, text) in [("printf 'a\\303b'", "a\u{fffd}b"), ("echo é", "é\n"), ("exit", "")] {
+            let output = Shell::Local.run(&RunAs::Myself, script, Duration::from_secs(5)).await.unwrap();
+            assert_eq!((output.started, &*output.text, &*output.before), (true, text, ""), "{script}");
+        }
+    }
 }

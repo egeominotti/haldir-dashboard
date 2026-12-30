@@ -2,6 +2,7 @@
 //! kernel and a ban by hand are only in its database, and so is how a fake service ended a visit.
 //! `haldir report` reads that database.
 
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
@@ -36,6 +37,13 @@ fn hours_since(last: u64, now: u64) -> u32 {
     u32::try_from(away.clamp(DAY, 7 * DAY)).unwrap_or(24)
 }
 
+/// When in each minute it is the turn of this node.
+fn turn(id: &str) -> Duration {
+    let mut hash = DefaultHasher::new();
+    id.hash(&mut hash);
+    Duration::from_millis(hash.finish() % millis(EVERY))
+}
+
 impl Watcher {
     pub(super) async fn recall(&self, signs: &Signs) -> Forever {
         while !signs.caught_up.load(Relaxed) {
@@ -46,7 +54,8 @@ impl Watcher {
         let mut told = self.catch_up().await;
         let (mut pause, mut last) = (PAUSE, Instant::now());
         let (mut skip, mut left) = (0, 0);
-        let mut tick = interval_at(last + EVERY, EVERY);
+        // Not all nodes at once: during an attack each of these answers takes tens of megabytes.
+        let mut tick = interval_at(last + turn(self.remote.id()), EVERY);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {

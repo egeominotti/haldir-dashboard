@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::task::JoinHandle;
@@ -78,6 +79,8 @@ impl Ssh {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
+            // With whatever it starts to get there, so that all of it can be ended.
+            .process_group(0)
             .kill_on_drop(true);
         let mut child = command.spawn().map_err(|err| match err.kind() {
             std::io::ErrorKind::NotFound => {
@@ -165,6 +168,17 @@ impl Ending {
             self.reader = None;
         }
         from_ssh(&self.said.text(), self.host.as_str(), &self.by_hand, self.open)
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        // A killed ssh cannot end its proxy command, which can wait for ever for a network that is gone.
+        // This is the signal it would send. There is no number once ssh has ended by itself.
+        let ssh = self.child.id().and_then(|id| Pid::from_raw(i32::try_from(id).ok()?));
+        if let Some(ssh) = ssh {
+            let _ = kill_process_group(ssh, Signal::HUP);
+        }
     }
 }
 

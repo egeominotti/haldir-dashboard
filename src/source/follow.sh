@@ -27,6 +27,12 @@ stamp() {
     s=${s%%\"*}
     ;;
   esac
+  # A line that a power cut left without its end has the next one right behind it.
+  case $s in
+  *[!0-9TZ:.-]*) s= ;;
+  ????-??-??T??:??:??*Z) ;;
+  *) s= ;;
+  esac
 }
 
 # The name of file $1 in $s. A cut or empty first line has no time: then a later one gives it.
@@ -73,6 +79,8 @@ pick() {
     n=$((n + 1))
     file=$path
     [ $n -eq 0 ] || file=$path.$n
+    # bash 3.2 would keep a copy of what is open now, one more at every rotation.
+    exec 5<&- 6<&-
     # Not in a function of its own: bash 3.2, which macOS has, crashes on that.
     if ! [ -r "$file" ] || ! command exec 5<"$file" || ! command exec 6<"$file"; then
       # During a rotation the log is missing for an instant.
@@ -204,6 +212,8 @@ while :; do
     again
   fi
   pick
+  # The space of an old log that is removed is free only once nobody has it open.
+  exec 4<&- 5<&- 6<&-
   printf '\n#at %s %s %s %s\n' "${id:--}" "$at" "$until" "$flag"
   cat <&3
   flag=ok since=

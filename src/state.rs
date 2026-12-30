@@ -150,15 +150,27 @@ impl Fleet {
         }
         let State { events: here, told, .. } = &mut *s;
         let (mut new, mut changed) = (Vec::new(), Vec::new());
+        // Seldom more than a few, among thousands during an attack.
+        let first = events.iter().map(|e| e.ts).min().unwrap_or(0).saturating_sub(SAME_MS);
+        let last = events.iter().map(|e| e.ts).max().unwrap_or(0) + SAME_MS;
+        let start = here.partition_point(|e| e.ts < first);
+        let near = here.range(start..).take_while(|e| e.ts <= last).enumerate();
+        let waiting: Vec<usize> =
+            near.filter(|(_, e)| told.contains(&e.id)).map(|(at, _)| start + at).collect();
         for event in events {
-            let start = here.partition_point(|e| e.ts < event.ts.saturating_sub(SAME_MS));
             let what = |e: &ThreatEvent| sign(e).map(|s| s.what);
-            let twin = here
-                .range_mut(start..)
-                .take_while(|e| e.ts <= event.ts + SAME_MS)
-                .filter(|e| told.contains(&e.id) && e.node == event.node && e.actor == event.actor)
-                .filter(|e| e.layer == event.layer && what(e) == what(&event))
-                .min_by_key(|e| e.ts.abs_diff(event.ts));
+            let near = event.ts.saturating_sub(SAME_MS);
+            let start = waiting.partition_point(|at| here.get(*at).is_some_and(|e| e.ts < near));
+            let twin = waiting
+                .iter()
+                .skip(start)
+                .filter_map(|at| Some((*at, here.get(*at)?)))
+                .take_while(|(_, e)| e.ts <= event.ts + SAME_MS)
+                .filter(|(_, e)| told.contains(&e.id) && e.node == event.node && e.actor == event.actor)
+                .filter(|(_, e)| e.layer == event.layer && what(e) == what(&event))
+                .min_by_key(|(_, e)| e.ts.abs_diff(event.ts))
+                .map(|(at, _)| at);
+            let twin = twin.and_then(|at| here.get_mut(at));
             if let Some(twin) = twin {
                 told.remove(&twin.id);
                 *twin = ThreatEvent { id: twin.id, ts: twin.ts, ..event };
@@ -211,25 +223,35 @@ impl Fleet {
             // The kernel is never in the log, so it is told also when there is none.
             let from = node.history_from;
             let known = |e: &ThreatEvent| from.map_or(e.layer == Layer::Kernel, |from| e.ts >= from);
+            // During an attack there are thousands of events around each one that is told.
+            let mut of_actor: HashMap<Arc<str>, Vec<usize>> = HashMap::new();
+            let first = told.iter().map(|e| e.ts).min().unwrap_or(0).saturating_sub(SAME_MS);
+            let start = s.events.partition_point(|e| e.ts < first);
+            for (at, event) in s.events.range(start..).enumerate().filter(|(_, e)| *e.node == *id) {
+                of_actor.entry(Arc::clone(&event.actor)).or_default().push(start + at);
+            }
             for event in told.into_iter().filter(known) {
                 let wanted = sign(&event).map(|s| s.what);
                 let near = event.ts.saturating_sub(SAME_MS);
-                let start = s.events.partition_point(|e| e.ts < near);
-                let twin = s
-                    .events
-                    .range_mut(start..)
-                    .take_while(|e| e.ts <= event.ts + SAME_MS)
-                    .filter(|e| *e.node == *id && e.actor == event.actor)
+                let here = of_actor.get(&event.actor).map_or(&[][..], Vec::as_slice);
+                let start = here.partition_point(|at| s.events.get(*at).is_some_and(|e| e.ts < near));
+                let twin = here
+                    .iter()
+                    .skip(start)
+                    .filter_map(|at| Some((*at, s.events.get(*at)?)))
+                    .take_while(|(_, e)| e.ts <= event.ts + SAME_MS)
                     // Only the database tells what the kernel saw, often many things at once.
-                    .filter(|e| {
+                    .filter(|(_, e)| {
                         event.layer != Layer::Kernel
                             || (e.ts, &e.kind, &e.path) == (event.ts, &event.kind, &event.path)
                     })
                     // A person who blocks somebody during an attack is not part of the attack.
-                    .filter(|e| event.layer != Layer::Operator || e.layer == Layer::Operator)
+                    .filter(|(_, e)| event.layer != Layer::Operator || e.layer == Layer::Operator)
                     // A decoy key typed in the fake SSH is not the command it was typed in.
-                    .filter(|e| wanted.is_none() || wanted == sign(e).map(|s| s.what))
-                    .min_by_key(|e| (e.layer != event.layer, e.ts.abs_diff(event.ts)));
+                    .filter(|(_, e)| wanted.is_none() || wanted == sign(e).map(|s| s.what))
+                    .min_by_key(|(_, e)| (e.layer != event.layer, e.ts.abs_diff(event.ts)))
+                    .map(|(at, _)| at);
+                let twin = twin.and_then(|at| s.events.get_mut(at));
                 match twin {
                     // The log says that someone talked to a fake service, not how it ended.
                     Some(e) if e.layer == Layer::DecoyService && e.layer == event.layer => {
@@ -268,13 +290,13 @@ impl Fleet {
             s.next_id += 1;
             event.id = s.next_id;
         }
-        let in_order = match (s.events.back(), events.first()) {
-            (Some(last), Some(first)) => last.ts <= first.ts,
-            _ => true,
-        };
+        // Nodes tell in turns, so a few of the latest nearly always have to change places, not all.
+        let first = events.first().map_or(u64::MAX, |e| e.ts);
+        let start = s.events.partition_point(|e| e.ts <= first);
+        let in_order = start == s.events.len();
         s.events.extend(events.iter().cloned());
-        if !in_order {
-            s.events.make_contiguous().sort_by_key(|e| (e.ts, e.id));
+        if !in_order && let Some(late) = s.events.make_contiguous().get_mut(start..) {
+            late.sort_by_key(|e| (e.ts, e.id));
         }
         if s.events.len() > MAX_EVENTS {
             s.make_room(MAX_EVENTS - ROOM);
@@ -603,6 +625,46 @@ mod tests {
         assert!(fleet.lock().told.is_empty());
         fleet.remove_node("a");
         assert_eq!(fleet.event_count(), 0);
+    }
+
+    /// The whole fleet waits while this goes on.
+    #[test]
+    fn a_long_report_during_an_attack_does_not_hold_everything_up() {
+        let fleet = Fleet::new(false);
+        let nodes: Vec<Arc<str>> = (0..10).map(|n| format!("n{n}").into()).collect();
+        nodes.iter().for_each(|id| fleet.add_node(id));
+        let of = |n: u64| ThreatEvent {
+            node: Arc::clone(&nodes[n as usize % 10]),
+            actor: format!("10.0.{}.{}", n >> 8, n & 255).into(),
+            ..event(100_000 + n / 5, Layer::Waf, Verdict::Trapped)
+        };
+        fleet.load_history("n0", Some(0), (0..48_000).map(of).collect());
+        let told: Vec<_> = (0..48_000).filter(|n| n % 10 == 0).map(of).collect();
+        let began = std::time::Instant::now();
+        for _ in 0..7 {
+            fleet.recall("n0", told.clone());
+        }
+        let took = began.elapsed();
+        assert_eq!(fleet.event_count(), 48_000);
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+    }
+
+    /// A decoy key typed in the fake SSH is never in the log, so it is waited for as long as it is here.
+    #[test]
+    fn a_decoy_key_that_only_the_database_knows_does_not_slow_down_an_attack() {
+        let fleet = Fleet::new(false);
+        fleet.add_node("a");
+        fleet.load_history("a", Some(0), Vec::new());
+        fleet.recall("a", vec![event(1_000, Layer::Canary, Verdict::Trapped)]);
+        assert_eq!(fleet.lock().told.len(), 1);
+        let began = std::time::Instant::now();
+        for batch in 0..200_u64 {
+            let of = |n| event(100_000 + (batch * 200 + n) / 5, Layer::Waf, Verdict::Trapped);
+            fleet.push_events((0..200).map(of).collect());
+        }
+        let took = began.elapsed();
+        assert_eq!(fleet.event_count(), 40_001);
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     }
 
     #[test]

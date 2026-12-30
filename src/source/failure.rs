@@ -52,7 +52,8 @@ pub fn from_ssh(said: &str, host: &str, ssh: &str, open: bool) -> Failure {
             "`{host}` is not a known host yet. Run `{ssh}` once and accept its key after checking it."
         ));
     }
-    if has("Permission denied") || has("Too many authentication failures") {
+    // With the ways to log in that are left. Without them it is a socket or a file that was denied.
+    if has("Permission denied (") || has("Too many authentication failures") {
         // The server knows this key, yet the login failed: the private half could not be used.
         // A key that only the agent holds has a comment instead of a path.
         if let Some(key) = find("Server accepts key: ").and_then(key_path).filter(|k| k.starts_with('/')) {
@@ -174,6 +175,8 @@ mod tests {
             "ssh: connect to host 203.0.113.5 port 22: Operation timed out\ndebug1: x\n",
             "ssh: Could not resolve hostname aurora: nodename nor servname provided\r\n",
             "Connection closed by 203.0.113.5 port 22\n",
+            // A route or a rule of this computer forbids it: nobody was asked to log in.
+            "ssh: connect to host 203.0.113.5 port 22: Permission denied\r\n",
             "",
         ] {
             let failure = read(said);
