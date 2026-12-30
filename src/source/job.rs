@@ -417,12 +417,12 @@ fn update(ready: &Ready, to: &str) -> String {
     format!(
         "{keep}\
          [ ! -f \"$p.prev\" ] || cp -a \"$p.prev\" \"$k.prev\" || {{ tell refused 'error: the previous program cannot be kept'; exit; }}\n\
-         back() {{ mv -f \"$k\" \"$p\"; if [ -f \"$k.prev\" ]; then mv -f \"$k.prev\" \"$p.prev\"; else rm -f \"$p.prev\"; fi; }}\n\
+         back() {{ cmp -s \"$k\" \"$p\" || mv -f \"$k\" \"$p\"; if [ -f \"$k.prev\" ]; then mv -f \"$k.prev\" \"$p.prev\"; else rm -f \"$p.prev\"; fi; }}\n\
          w=$(limited 300 \"$p\" update --version {to} --json 2>&1)\n\
          c=$?\n\
          if [ $c != 0 ]; then\n\
            [ $c != 124 ] || w='error: the download took more than five minutes'\n\
-           cmp -s \"$k\" \"$p\" || back\n\
+           back\n\
            tell refused \"$w\"; exit\n\
          fi\n\
          if begin; then tell done ''; exit; fi\n\

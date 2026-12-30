@@ -776,5 +776,9 @@ async fn a_firewall_does_not_cut_off_this_dashboard() {
     assert_eq!(problem(&mine, "0.3.18", json!({"do": "restart"})).await, "");
     blocked();
     assert_eq!(problem(&text, "0.3.18", json!({"do": "restart"})).await, "");
+    // There "never block" does not help, so nobody is told to do what they are doing.
+    blocked();
+    let why = problem(&walls, "0.3.7", json!({"do": "allow", "target": "127.0.0.1"})).await;
+    assert!(why.contains("Unblock it first") && !why.contains("never block 127.0.0.1"), "{why}");
     dashboard.nodes.close().await;
 }

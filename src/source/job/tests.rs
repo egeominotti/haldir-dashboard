@@ -487,6 +487,28 @@ fn an_update_that_goes_back_leaves_no_step_back_to_the_same_version() {
     fs::remove_dir_all(&node.dir).unwrap();
 }
 
+/// The updater puts the present version back itself, out of the only place where the previous one was.
+#[test]
+fn an_update_that_fails_halfway_keeps_the_step_back() {
+    let node = Node::new("half");
+    for halfway in ["mv \"$0.prev\" \"$0\"", ":"] {
+        let id = random_hex().unwrap();
+        let text = format!(
+            "#!/bin/sh\nif [ \"$1\" = update ]; then\n\
+               cp \"$0\" \"$0.tmp\" && mv \"$0.tmp\" \"$0.prev\" && {halfway}\n\
+               echo 'error: post-install smoke check failed (rolled back)' >&2; exit 1\nfi\n{HALDIR}\n"
+        );
+        let (program, prev) = (node.dir.join("haldir"), node.dir.join("haldir.prev"));
+        fs::write(&program, &text).unwrap();
+        fs::write(&prev, "older").unwrap();
+        assert_eq!(node.sh(&launch(&node.ready, &Work::Update("0.3.19"), &id)).0, Some(0));
+        assert_eq!(node.end(&id), "refused");
+        assert_eq!(fs::read_to_string(&program).unwrap(), text, "{halfway}");
+        assert_eq!(fs::read_to_string(&prev).ok().as_deref(), Some("older"), "{halfway}");
+    }
+    fs::remove_dir_all(&node.dir).unwrap();
+}
+
 /// From 0.3.14 the unit reloads with `haldir reload`, which waits for the answer of Haldir and fails
 /// when it was no, or when it got none. What it says goes to the same log. Words of 0.3.18.
 const WAITS_FOR_AN_ANSWER: &str = "say() { echo \"$1\" >> \"$CONF.log\"; }\n\

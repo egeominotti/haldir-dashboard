@@ -124,6 +124,9 @@ impl Memory {
         self.waiting.push_back(message);
         while self.waiting.len() > MAX {
             self.waiting.pop_front();
+            if self.dropped == 0 {
+                self.unanswered = 0;
+            }
             self.dropped += 1;
         }
     }
@@ -152,7 +155,7 @@ impl Memory {
     /// Without a webhook there is nobody to wait for.
     pub fn forget(&mut self) {
         self.waiting.clear();
-        (self.dropped, self.failed) = (0, None);
+        (self.dropped, self.unanswered, self.failed) = (0, 0, None);
     }
 
     pub fn try_now(&mut self) {
@@ -227,5 +230,24 @@ mod tests {
         assert_eq!((memory.waiting(), memory.unanswered), (1, 0));
         assert!(memory.failed.as_ref().is_some_and(|f| f.lost));
         assert_eq!(memory.waiting.front().map(|m| m.at), Some(2));
+    }
+
+    /// The count is about one message. What takes its place starts from nothing.
+    #[test]
+    fn a_new_message_does_not_inherit_the_tries_of_another() {
+        for replaced in
+            [Memory::forget, |memory: &mut Memory| (0..MAX).for_each(|_| memory.push(Message::test(2)))]
+        {
+            let mut memory = Memory::default();
+            memory.push(Message::test(1));
+            for _ in 1..MAX_UNANSWERED {
+                memory.settle(Outcome::Unanswered("timed out".into()), false, 10);
+            }
+            replaced(&mut memory);
+            memory.push(Message::test(3));
+            let before = memory.waiting();
+            memory.settle(Outcome::Unanswered("timed out".into()), false, 10);
+            assert_eq!(memory.waiting(), before);
+        }
     }
 }
