@@ -68,7 +68,7 @@ fn missing(now: &Tetragon, room: Room) -> Kernel {
     let why = if now.file {
         "Tetragon, the program that watches it, is not here, but a policy from here is. Take that away first."
     } else if now.half {
-        "The installation of Tetragon, the program that watches it, was interrupted. Install it again."
+        "Only a part of Tetragon, the program that watches it, is here: its installation or its removal was interrupted. Do it again."
     } else {
         "Tetragon, the program that watches it, is not here."
     };

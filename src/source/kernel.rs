@@ -530,7 +530,11 @@ fn read(said: &str) -> Tetragon {
                 .into(),
         )
     } else if half {
-        Some("The installation of Tetragon was interrupted. Install it again, in Config under Kernel.".into())
+        Some(
+            "Only a part of Tetragon is here: its installation or its removal was interrupted. Do it again, in \
+             Config under Kernel."
+                .into(),
+        )
     } else if one("LoadState") != Some("loaded") {
         Some(
             "Tetragon, the program that watches the kernel, is not on this server. Install it first, in Config \
