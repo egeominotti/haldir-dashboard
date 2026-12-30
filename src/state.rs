@@ -268,13 +268,13 @@ impl Fleet {
             s.next_id += 1;
             event.id = s.next_id;
         }
-        let in_order = match (s.events.back(), events.first()) {
-            (Some(last), Some(first)) => last.ts <= first.ts,
-            _ => true,
-        };
+        // Nodes tell in turns, so a few of the latest nearly always have to change places, not all.
+        let first = events.first().map_or(u64::MAX, |e| e.ts);
+        let start = s.events.partition_point(|e| e.ts <= first);
+        let in_order = start == s.events.len();
         s.events.extend(events.iter().cloned());
-        if !in_order {
-            s.events.make_contiguous().sort_by_key(|e| (e.ts, e.id));
+        if !in_order && let Some(late) = s.events.make_contiguous().get_mut(start..) {
+            late.sort_by_key(|e| (e.ts, e.id));
         }
         if s.events.len() > MAX_EVENTS {
             s.make_room(MAX_EVENTS - ROOM);
