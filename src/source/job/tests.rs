@@ -450,3 +450,33 @@ fn haldir_is_found_where_ps_knows_few_options() {
     assert_eq!((code, said.trim()), (Some(0), &*id));
     fs::remove_dir_all(&node.dir).unwrap();
 }
+
+/// The updater keeps the present version as the previous one, and then the new one does not start.
+#[test]
+fn an_update_that_goes_back_leaves_no_step_back_to_the_same_version() {
+    let node = Node::new("update");
+    let new = "[ \"$1\" != --version ] || { echo haldir 0.3.19; exit; }; [ \"$1\" != status ]";
+    let old = format!(
+        "if [ \"$1\" = update ]; then\n\
+           cp \"$0\" \"$0.tmp\" && mv \"$0.tmp\" \"$0.prev\"\n\
+           printf '#!/bin/sh\\n%s\\n' '{new}' > \"$0.tmp\"; chmod 755 \"$0.tmp\"; mv \"$0.tmp\" \"$0\"; exit\n\
+         fi\n{HALDIR}"
+    );
+    let program = node.dir.join("haldir");
+    fs::write(&program, format!("#!/bin/sh\n{old}\n")).unwrap();
+    let systemctl = "[ \"$1\" != show ] || ! \"$(dirname \"$CONF\")/haldir\" --version | grep -q 0.3.19 || echo SubState=auto-restart";
+    fs::write(node.dir.join("systemctl"), format!("#!/bin/sh\n{systemctl}\n")).unwrap();
+    let before = fs::read_to_string(&program).unwrap();
+    for prev in [None, Some("older")] {
+        let file = node.dir.join("haldir.prev");
+        if let Some(text) = prev {
+            fs::write(&file, text).unwrap();
+        }
+        let id = random_hex().unwrap();
+        assert_eq!(node.sh(&launch(&node.ready, &Work::Update("0.3.19"), &id)).0, Some(0));
+        assert_eq!(node.end(&id), "back");
+        assert_eq!(fs::read_to_string(&program).unwrap(), before);
+        assert_eq!(fs::read_to_string(&file).ok().as_deref(), prev);
+    }
+    fs::remove_dir_all(&node.dir).unwrap();
+}

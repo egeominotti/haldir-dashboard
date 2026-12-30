@@ -401,11 +401,12 @@ fn keep(ready: &Ready) -> String {
     )
 }
 
+/// Going back restores the previous program too: the updater puts the present one in its place.
 fn update(ready: &Ready, to: &str) -> String {
     format!(
         "{keep}\
-         [ ! -f \"$p.prev\" ] || cp -a \"$p.prev\" \"$k.prev\"\n\
-         back() {{ mv -f \"$k\" \"$p\"; [ ! -f \"$k.prev\" ] || mv -f \"$k.prev\" \"$p.prev\"; }}\n\
+         [ ! -f \"$p.prev\" ] || cp -a \"$p.prev\" \"$k.prev\" || {{ tell refused 'error: the previous program cannot be kept'; exit; }}\n\
+         back() {{ mv -f \"$k\" \"$p\"; if [ -f \"$k.prev\" ]; then mv -f \"$k.prev\" \"$p.prev\"; else rm -f \"$p.prev\"; fi; }}\n\
          w=$(limited 300 \"$p\" update --version {to} --json 2>&1)\n\
          c=$?\n\
          if [ $c != 0 ]; then\n\
