@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,7 @@ impl Journal {
     }
 
     /// The value of a decoy is never written.
+    /// How an action ended is shown even when it cannot be written, or it would seem to go on.
     pub fn add(&self, title: &str, outcome: &Outcome) -> std::io::Result<()> {
         let entry = Entry {
             ts: now_ms(),
@@ -64,31 +65,34 @@ impl Journal {
             text: outcome.text.clone(),
         };
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(path) = &self.file {
-            if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir)?;
-            }
-            let mut line = serde_json::to_vec(&entry)?;
-            line.push(b'\n');
-            let mut file =
-                fs::OpenOptions::new().read(true).append(true).create(true).mode(0o600).open(path)?;
-            // Half a line, from a computer that died while writing, must not take this one with it.
-            let mut last = *b"\n";
-            if file.seek(SeekFrom::End(-1)).is_ok() {
-                file.read_exact(&mut last)?;
-            }
-            if &last != b"\n" {
-                line.insert(0, b'\n');
-            }
-            file.write_all(&line)?;
-            file.sync_data()?;
+        let written = self.file.as_ref().map_or(Ok(()), |path| write(path, &entry));
+        if written.is_ok() || entry.status != Status::Started {
+            entries.push_back(entry);
         }
-        entries.push_back(entry);
         while entries.len() > KEPT {
             entries.pop_front();
         }
-        Ok(())
+        written
     }
+}
+
+fn write(path: &Path, entry: &Entry) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut line = serde_json::to_vec(entry)?;
+    line.push(b'\n');
+    let mut file = fs::OpenOptions::new().read(true).append(true).create(true).mode(0o600).open(path)?;
+    // Half a line, from a computer that died while writing, must not take this one with it.
+    let mut last = *b"\n";
+    if file.seek(SeekFrom::End(-1)).is_ok() {
+        file.read_exact(&mut last)?;
+    }
+    if &last != b"\n" {
+        line.insert(0, b'\n');
+    }
+    file.write_all(&line)?;
+    file.sync_data()
 }
 
 fn read(path: &PathBuf) -> std::io::Result<VecDeque<Entry>> {
@@ -105,4 +109,25 @@ fn read(path: &PathBuf) -> std::io::Result<VecDeque<Entry>> {
     let mut out: VecDeque<Entry> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     out.drain(..out.len().saturating_sub(KEPT));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A disk that fills up while an action runs.
+    #[test]
+    fn an_action_that_ended_is_not_shown_as_running_when_it_cannot_be_written() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("actions.jsonl");
+        let journal = Journal::open(Some(file.clone()));
+        let add = |status| journal.add("Restart Haldir", &Outcome::new("aurora", status, ""));
+        add(Status::Started).unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(add(Status::Done).is_err());
+        assert!(add(Status::Started).is_err(), "then it does not run, and there is nothing to show");
+        let shown: Vec<Status> = journal.latest().iter().map(|entry| entry.status).collect();
+        assert_eq!(shown, [Status::Done]);
+    }
 }

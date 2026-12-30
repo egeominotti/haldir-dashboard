@@ -68,15 +68,19 @@ impl Session {
         headers
             .get_all(COOKIE)
             .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(';'))
-            .filter_map(|pair| pair.trim().split_once('='))
+            // Cookies of other programs on this computer come along, with any text in them.
+            .flat_map(|v| v.as_bytes().split(|b| *b == b';'))
+            .filter_map(|pair| std::str::from_utf8(pair).ok()?.trim().split_once('='))
             .any(|(key, value)| key == name && same(value, &self.cookie))
     }
 
     /// Blocks other sites (`Origin`) and DNS names pointed at this computer (`Host`).
     fn is_local(&self, method: &Method, headers: &HeaderMap) -> bool {
-        let hosts = [format!("127.0.0.1:{}", self.port), format!("localhost:{}", self.port)];
+        let mut hosts = vec![format!("127.0.0.1:{}", self.port), format!("localhost:{}", self.port)];
+        // Browsers leave out the usual port.
+        if self.port == 80 {
+            hosts.extend(["127.0.0.1".into(), "localhost".into()]);
+        }
         let text = |name| headers.get(name).and_then(|v| v.to_str().ok());
         let host_ok = text(HOST).is_some_and(|h| hosts.iter().any(|ok| ok == h));
         let origin_ok = match text(ORIGIN) {
