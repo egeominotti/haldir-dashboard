@@ -52,6 +52,10 @@ def main():
     for font in ("DepartureMono", "JetBrainsMono"):
         parts[f"{font} (font)"] = ("OFL-1.1", [(ROOT / f"ui/src/fonts/LICENSE-{font}").read_text().strip()])
 
+    # Linked into every program by the compiler. No crate names them.
+    parts["Rust standard library"] = ("MIT OR Apache-2.0", [(ROOT / "scripts/licenses/rust").read_text().strip()])
+    parts["musl 1.2.5 (Linux builds)"] = ("MIT", [(ROOT / "scripts/licenses/musl").read_text().strip()])
+
     out = ["haldir-dashboard contains the following software and fonts.", ""]
     out += [f"  {name}: {license or 'see below'}" for name, (license, _) in sorted(parts.items())]
     users = {}

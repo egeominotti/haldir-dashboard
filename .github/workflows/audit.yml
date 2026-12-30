@@ -1,0 +1,86 @@
+# What can go wrong without a change here: a new advisory about a library, or a new release of Haldir.
+# It is not part of the release: news about a library must not stop a correction from going out.
+name: Audit
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  push:
+    branches: [main]
+    paths: &paths
+      - Cargo.lock
+      - Cargo.toml
+      - deny.toml
+      - ui/package.json
+      - ui/pnpm-lock.yaml
+      - ui/pnpm-workspace.yaml
+      - .github/workflows/audit.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTUP_TOOLCHAIN: "1.98.1"
+
+jobs:
+  crates:
+    name: Crates
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: 0.22.3
+      SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          name=cargo-deny-$VERSION-x86_64-unknown-linux-musl
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -O "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$name.tar.gz"
+          echo "$SHA256  $name.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$name.tar.gz" --strip-components=1 "$name/cargo-deny"
+      - name: Vulnerabilities, licenses and origin
+        run: '"$RUNNER_TEMP/cargo-deny" --locked check'
+
+  packages:
+    name: Interface packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - name: Vulnerabilities
+        working-directory: ui
+        run: |
+          npm install --global "$(node -p 'require("./package.json").packageManager')"
+          pnpm audit
+
+  haldir:
+    name: Newest Haldir
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tests
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          [ -x /usr/sbin/sshd ] || { sudo apt-get -q update && sudo apt-get -qy install openssh-server; }
+          HALDIR_BIN=$(./scripts/get-haldir.sh "$RUNNER_TEMP/haldir" --latest)
+          export HALDIR_BIN
+          cargo test --locked

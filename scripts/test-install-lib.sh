@@ -6,6 +6,7 @@
 work=$(mktemp -d "${TMPDIR:-/tmp}/haldir-dashboard-test.XXXXXX")
 server=
 app=
+sudo_user=
 failed=0
 count=0
 out=$work/out
@@ -46,7 +47,8 @@ new_home() {
 install() {
     # shellcheck disable=SC2086 # "busybox sh" is two words.
     command cat "$root/install.sh" |
-        env -i HOME="$home" PATH="$path" HALDIR_DASHBOARD_BASE="$base" $shell -s -- "$@" >"$out" 2>&1
+        env -i HOME="$home" PATH="$path" HALDIR_DASHBOARD_BASE="$base" ${sudo_user:+SUDO_USER="$sudo_user"} \
+            $shell -s -- "$@" >"$out" 2>&1
 }
 
 version_is() { [ "$("$bin" --version 2>&1)" = "haldir-dashboard $1" ]; }
