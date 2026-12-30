@@ -1,5 +1,5 @@
 //! Every setting of Haldir 0.3: what it does, its default and its limits. Taken from the source of
-//! 0.3.8, and checked against the real program in `tests/local_real.rs`.
+//! 0.3.18, and checked against the real program in `tests/local_real.rs`.
 
 use std::sync::LazyLock;
 
@@ -57,7 +57,7 @@ mod tests {
 
     #[test]
     fn the_list_is_complete_and_makes_sense() {
-        assert_eq!(all().len(), 176);
+        assert_eq!(all().len(), 178);
         for s in all() {
             assert!(!s.help.is_empty() && s.help.ends_with('.'), "{}", s.name);
             assert_eq!(s.kind == Kind::Enum, s.choices.is_some(), "{}", s.name);
