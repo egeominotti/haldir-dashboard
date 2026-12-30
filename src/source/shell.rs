@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, copy, sink};
 use tokio::process::{Child, Command};
 
 use crate::config::UserName;
@@ -138,8 +138,10 @@ impl Shell {
 
 async fn collect(pipe: Option<impl AsyncRead + Unpin>, limit: u64) -> String {
     let mut bytes = Vec::new();
-    if let Some(pipe) = pipe {
-        let _ = pipe.take(limit).read_to_end(&mut bytes).await;
+    if let Some(mut pipe) = pipe {
+        let _ = (&mut pipe).take(limit).read_to_end(&mut bytes).await;
+        // What nobody reads any more ends in the middle of its work.
+        let _ = copy(&mut pipe, &mut sink()).await;
     }
     String::from_utf8_lossy(&bytes).into_owned()
 }
@@ -153,4 +155,16 @@ pub fn client(control: &Path) -> Command {
         .args(["-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-S"])
         .arg(control);
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_command_with_much_to_complain_about_goes_on_to_its_end() {
+        let script = "i=0\nwhile [ $i -lt 3000 ]; do echo 'warning: one more row that cannot be read' >&2; i=$((i + 1)); done\necho done";
+        let output = Shell::Local.run(&RunAs::Myself, script, Duration::from_secs(5)).await;
+        assert_eq!(output.map(|o| (o.text, o.error.len())), Ok(("done\n".to_owned(), 64 << 10)));
+    }
 }
