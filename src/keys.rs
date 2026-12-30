@@ -80,6 +80,12 @@ impl Keys {
         fs::read_to_string(self.dir().join("peer-ca.crt")).ok()
     }
 
+    /// An authority that was cut off while it was made has given nothing to anybody.
+    fn is_whole(&self) -> bool {
+        let files = ["peer-ca.crt", "peer-ca.key", "haldir-peer.key"];
+        files.iter().all(|file| !is_empty(&self.dir().join(file)))
+    }
+
     fn ledger(&self) -> Ledger {
         let text = fs::read_to_string(self.dir().join("members.json")).unwrap_or_default();
         serde_json::from_str(&text).unwrap_or_default()
@@ -132,10 +138,24 @@ impl Keys {
         let text = dir.to_str().ok_or("the home directory has a name that cannot be used")?;
         let (ca, key) = (format!("{text}/peer-ca.crt"), format!("{text}/peer-ca.key"));
         let mut ledger = self.ledger();
+        // Another authority would cut off every node that has a certificate of this one.
+        let is_new = !self.is_whole() && !dir.join("members.json").exists();
+        if let Some(first) = members.first().filter(|_| is_new) {
+            let node = format!("{}={}", file_name(first.node.as_str()), first.address);
+            self.haldir(&["peer", "init-tls", "--force", "--out-dir", text, "--node", &node]).await?;
+            ledger.issued.insert(first.node.as_str().to_owned(), first.address);
+            self.write(&ledger)?;
+        }
         for member in members {
             let (name, address) = (member.node.as_str(), member.address.to_string());
             if ledger.issued.get(name) == Some(&member.address) && self.papers(name).is_ok() {
                 continue;
+            }
+            if !self.is_whole() {
+                return Err(format!(
+                    "a file of the mesh is missing in {text}: peer-ca.crt, peer-ca.key or haldir-peer.key. Put \
+                     back a copy, or take every node out and move that directory away to make a new mesh"
+                ));
             }
             // Who was away when it left still looks for it where it was.
             let before = ledger
@@ -153,14 +173,10 @@ impl Keys {
                 // Written first: afterwards nobody could tell the number any more.
                 self.write(&ledger)?;
             }
-            if self.authority().is_none() {
-                self.haldir(&["peer", "init-tls", "--out-dir", text, "--node", &format!("{name}={address}")])
-                    .await?;
-            } else {
-                let mine = ["--ca-cert", &ca, "--ca-key", &key, "--name", name, "--san", &address];
-                let args = [&["peer", "issue-cert", "--force", "--out-dir", text], &mine[..]].concat();
-                self.haldir(&args).await?;
-            }
+            let file = file_name(name);
+            let mine = ["--ca-cert", &ca, "--ca-key", &key, "--name", &file, "--san", &address];
+            let args = [&["peer", "issue-cert", "--force", "--out-dir", text], &mine[..]].concat();
+            self.haldir(&args).await?;
             ledger.issued.insert(name.to_owned(), member.address);
             self.write(&ledger)?;
         }
@@ -170,8 +186,11 @@ impl Keys {
     pub fn papers(&self, node: &str) -> Result<Papers, String> {
         let read = |name: &str| {
             let path = self.dir().join(name);
-            fs::read_to_string(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))
+            let text =
+                fs::read_to_string(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+            if text.is_empty() { Err(format!("{} is empty", path.display())) } else { Ok(text) }
         };
+        let node = file_name(node);
         Ok(Papers {
             authority: read("peer-ca.crt")?,
             certificate: read(&format!("{node}.crt"))?,
@@ -185,7 +204,8 @@ impl Keys {
     pub async fn serials(&self, node: &str) -> Result<Option<Vec<String>>, String> {
         let mut ledger = self.ledger();
         let now = self.serial(node).await?;
-        if now.is_none() && !ledger.gone.contains_key(node) {
+        let known = ledger.gone.contains_key(node) || ledger.replaced.contains_key(node);
+        if now.is_none() && !known {
             return Ok(None);
         }
         let before = ledger.replaced.remove(node).unwrap_or_default();
@@ -196,8 +216,9 @@ impl Keys {
     /// so it is asked to revoke it in an empty configuration that is thrown away. Several nodes are
     /// asked about at once, so that has a name of its own.
     async fn serial(&self, node: &str) -> Result<Option<String>, String> {
-        let certificate = self.dir().join(format!("{node}.crt"));
-        if !certificate.is_file() {
+        let certificate = self.dir().join(format!("{}.crt", file_name(node)));
+        // Haldir makes the file first: an empty one was cut off, and nobody has it.
+        if is_empty(&certificate) {
             return Ok(None);
         }
         let own = random_hex().map_err(|_| "this computer cannot make random numbers")?;
@@ -228,7 +249,7 @@ impl Keys {
         }
         self.write(&ledger)?;
         for end in ["crt", "key"] {
-            let _ = fs::remove_file(self.dir().join(format!("{node}.{end}")));
+            let _ = fs::remove_file(self.dir().join(format!("{}.{end}", file_name(node))));
         }
         Ok(())
     }
@@ -256,4 +277,14 @@ impl Keys {
         }
         Err(missing.into())
     }
+}
+
+/// Haldir takes no `@` in the name of a certificate, and a node can be `user@server`.
+fn file_name(node: &str) -> String {
+    node.replace('@', "_at_")
+}
+
+/// Also when it is not there.
+fn is_empty(file: &Path) -> bool {
+    fs::metadata(file).map_or(true, |m| m.len() == 0)
 }
