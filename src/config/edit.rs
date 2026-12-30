@@ -1,6 +1,6 @@
 //! Changes to `dashboard.toml` made for the person, who may have written most of it by hand.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -8,11 +8,12 @@ use std::path::Path;
 use serde::Deserialize;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
-use super::{Config, Host, NodeConfig, RemotePath, UnitName, UserName, parse, read, understand};
+use super::{Config, Host, NodeConfig, RemotePath, UnitName, UserName, load, parse, read, understand};
 
 /// Adds the hosts that are not listed yet. New entries go at the end of the text, so comments
 /// and settings written by hand stay as they are.
 pub fn add(path: &Path, hosts: &[Host]) -> Result<Config, String> {
+    let _turn = turn(path);
     let mut text = read(path)?;
     let mut config = parse(path, &text)?;
     let before = config.nodes.len();
@@ -39,8 +40,23 @@ pub fn add(path: &Path, hosts: &[Host]) -> Result<Config, String> {
     Ok(config)
 }
 
+/// Another dashboard of this user may be changing the same file, and what it writes between our
+/// reading and writing would be lost. The file is replaced each time, so its directory is locked.
+/// Some network disks cannot do that, and there the change is made all the same.
+fn turn(path: &Path) -> Option<File> {
+    let dir = path.parent()?;
+    fs::create_dir_all(dir).ok()?;
+    let dir = File::open(dir).ok()?;
+    dir.lock().ok().map(|()| dir)
+}
+
 /// Takes a node out of the file. The rest of the text stays as it is.
 pub fn remove(path: &Path, host: &Host) -> Result<Config, String> {
+    // Somebody took it out already, by hand or from another dashboard.
+    let config = load(path)?;
+    if !config.nodes.iter().any(|node| node.host == *host) {
+        return Ok(config);
+    }
     edit(path, |doc| {
         let only_tables = doc.iter().all(|(_, item)| !item.is_value());
         let top = tables(doc).iter().filter_map(|t| t.position()).min().filter(|_| only_tables);
@@ -184,6 +200,7 @@ fn is_windows(text: &str) -> bool {
 
 /// Comments, order and everything else stay as they are.
 fn edit(path: &Path, change: impl FnOnce(&mut DocumentMut) -> Result<(), String>) -> Result<Config, String> {
+    let _turn = turn(path);
     let text = read(path)?;
     parse(path, &text)?;
     let windows = is_windows(&text);

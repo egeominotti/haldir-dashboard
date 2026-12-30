@@ -192,3 +192,38 @@ fn alerts_are_set_without_showing_the_address() {
     assert!(!set(Some(" "), false).unwrap().alerts.any());
     assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
 }
+
+/// Taken out by hand, or from another dashboard, while the page still shows it.
+#[test]
+fn a_node_that_is_not_in_the_file_any_more_can_leave() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("dashboard.toml");
+    for text in ["# nobody\n", "[[nodes]]\nhost = \"borea\"\n", "nodes = [{ host = \"borea\" }]\n"] {
+        fs::write(&path, text).unwrap();
+        config::remove(&path, &host("aurora")).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+    fs::remove_file(&path).unwrap();
+    config::remove(&path, &host("aurora")).unwrap();
+    assert!(!path.exists(), "nothing to write down");
+}
+
+/// Two dashboards can run at the same time, each with its own page.
+#[test]
+fn changes_from_two_dashboards_do_not_undo_each_other() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(".haldir/dashboard.toml");
+    std::thread::scope(|scope| {
+        for name in ["a", "b", "c", "d"] {
+            let path = &path;
+            scope.spawn(move || {
+                for n in 0..10 {
+                    config::add(path, &[host(&format!("{name}{n}"))]).unwrap();
+                    let desktop = Some(n % 2 == 0);
+                    config::set_alerts(path, &AlertChanges { desktop, ..Default::default() }).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(config::load(&path).unwrap().nodes.len(), 40);
+}
