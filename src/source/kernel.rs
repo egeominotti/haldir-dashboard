@@ -884,7 +884,7 @@ fn recover(load: &Load) -> String {
 p=$d/{FILE}
 for w in "$(dirname "$d")"/.haldir-dashboard.??????; do
   [ -d "$w" ] || continue
-  if [ -f "$w/old" ]; then mv -f "$w/old" "$p"; elif [ ! -f "$w/new" ]; then {first}; fi || exit 1
+  if [ "$w/old" -ef "$p" ]; then :; elif [ -f "$w/old" ]; then mv -f "$w/old" "$p"; elif [ ! -f "$w/new" ]; then {first}; fi || exit 1
   rm -rf "$w"
 done
 exit 0"#,
@@ -1143,6 +1143,25 @@ mod tests {
         assert!(server.0.join(&file).exists() && server.run(&is_so(&load)).is_some());
         assert_eq!(server.run(&order), None);
         assert!(!server.0.join(&file).exists() && server.run(&is_so(&load)).is_none());
+    }
+
+    /// Ended after it kept the present policy and before it replaced it. GNU `mv` refuses to put a file
+    /// in the place of its own link; the one of macOS does not.
+    #[test]
+    fn a_policy_that_was_not_replaced_yet_needs_no_way_back() {
+        let server = Server::new("same");
+        let gnu = "[ ! \"$2\" -ef \"$3\" ] || { echo \"mv: they are the same file\" >&2; exit 1; }";
+        server.program("mv", &format!("{gnu}; exec /bin/mv \"$@\""));
+        let file = format!("etc/tetragon/tetragon.tp.d/{FILE}");
+        server.write(&file, "old");
+        server.write("etc/tetragon/.haldir-dashboard.abcdef/new", "new");
+        let kept = server.0.join("etc/tetragon/.haldir-dashboard.abcdef/old");
+        std::fs::hard_link(server.0.join(&file), &kept).unwrap();
+        let mut load = with("").load(Watch::Report, "new".into(), false);
+        load.sum = "1 2".into();
+        assert_eq!(server.run(&recover(&load)), None);
+        assert_eq!(std::fs::read_to_string(server.0.join(&file)).unwrap(), "old");
+        assert!(!server.0.join("etc/tetragon/.haldir-dashboard.abcdef").exists());
     }
 
     #[test]
