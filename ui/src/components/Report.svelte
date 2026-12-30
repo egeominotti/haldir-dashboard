@@ -1,5 +1,6 @@
 <script lang="ts">
   import { explain, save } from '../lib/api';
+  import { day } from '../lib/format';
 
   let { node, here }: { node: string; here: boolean } = $props();
   const SPANS = [[24, 'Last day'], [168, 'Last week'], [720, 'Last 30 days'], [0, 'Everything it kept']] as const;
@@ -9,9 +10,8 @@
   async function keep(format: 'markdown' | 'json') {
     busy = true;
     problem = null;
-    const day = new Date().toISOString().slice(0, 10);
     try {
-      await save(`haldir-${node}-${day}.${format === 'json' ? 'json' : 'md'}`, `/api/nodes/${encodeURIComponent(node)}/report`, { format, hours });
+      await save(`haldir-${node}-${day(Date.now())}.${format === 'json' ? 'json' : 'md'}`, `/api/nodes/${encodeURIComponent(node)}/report`, { format, hours });
     } catch (err) {
       problem = explain(err);
     }

@@ -13,6 +13,8 @@ export class Deed {
   lost = $state(false);
   /** Moment after which the plan has to be prepared again. */
   until = $state(0);
+  /** There is no plan that could run, and preparing it again may help. */
+  stale = $state(false);
   #turn = 0;
 
   constructor(readonly action: Action, readonly after?: () => void) {}
@@ -22,12 +24,12 @@ export class Deed {
     return this.plan?.steps.filter((s) => !s.problem) ?? [];
   }
   get expired() {
-    return !this.outcomes && !this.running && !this.lost && this.plan !== null && fleet.now > this.until;
+    return this.stale || (!this.outcomes && !this.running && !this.lost && this.plan !== null && fleet.now > this.until);
   }
 
   async choose(nodes: string[]) {
     const turn = ++this.#turn;
-    Object.assign(this, { nodes, plan: null, outcomes: null, error: null });
+    Object.assign(this, { nodes, plan: null, outcomes: null, error: null, stale: false });
     if (!nodes.length) return;
     try {
       const plan = await post<Plan>('/api/actions/prepare', { nodes, action: this.action });
@@ -35,7 +37,7 @@ export class Deed {
       this.plan = plan;
       this.until = fleet.now + plan.valid_secs * 1000;
     } catch (err) {
-      if (turn === this.#turn) this.error = explain(err);
+      if (turn === this.#turn) Object.assign(this, { error: explain(err), stale: isUnclear(err) });
     }
   }
 
@@ -47,13 +49,16 @@ export class Deed {
       if (this.outcomes.every((o) => o.status === 'done')) this.after?.();
     } catch (err) {
       this.error = explain(err);
-      // A clear no came before anything ran.
-      this.lost = !(err instanceof ApiError) || err.status === 0 || err.status >= 500;
+      // A clear no came before anything ran, and this plan will never run.
+      this.lost = isUnclear(err);
+      this.stale = !this.lost;
     }
     this.running = false;
     doing.ended();
   }
 }
+
+const isUnclear = (err: unknown) => !(err instanceof ApiError) || err.status === 0 || err.status >= 500;
 
 class Doing {
   /** The one on screen. */

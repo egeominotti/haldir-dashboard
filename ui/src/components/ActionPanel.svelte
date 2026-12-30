@@ -98,8 +98,8 @@
     {/each}
   {/if}
   <div class="sec bar">
-    {#if deed.expired}<p class="note">This was prepared a while ago.</p><button class="btn go" onclick={() => deed.choose(deed.nodes)}>Look again</button>
-    {:else}<button class="btn go" disabled={!names.length || deed.running} onclick={() => deed.run()}>{deed.running ? 'Running' : names.length > 1 ? `${word} on ${names.length} nodes` : names.length ? `${word} on ${names[0]}` : word}</button>{/if}
+    {#if deed.expired}{#if !deed.error}<p class="note">This was prepared a while ago.</p>{/if}<button class="btn go" onclick={() => deed.choose(deed.nodes)}>Look again</button>
+    {:else}<!-- The second half of a double click on what opened this is not a yes. --><button class="btn go" disabled={!names.length || deed.running} onclick={(e) => e.detail < 2 && deed.run()}>{deed.running ? 'Running' : names.length > 1 ? `${word} on ${names.length} nodes` : names.length ? `${word} on ${names[0]}` : word}</button>{/if}
     <button class="btn" onclick={() => doing.close()}>{deed.running ? 'Hide' : 'Cancel'}</button>
   </div>
 {/if}

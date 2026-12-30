@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { fleet, SCREENS, view } from '../lib/store.svelte';
   import { changeTheme } from '../lib/theme.svelte';
   import { doing } from '../lib/doing.svelte';
@@ -10,7 +11,9 @@
   let query = $state('');
   let chosen = $state(0);
 
-  const all = $derived.by((): Command[] => {
+  /** As it was when this opened: news must not put another command under the one that is chosen. */
+  let all = $state.raw<Command[]>([]);
+  function commands(): Command[] {
     const seen = new Set<string>();
     const actors = fleet.events.filter((e) => !seen.has(e.actor) && seen.add(e.actor)).slice(0, 60);
     return [
@@ -31,7 +34,7 @@
       { name: 'Use the colours of the system', hint: 'appearance', run: () => changeTheme('auto') },
       ...actors.map((e) => ({ name: e.actor, hint: classWord(e.class), run: () => view.selectActor(e.actor, e) })),
     ];
-  });
+  }
   const found = $derived.by(() => {
     const q = query.trim().toLowerCase();
     // `ban 192.0.2.1` and `unblock 192.0.2.1` work as well as the bare address.
@@ -54,6 +57,7 @@
     if (view.palette && !dialog.open) {
       query = '';
       chosen = 0;
+      all = untrack(commands);
       dialog.showModal();
     } else if (!view.palette && dialog.open) dialog.close();
   });
@@ -64,6 +68,8 @@
 
   function run(command: Command | undefined) {
     if (!command) return;
+    // Closed first: what the command opens can take the keyboard only then.
+    dialog.close();
     view.palette = false;
     command.run();
   }
