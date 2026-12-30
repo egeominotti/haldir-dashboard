@@ -2,7 +2,7 @@
 
 What users notice, newest first. The full notes and the files are on the [releases page](https://github.com/egeominotti/haldir-dashboard/releases).
 
-## Unreleased
+## 0.4.0 - 2026-12-30
 
 ### Added
 - Works with Haldir up to 0.3.18, with its settings `http.preserve_host` and `http.client_ip_header`.

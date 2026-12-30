@@ -22,7 +22,7 @@ The download is compared with the release's `SHA256SUMS`. If the checksum is mis
 
 ### Check a download
 
-Releases after 0.3.0 also carry an attestation, signed by the workflow on GitHub that built them. With the [GitHub CLI](https://cli.github.com) anybody can check that an archive, or `install.sh`, was made from this repository:
+Releases from 0.4.0 on also carry an attestation, signed by the workflow on GitHub that built them. With the [GitHub CLI](https://cli.github.com) anybody can check that an archive, or `install.sh`, was made from this repository:
 
 ```bash
 gh release download --repo egeominotti/haldir-dashboard --pattern '*aarch64-apple-darwin*'
@@ -175,7 +175,7 @@ Anyone who can use your account on this computer can already use your SSH keys. 
 Run the install command again to update. To choose a version or to uninstall:
 
 ```bash
-curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --version 0.3.0
+curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --version 0.4.0
 curl -fsSL https://github.com/egeominotti/haldir-dashboard/releases/latest/download/install.sh | sh -s -- --uninstall
 ```
 
@@ -210,4 +210,4 @@ cargo test                      # server
 
 [CONTRIBUTING.md](CONTRIBUTING.md) has the rest, such as the tests that need a real Haldir. What changed in each version is in [CHANGELOG.md](CHANGELOG.md), and how to report a vulnerability in [SECURITY.md](SECURITY.md).
 
-To release, set the version in `Cargo.toml`, name it in `CHANGELOG.md`, bring both to `main`, and push a tag with the same number, such as `v0.3.0`. GitHub Actions builds the four archives, tries the installer with them on Linux and on Intel Macs, and only then attests and publishes them. A tag that is not on `main`, or that moved in the meantime, is not published. On Apple silicon the same try does not stop a release.
+To release, set the version in `Cargo.toml`, name it in `CHANGELOG.md`, bring both to `main`, and push a tag with the same number, such as `v0.4.0`. GitHub Actions builds the four archives, tries the installer with them on Linux and on Intel Macs, and only then attests and publishes them. A tag that is not on `main`, or that moved in the meantime, is not published. On Apple silicon the same try does not stop a release.
