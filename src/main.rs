@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::error::Error;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, IsTerminal as _};
 use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt as _;
@@ -171,9 +171,11 @@ async fn alerts(task: Task) -> Result<bool, String> {
 async fn keep_watching(home: &Path) -> Result<(), String> {
     let program = std::env::current_exe().map_err(|err| format!("this program cannot be found: {err}"))?;
     let new = AtomicBool::new(false);
+    // As under `nohup`: the terminal may close, and this has to go on.
+    let is_alone = !std::io::stdout().is_terminal() && !std::io::stderr().is_terminal();
     let stop = async {
         tokio::select! {
-            _ = stopped() => {}
+            _ = stopped(is_alone) => {}
             () = replaced(&program) => new.store(true, Relaxed),
         }
     };
@@ -233,7 +235,7 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     // Live streams never end on their own, so stopping does not wait for them.
     let ended = tokio::select! {
         served = axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>()) => served,
-        stopped = stopped() => stopped,
+        stopped = stopped(false) => stopped,
     };
     if let Some(nodes) = nodes {
         nodes.close().await;
@@ -242,13 +244,13 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
 }
 
 /// Ctrl+C, a closed terminal or a polite `kill`.
-async fn stopped() -> std::io::Result<()> {
+async fn stopped(without_terminal: bool) -> std::io::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut hangup = signal(SignalKind::hangup())?;
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
         _ = interrupt.recv() => {}
-        _ = hangup.recv() => {}
+        _ = hangup.recv(), if !without_terminal => {}
         _ = terminate.recv() => {}
     }
     Ok(())

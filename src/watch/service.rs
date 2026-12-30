@@ -36,6 +36,11 @@ impl Manager {
         }
     }
 
+    /// systemd refuses a program with one of these in its path, however it is written.
+    pub fn can_start(self, program: &str) -> bool {
+        self == Self::Launchd || !program.contains(['"', '\'', '\\'])
+    }
+
     /// `path` is where programs are looked for: ssh may need one that is not in the system's
     /// directories, such as a `ProxyCommand`.
     pub fn render(self, program: &str, home: &str, path: &str) -> String {
@@ -62,9 +67,10 @@ impl Manager {
             }
             Self::Systemd => format!(
                 "[Unit]\nDescription=Haldir Dashboard alerts\nStartLimitIntervalSec=0\n\n\
-                 [Service]\nExecStart={} watch\nEnvironment={}\nRestart=always\nRestartSec=30\n\
+                 [Service]\nExecStart={} watch\nEnvironment={}\nKillMode=mixed\nRestart=always\nRestartSec=30\n\
                  \n[Install]\nWantedBy=default.target\n",
-                unit(program).replace('$', "$$"),
+                // Unlike in an argument, a `$` in the path of the program is only a `$`.
+                unit(program),
                 unit(&format!("PATH={path}"))
             ),
         }
@@ -129,13 +135,18 @@ impl Manager {
 pub fn install(home: &Path) -> Result<String, String> {
     let manager = Manager::here();
     let program = std::env::current_exe().map_err(|err| format!("this program cannot be found: {err}"))?;
+    let unusable = |p: &Path| format!("{} has a name a service cannot use", p.display());
     let readable = |p: &Path| {
         let text = p.to_str().filter(|t| !t.contains(char::is_control)).map(ToOwned::to_owned);
-        text.ok_or_else(|| format!("{} has a name a service cannot use", p.display()))
+        text.ok_or_else(|| unusable(p))
     };
     let path = std::env::var("PATH").ok().filter(|p| !p.is_empty() && !p.contains(char::is_control));
     let path = path.unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
-    let text = manager.render(&readable(&program)?, &readable(home)?, &path);
+    let name = readable(&program)?;
+    if !manager.can_start(&name) {
+        return Err(unusable(&program));
+    }
+    let text = manager.render(&name, &readable(home)?, &path);
     let file = manager.file(home);
     config::replace(&file, &text).map_err(|err| format!("cannot write {}: {err}", file.display()))?;
     manager.start(home, &file).map_err(|why| {

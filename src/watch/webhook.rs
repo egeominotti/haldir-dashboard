@@ -109,6 +109,8 @@ impl Webhook {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
+                // Ctrl+C is for all programs of a terminal. This one may have to finish first.
+                .process_group(0)
                 .kill_on_drop(true)
                 .spawn()
                 .map_err(|err| format!("`curl` cannot start: {err}"))?;
