@@ -91,7 +91,7 @@ impl Remote {
                 return Err(format!("{}. The present version stays", offline(why)).into());
             }
             End::Back(why) => {
-                let now = self.health().await.map(|h| plain(&h.version)).unwrap_or_else(|_| "before".into());
+                let now = self.health().await.map(|h| plain(h.version())).unwrap_or_else(|_| "before".into());
                 return Err(format!(
                     "Haldir {to} does not start: {why}. It went back to {now}, which is running"
                 )
@@ -104,7 +104,7 @@ impl Remote {
                 .into());
             }
         }
-        let running = plain(&self.still_well().await?.version);
+        let running = plain(self.still_well().await?.version());
         if running == to {
             Ok((Status::Done, format!("Haldir {to} is running.")))
         } else {

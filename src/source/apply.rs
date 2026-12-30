@@ -130,7 +130,10 @@ impl Remote {
         let ready = self.ready()?;
         let before = self.counters_before().await?;
         let ran = self.look(&format!("{}wake", wake(&ready))).await?;
-        if !ran.ok() {
+        // From 0.3.14 the order also fails when Haldir refuses the file or answers too late.
+        let answered =
+            |now: &Metrics| now.reloads > before.reloads || now.reloads_refused > before.reloads_refused;
+        if !ran.ok() && !self.counters().await.as_ref().is_some_and(answered) {
             return Err(ran.reason().into());
         }
         let taken = self.confirmed(&before).await;

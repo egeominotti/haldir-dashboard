@@ -284,3 +284,79 @@ fn a_service_that_refuses_to_reload_has_not_failed() {
     assert_eq!(node.text(), "v = 1\n");
     fs::remove_dir_all(&node.dir).unwrap();
 }
+
+/// From 0.3.14 the unit reloads with `haldir reload`, which waits for the answer of Haldir and fails
+/// when it was no, or when it got none. What it says goes to the same log. Words of 0.3.18.
+const WAITS_FOR_AN_ANSWER: &str = "say() { echo \"$1\" >> \"$CONF.log\"; }\n\
+    fails() {\n\
+      say \"error: $1\"\n\
+      say 'haldir.service: Control process exited, code=exited, status=1/FAILURE'\n\
+      say 'Reload failed for haldir.service - Haldir.'\n\
+      echo 'Job for haldir.service failed because the control process exited with error code.' >&2\n\
+      echo 'See \"systemctl status haldir.service\" and \"journalctl -xeu haldir.service\" for details.' >&2\n\
+      exit 1\n\
+    }\n\
+    [ \"$1\" = reload ] || exit 0\n\
+    if grep -q nope \"$CONF\"; then\n\
+      why='failed to read ML-DSA-65 public key `/nope.pub`: No such file or directory (os error 2)'\n\
+      say '{\"level\":\"WARN\",\"message\":\"config reload failed; keeping active configuration\",\"error\":\"'\"$why\"'\"}'\n\
+      say '{\"level\":\"WARN\",\"message\":\"SIGHUP reload rejected; continuing with active config\",\"error\":\"'\"$why\"'\"}'\n\
+      fails \"the daemon refused \\`$CONF\\` and keeps its old configuration; its log has the reason: journalctl -u haldir\"\n\
+    fi\n\
+    cp \"$CONF\" \"$CONF.read\"\n\
+    [ -e \"$CONF.quiet\" ] || say '{\"level\":\"INFO\",\"message\":\"hot-reloaded haldir configuration\"}'\n\
+    ! grep -q deaf \"$CONF\" || fails \"sent SIGHUP (kill -HUP), but it is unknown whether the daemon applied \\`$CONF\\`: \\\n\
+    connect 127.0.0.1:9099 failed: Connection refused (os error 61); see journalctl -u haldir\"";
+/// A place in the log is the number of its lines.
+const LOG: &str = "after=0\n\
+    for a; do case $a in\n\
+      --show-cursor) echo \"-- cursor: $(cat \"$CONF.log\" 2>/dev/null | wc -l | tr -d ' ')\"; exit;;\n\
+      --after-cursor=*) after=${a#*=};;\n\
+    esac; done\n\
+    tail -n +$((after + 1)) \"$CONF.log\"";
+
+/// How a change ends with that unit: the word, the reason, the file and what Haldir read last.
+fn reloaded_by_command(name: &str, new: &str, quiet: bool) -> (String, Option<String>, String, String) {
+    let node = Node::new(name);
+    for (program, text) in [("systemctl", WAITS_FOR_AN_ANSWER), ("journalctl", LOG)] {
+        fs::write(node.dir.join(program), format!("#!/bin/sh\n{text}\n")).unwrap();
+    }
+    fs::write(node.dir.join("haldir.toml.read"), "v = 1\n").unwrap();
+    if quiet {
+        fs::write(node.dir.join("haldir.toml.quiet"), "").unwrap();
+    }
+    let id = random_hex().unwrap();
+    let work = Work::Configure { old: "v = 1\n", new, how: Apply::Reload };
+    node.sh(&launch(&node.ready, &work, &id));
+    let end = node.end(&id);
+    let said = node.sh(&ask(&node.ready, &id)).1;
+    let read = fs::read_to_string(node.dir.join("haldir.toml.read")).unwrap();
+    let text = node.text();
+    fs::remove_dir_all(&node.dir).unwrap();
+    (end, complaint(&said), text, read)
+}
+
+#[test]
+fn a_refusal_that_the_unit_reports_too_keeps_its_reason() {
+    let (end, why, text, read) = reloaded_by_command("refusal", "v = 'nope'\n", false);
+    assert_eq!((end.as_str(), text.as_str(), read.as_str()), ("back", "v = 1\n", "v = 1\n"), "{why:?}");
+    assert!(why.as_ref().unwrap().contains("public key `/nope.pub`"), "{why:?}");
+}
+
+#[test]
+fn a_reload_that_got_no_answer_but_worked_is_done() {
+    let (end, why, text, read) = reloaded_by_command("unanswered", "v = 'deaf'\n", false);
+    assert_eq!(
+        (end.as_str(), text.as_str(), read.as_str()),
+        ("done", "v = 'deaf'\n", "v = 'deaf'\n"),
+        "{why:?}"
+    );
+}
+
+/// With `log_level = "error"` nobody can tell. The file goes back, and Haldir must follow it.
+#[test]
+fn haldir_and_its_file_agree_after_a_reload_that_nobody_can_judge() {
+    let (end, why, text, read) = reloaded_by_command("unjudged", "v = 'deaf'\n", true);
+    assert_eq!((end.as_str(), text.as_str(), read.as_str()), ("back", "v = 1\n", "v = 1\n"), "{why:?}");
+    assert!(why.as_ref().unwrap().contains("unknown whether the daemon applied"), "{why:?}");
+}
