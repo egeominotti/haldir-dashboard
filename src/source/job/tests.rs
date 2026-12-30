@@ -340,3 +340,63 @@ fn a_reload_that_fails_is_judged_by_the_log() {
     assert_eq!((state.as_str(), text.as_str()), ("done", "v = 2\n"));
     fs::remove_dir_all(&node.dir).unwrap();
 }
+
+/// Two tabs prepared the same step back. The second yes must not undo the first one.
+#[test]
+fn a_second_step_back_does_not_return_to_where_it_began() {
+    let node = Node::new("twice");
+    let program = |name: &str, version: &str| {
+        let text =
+            format!("#!/bin/sh\n[ \"$1\" != --version ] || {{ echo haldir {version}; exit; }}\n{HALDIR}\n");
+        fs::write(node.dir.join(name), text).unwrap();
+        fs::set_permissions(node.dir.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    program("haldir", "0.3.18");
+    program("haldir.prev", "0.3.17");
+    let version = |name: &str| node.sh(&format!("'{}' --version", node.dir.join(name).display())).1;
+    let back = || {
+        let id = random_hex().unwrap();
+        assert_eq!(node.sh(&launch(&node.ready, &Work::Rollback("0.3.17"), &id)).0, Some(0));
+        (node.end(&id), node.sh(&ask(&node.ready, &id)).1)
+    };
+    assert_eq!(back().0, "done");
+    assert_eq!((&*version("haldir"), &*version("haldir.prev")), ("haldir 0.3.17\n", "haldir 0.3.18\n"));
+    let (state, said) = back();
+    assert_eq!((&*version("haldir"), &*state), ("haldir 0.3.17\n", "refused"), "{said}");
+    fs::remove_dir_all(&node.dir).unwrap();
+}
+
+/// Somebody else saves the file while Haldir tries the new one, for example to repair it.
+#[test]
+fn going_back_does_not_lose_what_somebody_saved_meanwhile() {
+    let node = Node::new("editor");
+    let systemctl = "case $1 in\n\
+        restart) ! grep -q broken \"$CONF\" || echo 'v = 3 # by hand, broken' > \"$CONF\";;\n\
+        show) ! grep -q broken \"$CONF\" || echo SubState=auto-restart;;\n\
+        esac";
+    fs::write(node.dir.join("systemctl"), format!("#!/bin/sh\n{systemctl}\n")).unwrap();
+    let id = random_hex().unwrap();
+    assert_eq!(node.change("v = 1\n", "v = 'broken'\n", &id), Some(0));
+    assert_eq!((node.end(&id).as_str(), node.text().as_str()), ("back", "v = 1\n"));
+    let files = fs::read_dir(&node.dir).unwrap().map(|f| f.unwrap().path());
+    let kept: Vec<_> = files.filter(|f| fs::read_to_string(f).unwrap().contains("by hand")).collect();
+    assert!(kept.iter().any(|f| f.extension().is_some_and(|e| e == "bak")), "{kept:?}");
+    let said = node.sh(&ask(&node.ready, &id)).1;
+    assert!(said.contains("-edited.bak"), "{said}");
+    fs::remove_dir_all(&node.dir).unwrap();
+}
+
+/// The directory was closed, or the copy taken away, while Haldir tried the new file.
+#[test]
+fn a_file_that_cannot_come_back_is_not_called_back() {
+    let node = Node::new("stuck");
+    let systemctl = "case $1 in\n\
+        restart) rm -f \"$CONF\".*.bak;;\n\
+        show) [ -e \"$CONF.once\" ] || { : > \"$CONF.once\"; echo SubState=auto-restart; };;\n\
+        esac";
+    fs::write(node.dir.join("systemctl"), format!("#!/bin/sh\n{systemctl}\n")).unwrap();
+    let id = random_hex().unwrap();
+    assert_eq!(node.change("v = 1\n", "v = 2\n", &id), Some(0));
+    assert_eq!((node.end(&id).as_str(), node.text().as_str()), ("stuck", "v = 2\n"));
+    fs::remove_dir_all(&node.dir).unwrap();
+}

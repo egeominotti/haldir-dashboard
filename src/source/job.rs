@@ -37,6 +37,8 @@ pub(super) enum End {
     Back(String),
     /// It did not work, and Haldir does not run with what was there before either.
     Down(String),
+    /// It did not work, and what was there before could not be put back.
+    Stuck(String),
     /// Nothing was touched.
     Untouched(String),
 }
@@ -44,14 +46,15 @@ pub(super) enum End {
 /// What a job left behind, besides how it ended.
 pub(super) struct Report {
     pub end: End,
-    /// Where the configuration from before is kept.
+    /// Where the configuration from before is kept. After going back: what somebody else saved while
+    /// Haldir tried the new one.
     pub backup: Option<String>,
 }
 
 pub(super) enum Work<'a> {
     Configure { old: &'a str, new: &'a str, how: Apply },
     Update(&'a str),
-    Rollback,
+    Rollback(&'a str),
 }
 
 impl Remote {
@@ -60,7 +63,7 @@ impl Remote {
         let id = random_hex().map_err(|_| "this computer cannot make random numbers")?;
         let limit = match work {
             Work::Configure { .. } => Duration::from_secs(150),
-            Work::Update(_) | Work::Rollback => Duration::from_secs(420),
+            Work::Update(_) | Work::Rollback(_) => Duration::from_secs(420),
         };
         let untouched = |why: &str| Report { end: End::Untouched(why.into()), backup: None };
         let mut started = false;
@@ -115,6 +118,7 @@ impl Remote {
                 "done" => End::Done,
                 "back" => End::Back(why()),
                 "down" => End::Down(why()),
+                "stuck" => End::Stuck(why()),
                 "changed" => End::Untouched("the configuration on the node changed in the meantime".into()),
                 "refused" => End::Untouched(why()),
                 "nothing" if started || is_newer(running, now_ms().saturating_sub(sent)) => {
@@ -201,7 +205,7 @@ fn launch(ready: &Ready, work: &Work<'_>, id: &str) -> String {
     let (prepare, body) = match work {
         Work::Configure { old, new, how } => (copies(ready, old, new), configure(ready, *how)),
         Work::Update(to) => ("t= b=\n".to_owned(), update(ready, to)),
-        Work::Rollback => ("t= b=\n".to_owned(), rollback(ready)),
+        Work::Rollback(to) => ("t= b=\n".to_owned(), rollback(ready, to)),
     };
     let job = quote(&format!("{}{body}", common(ready)));
     format!(
@@ -354,16 +358,23 @@ fn configure(ready: &Ready, how: Apply) -> String {
         ),
     };
     // The way back is a rename: it works on a full disk too. Haldir reads that file as well, because it
-    // may have taken the new one without saying so.
+    // may have taken the new one without saying so. What somebody else saved meanwhile stays under
+    // another name.
     format!(
         "fails=\n{take}\
          cmp -s \"$b\" \"$f\" || {{ tell changed ''; exit; }}\n\
+         put=$(cksum < \"$t\")\n\
          mv -f \"$t\" \"$f\" || {{ tell refused 'error: the file cannot be replaced'; exit; }}\n\
          t=\n\
          if take; then tell done ''; exit; fi\n\
          if [ -z \"$fails\" ]; then w=$(heard); else w=\"error: Haldir could not be told to read its file again: ${{fails#error: }}\"; fi\n\
-         mv -f \"$b\" \"$f\"\n\
-         b=\n\
+         e=\n\
+         if [ -f \"$f\" ] && [ \"$(cksum < \"$f\")\" != \"$put\" ]; then\n\
+           e=\"${{b%.bak}}-edited.bak\"\n\
+           ln -f \"$f\" \"$e\" 2>/dev/null || cp -p \"$f\" \"$e\"\n\
+         fi\n\
+         mv -f \"$b\" \"$f\" || {{ [ -f \"$b\" ] || b=; tell stuck \"$w\"; exit; }}\n\
+         b=$e\n\
          if take; then tell back \"$w\"; elif [ -n \"$fails\" ]; then tell refused \"$w\"; else tell down \"$w\"; fi"
     )
 }
@@ -401,10 +412,14 @@ fn update(ready: &Ready, to: &str) -> String {
     )
 }
 
-/// The program that is replaced becomes the previous one, so that this can be undone too.
-fn rollback(ready: &Ready) -> String {
+/// The program that is replaced becomes the previous one, so that this can be undone too. For the
+/// same reason it must still be the version in the plan: another step back leads forward again.
+fn rollback(ready: &Ready, to: &str) -> String {
     format!(
         "{keep}\
+         v=$(limited 10 \"$p.prev\" --version 2>/dev/null)\n\
+         v=${{v#haldir }}\n\
+         [ \"${{v#v}}\" = {to} ] || {{ tell refused 'error: the previous version on the node is another one by now'; exit; }}\n\
          cp -p \"$p.prev\" \"$k.new\" && mv -f \"$k.new\" \"$p\" || {{ tell refused 'error: the previous program cannot be copied'; exit; }}\n\
          if begin; then\n\
            ! limited 10 \"$k\" --version >/dev/null 2>&1 || mv -f \"$k\" \"$p.prev\"\n\
@@ -414,6 +429,7 @@ fn rollback(ready: &Ready) -> String {
          mv -f \"$k\" \"$p\"\n\
          if begin; then tell back \"$w\"; else tell down \"$w\"; fi",
         keep = keep(ready),
+        to = quote(to),
     )
 }
 

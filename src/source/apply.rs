@@ -25,6 +25,8 @@ const NEWER: &str = "The previous file did not work any more, so the new one is 
 const UNSURE: &str = "The previous file may not be back";
 /// Before the path of the file from before.
 const BACKUP: &str = " The previous file is /";
+/// Before the path of a file that somebody wrote while Haldir tried another one.
+const EDITED: &str = " What somebody else saved meanwhile is in /";
 
 /// How a change of the configuration that did not work left the node, without the reasons: those can
 /// quote a value from the file, and are for the screen only.
@@ -36,7 +38,11 @@ pub fn without_reasons(text: &str) -> String {
     let last = ends.iter().filter_map(|end| rest.rfind(end).map(|at| (at, *end))).max();
     let after = last.and_then(|(at, _)| rest.get(at..)).unwrap_or(rest);
     let end = last.map(|(_, end)| format!(" {end}.")).unwrap_or_default();
-    let backup = after.rfind(BACKUP).and_then(|at| after.get(at..)).unwrap_or_default();
+    let backup = after
+        .rfind(BACKUP)
+        .or_else(|| after.rfind(EDITED))
+        .and_then(|at| after.get(at..))
+        .unwrap_or_default();
     format!("{first}.{end}{backup}")
 }
 
@@ -84,14 +90,21 @@ impl Remote {
         };
         let fails = if how == Apply::Restart { "Haldir does not start" } else { "Haldir refused it" };
         let report = self.carry(&ready, &Work::Configure { old, new, how }).await?;
+        let kept =
+            || report.backup.as_ref().map(|b| format!(" The previous file is {b}.")).unwrap_or_default();
+        let edited = || {
+            let edited = report.backup.as_deref().and_then(|b| b.strip_prefix('/'));
+            edited.map(|b| format!(".{EDITED}{b}")).unwrap_or_default()
+        };
         match report.end {
             End::Done => {}
             End::Untouched(why) => return Err(format!("{why}. {UNTOUCHED}").into()),
-            End::Back(why) => return Err(format!("{fails}: {why}. {BACK}").into()),
-            End::Down(why) => return Err(format!("{fails}: {why}. {DOWN}").into()),
+            End::Back(why) => return Err(format!("{fails}: {why}. {BACK}{}", edited()).into()),
+            End::Down(why) => return Err(format!("{fails}: {why}. {DOWN}{}", edited()).into()),
+            End::Stuck(why) => return Err(format!("{fails}: {why}. {STUCK}.{}", kept()).into()),
         }
         self.changed.notify_one();
-        let kept = report.backup.map(|b| format!(" The previous file is {b}.")).unwrap_or_default();
+        let kept = kept();
         let taken = match before {
             Some(before) => self.confirmed(&before).await,
             None => self.still_well().await,
@@ -112,7 +125,7 @@ impl Remote {
                 End::Done => format!("{why}. {BACK}").into(),
                 End::Untouched(again) => format!("{why}. {STUCK}: {again}.{kept}").into(),
                 End::Back(again) => format!("{why}. {NEWER}: {again}.{kept}").into(),
-                End::Down(again) => format!("{why}. {EITHER}: {again}.{kept}").into(),
+                End::Down(again) | End::Stuck(again) => format!("{why}. {EITHER}: {again}.{kept}").into(),
             },
             Err(again) => Trouble::Lost(format!("{why}. {UNSURE}: {}.{kept}", again.text())),
         })
@@ -387,6 +400,10 @@ mod tests {
             (
                 &format!("Haldir refused it: \"hunter2\". {NEWER}: \"hunter2\".{kept}"),
                 &format!("Haldir refused it. {NEWER}.{kept}"),
+            ),
+            (
+                "Haldir does not start: \"hunter2\". The previous configuration is back and running. What somebody else saved meanwhile is in /etc/haldir/haldir.toml.1-edited.bak.",
+                "Haldir does not start. The previous configuration is back and running. What somebody else saved meanwhile is in /etc/haldir/haldir.toml.1-edited.bak.",
             ),
             ("Something new: \"hunter2\".", "Something new."),
         ] {

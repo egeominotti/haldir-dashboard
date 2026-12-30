@@ -86,7 +86,7 @@ impl Remote {
         if self.health().await.is_ok_and(|h| h.online) {
             self.would_start().await?;
         }
-        let work = if up { Work::Update(to) } else { Work::Rollback };
+        let work = if up { Work::Update(to) } else { Work::Rollback(to) };
         let report = self.carry(&ready, &work).await?;
         self.changed.notify_one();
         match report.end {
@@ -101,7 +101,7 @@ impl Remote {
                 )
                 .into());
             }
-            End::Down(why) => {
+            End::Down(why) | End::Stuck(why) => {
                 return Err(format!(
                     "Haldir {to} does not start: {why}. The version from before is back, but it does not run either"
                 )
