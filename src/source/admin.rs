@@ -99,6 +99,10 @@ impl Admin {
     }
 
     pub(super) async fn reloads(&mut self) -> Reloads {
+        // What comes to an older question is the count of then, and Haldir may have read its file since.
+        if self.waiting.is_some() && matches!(self.get("/metrics").await, Err(AdminError::Silent)) {
+            return Reloads::Unknown;
+        }
         match self.get("/metrics").await {
             // Counted from the first one on.
             Ok(text) => Reloads::Count(crate::parse::metrics(&text).reloads.unwrap_or(0)),
@@ -178,5 +182,26 @@ mod tests {
         };
         let (asked, _stream) = tokio::join!(admin.get_within("/metrics", Duration::from_secs(5)), next);
         assert_eq!(asked, Ok("ok".into()));
+    }
+
+    /// An answer that comes late tells the count of when it was asked, and Haldir may have read its file since.
+    #[tokio::test]
+    async fn the_count_of_reloads_is_never_from_before() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut admin = Admin::new(Endpoint::Tcp(listener.local_addr().unwrap()));
+        assert_eq!(admin.get_within("/metrics", Duration::from_millis(100)).await, Err(AdminError::Silent));
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let haldir = tokio::spawn(async move {
+            for count in [4, 5] {
+                let mut asked = [0; 512];
+                assert!(tokio::io::AsyncReadExt::read(&mut stream, &mut asked).await.unwrap() > 0);
+                let text = format!("haldir_config_reloads_total {count}\n");
+                let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{text}", text.len());
+                tokio::io::AsyncWriteExt::write_all(&mut stream, answer.as_bytes()).await.unwrap();
+            }
+            stream
+        });
+        assert_eq!(admin.reloads().await, Reloads::Count(5));
+        drop(haldir);
     }
 }
