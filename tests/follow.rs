@@ -581,8 +581,13 @@ fn an_old_log_is_not_kept_open() {
         assert_eq!(numbers(&session.read(&mut tail)), range(1, 4));
         let open = |session: &Session| {
             let pid = session.child.id().to_string();
-            let out = Command::new("lsof").args(["-n", "-P", "-p", &pid]).output().unwrap();
-            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let mut list = Command::new("lsof");
+            list.args(["-n", "-P", "-p", &pid]);
+            if Path::new("/proc/self/fd").exists() {
+                list = Command::new("ls");
+                list.args(["-l", &format!("/proc/{pid}/fd")]);
+            }
+            let text = String::from_utf8(list.output().unwrap().stdout).unwrap();
             let mut files: Vec<_> =
                 text.lines().filter_map(|l| l.split("audit.jsonl").nth(1)).map(str::to_owned).collect();
             files.dedup();
