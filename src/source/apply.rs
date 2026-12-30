@@ -23,6 +23,9 @@ const STUCK: &str = "The previous file could not be put back";
 const EITHER: &str = "Haldir does not run with the previous file either";
 const NEWER: &str = "The previous file did not work any more, so the new one is active";
 const UNSURE: &str = "The previous file may not be back";
+/// Haldir keeps running when it does not take a file on a reload.
+const REFUSES: &str = "The previous file is back, and Haldir refuses it too, so it goes on with what it had";
+const EITHER_ONE: &str = "The previous file is back, but Haldir may still work with the new one";
 /// Before the path of the file from before.
 const BACKUP: &str = " The previous file is /";
 /// Before the path of a file that somebody wrote while Haldir tried another one.
@@ -34,7 +37,7 @@ pub fn without_reasons(text: &str) -> String {
     let Some((first, rest)) = text.split_once(':') else {
         return text.to_owned();
     };
-    let ends = [UNTOUCHED, BACK, DOWN, STUCK, EITHER, NEWER, UNSURE];
+    let ends = [UNTOUCHED, BACK, DOWN, STUCK, EITHER, NEWER, UNSURE, REFUSES, EITHER_ONE];
     let last = ends.iter().filter_map(|end| rest.rfind(end).map(|at| (at, *end))).max();
     let after = last.and_then(|(at, _)| rest.get(at..)).unwrap_or(rest);
     let end = last.map(|(_, end)| format!(" {end}.")).unwrap_or_default();
@@ -100,7 +103,11 @@ impl Remote {
             End::Done => {}
             End::Untouched(why) => return Err(format!("{why}. {UNTOUCHED}").into()),
             End::Back(why) => return Err(format!("{fails}: {why}. {BACK}{}", edited()).into()),
-            End::Down(why) => return Err(format!("{fails}: {why}. {DOWN}{}", edited()).into()),
+            End::Down(why) => {
+                let left = if how == Apply::Reload { REFUSES } else { DOWN };
+                return Err(format!("{fails}: {why}. {left}{}", edited()).into());
+            }
+            End::Unsure(why) => return Err(self.read_again(before.as_ref(), &why, &edited()).await),
             End::Stuck(why) => return Err(format!("{fails}: {why}. {STUCK}.{}", kept()).into()),
         }
         self.changed.notify_one();
@@ -123,12 +130,28 @@ impl Remote {
         Err(match self.carry(&ready, &Work::Configure { old: new, new: old, how }).await {
             Ok(back) => match back.end {
                 End::Done => format!("{why}. {BACK}").into(),
-                End::Untouched(again) => format!("{why}. {STUCK}: {again}.{kept}").into(),
+                End::Untouched(again) | End::Unsure(again) => {
+                    format!("{why}. {STUCK}: {again}.{kept}").into()
+                }
                 End::Back(again) => format!("{why}. {NEWER}: {again}.{kept}").into(),
                 End::Down(again) | End::Stuck(again) => format!("{why}. {EITHER}: {again}.{kept}").into(),
             },
             Err(again) => Trouble::Lost(format!("{why}. {UNSURE}: {}.{kept}", again.text())),
         })
+    }
+
+    /// The file from before is back, but both orders to read a file failed, and the log is silent. Haldir
+    /// may have taken the new one in between, so it reads the old one until it says so.
+    async fn read_again(&self, before: Option<&Metrics>, why: &str, edited: &str) -> Trouble {
+        if self.reload().await.is_ok() {
+            return format!("{why}. {BACK}{edited}").into();
+        }
+        let now = self.counters().await;
+        if now.zip(before).is_some_and(|(now, before)| now.reloads == before.reloads) {
+            let left = if edited.is_empty() { UNTOUCHED } else { BACK };
+            return format!("{why}. {left}{edited}").into();
+        }
+        Trouble::Lost(format!("{why}. {EITHER_ONE}{edited}"))
     }
 
     /// Whether Haldir can be told to read its configuration again, or why not. Nothing changes.
@@ -144,7 +167,7 @@ impl Remote {
         let before = self.counters_before().await?;
         let ran = self.look(&format!("{}wake", wake(&ready))).await?;
         if !ran.ok() {
-            // The service can also fail because Haldir refused the file, or took it late. Haldir knows.
+            // From 0.3.14 the order also fails when Haldir refuses the file or answers too late.
             let why = of_systemd(&ran);
             let now = self.counters().await.ok_or_else(|| Trouble::Lost(why.clone()))?;
             if now.reloads <= before.reloads && now.reloads_refused <= before.reloads_refused {

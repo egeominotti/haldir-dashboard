@@ -39,6 +39,8 @@ pub(super) enum End {
     Down(String),
     /// It did not work, and what was there before could not be put back.
     Stuck(String),
+    /// What was there before is back, and nobody knows which of the two Haldir works with.
+    Unsure(String),
     /// Nothing was touched.
     Untouched(String),
 }
@@ -119,6 +121,7 @@ impl Remote {
                 "back" => End::Back(why()),
                 "down" => End::Down(why()),
                 "stuck" => End::Stuck(why()),
+                "unsure" => End::Unsure(why()),
                 "changed" => End::Untouched("the configuration on the node changed in the meantime".into()),
                 "refused" => End::Untouched(why()),
                 "nothing" if started || is_newer(running, now_ms().saturating_sub(sent)) => {
@@ -346,16 +349,20 @@ fn common(ready: &Ready) -> String {
 fn configure(ready: &Ready, how: Apply) -> String {
     // Asked before anything changes: a Haldir that nobody can signal never stopped running.
     const KNOWN: &str = "if deaf; then w=$(one 2>&1) || untouched refused \"$w\"; fi\n";
-    // Haldir says in its log whether it took the file. A service that asks it on the way fails also when
-    // the answer was late, so the log counts more.
+    // Haldir says in its log whether it took the file. From 0.3.14 the order to reload also fails when
+    // Haldir refuses the file or does not answer in time: then too the log knows better.
     const LISTEN: &str = "n=0\n\
         while [ $n -lt 12 ]; do\n\
           case $(heard) in\n\
-            *'reload rejected'*) fails=; return 1;;\n\
+            *'reload rejected'*|*'the daemon refused'*) fails=; return 1;;\n\
             *'hot-reloaded haldir'*|*'hot-reloaded policy'*) fails=; return 0;;\n\
           esac\n\
           n=$((n + 1)); sleep 0.25\n\
-        done\n";
+        done\n\
+        case $fails in 'Job for '*)\n\
+          said=$(heard | sed -n 's/^error: //p' | tail -n 1)\n\
+          fails=${said:-$fails};;\n\
+        esac\n";
     let take = match how {
         Apply::Restart => "take() { begin; }\n".to_owned(),
         Apply::Reload => format!(
@@ -367,7 +374,8 @@ fn configure(ready: &Ready, how: Apply) -> String {
     };
     // The way back is a rename: it works on a full disk too. Haldir reads that file as well, because it
     // may have taken the new one without saying so. What somebody else saved meanwhile stays under
-    // another name.
+    // another name. When Haldir said no to the new one, it still works with the old one, even if the second
+    // order does not reach it.
     format!(
         "fails=\n\
          untouched() {{ rm -f \"$b\"; b=; tell \"$1\" \"$2\"; exit; }}\n\
@@ -377,7 +385,8 @@ fn configure(ready: &Ready, how: Apply) -> String {
          mv -f \"$t\" \"$f\" || untouched refused 'error: the file cannot be replaced'\n\
          t=\n\
          if take; then tell done ''; exit; fi\n\
-         if [ -z \"$fails\" ]; then w=$(heard); else w=\"error: Haldir could not be told to read its file again: ${{fails#error: }}\"; fi\n\
+         w=$(heard) why=${{fails#error: }}\n\
+         [ -z \"$why\" ] || w=\"$w\nerror: $why\"\n\
          e=\n\
          if [ -f \"$f\" ] && [ \"$(cksum < \"$f\")\" != \"$put\" ]; then\n\
            e=\"${{b%.bak}}-edited.bak\"\n\
@@ -385,7 +394,9 @@ fn configure(ready: &Ready, how: Apply) -> String {
          fi\n\
          mv -f \"$b\" \"$f\" || {{ [ -f \"$b\" ] || b=; tell stuck \"$w\"; exit; }}\n\
          b=$e\n\
-         if take; then tell back \"$w\"; elif [ -n \"$fails\" ]; then tell refused \"$w\"; else tell down \"$w\"; fi"
+         if take; then tell back \"$w\"\n\
+         elif [ -z \"$why\" ]; then if [ -n \"$fails\" ]; then tell back \"$w\"; else tell down \"$w\"; fi\n\
+         else tell unsure \"error: Haldir could not be told to read its file again: $why\"; fi"
     )
 }
 

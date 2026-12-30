@@ -3,12 +3,18 @@
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
 
 use haldir_dashboard::actions::{catalogue, form, toml_edit};
 use haldir_dashboard::source::{Header, Method, ReadCommand, Request, SafeText, SafeUri};
 use support::{Dashboard, Haldir, configure, haldir_bin, recent, temp_dir, version};
+
+fn patch(version: &str) -> u32 {
+    version.rsplit('.').next().and_then(|p| p.parse().ok()).unwrap()
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn this_computer_is_watched_and_answers() {
@@ -95,7 +101,6 @@ async fn the_catalogue_matches_the_real_program() {
     dashboard.live("localhost").await;
     let source = dashboard.source("localhost").await;
     let node = source.remote().unwrap();
-    let patch = |v: &str| v.rsplit('.').next().and_then(|p| p.parse::<u32>().ok()).unwrap();
     let ours = patch(&version(&bin));
     let known = || catalogue::all().iter().filter(|s| s.since.as_deref().is_none_or(|v| patch(v) <= ours));
     let defaults = known().filter_map(|s| Some((s.name.clone(), s.default.clone()?))).collect();
@@ -112,6 +117,34 @@ async fn the_catalogue_matches_the_real_program() {
     }
     let wrong = node.check_config("mode = \"standalone\"\nnonsense = 1\n").await;
     assert_eq!(wrong.map_err(|why| why.text()), Err("line 2: unknown field `nonsense`".to_owned()));
+}
+
+/// Haldir names what it knows when it meets something it does not know.
+#[test]
+fn no_setting_of_the_real_program_is_missing() {
+    let Some(bin) = haldir_bin() else { return };
+    let file = temp_dir();
+    let file = file.path().join("haldir.toml");
+    let keys = |section: &str| -> BTreeSet<String> {
+        fs::write(&file, format!("{section}\nnonsense = 1\n")).unwrap();
+        let out = Command::new(&bin).args(["validate-config", "--config"]).arg(&file).output().unwrap();
+        let said = String::from_utf8(out.stderr).unwrap();
+        let (_, known) = said.split_once("unknown field `nonsense`, expected ").expect(&said);
+        known.split('`').skip(1).step_by(2).map(str::to_owned).collect()
+    };
+    let ours = patch(&version(&bin));
+    let known = catalogue::all().iter().filter(|s| s.since.as_deref().is_none_or(|v| patch(v) <= ours));
+    let known: BTreeSet<String> = known.map(|s| s.name.clone()).collect();
+    let sections: BTreeSet<&str> = known.iter().filter_map(|name| Some(name.split_once('.')?.0)).collect();
+    let mut real = BTreeSet::new();
+    for key in keys("") {
+        if sections.contains(&*key) {
+            real.extend(keys(&format!("[{key}]")).into_iter().map(|name| format!("{key}.{name}")));
+        } else {
+            real.insert(key);
+        }
+    }
+    assert_eq!(known.symmetric_difference(&real).collect::<Vec<_>>(), Vec::<&String>::new());
 }
 
 #[tokio::test(flavor = "multi_thread")]

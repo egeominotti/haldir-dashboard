@@ -273,7 +273,7 @@ fn a_service_that_cannot_reload_is_told_by_a_signal() {
     fs::remove_dir_all(&node.dir).unwrap();
 }
 
-/// Haldir still works with the file from before, so nothing went wrong with it.
+/// The order fails for both files, and nobody says whether Haldir read one: its counters have to tell.
 #[test]
 fn a_service_that_refuses_to_reload_has_not_failed() {
     let node = Node::new("shut");
@@ -281,7 +281,7 @@ fn a_service_that_refuses_to_reload_has_not_failed() {
     let id = random_hex().unwrap();
     let work = Work::Configure { old: "v = 1\n", new: "v = 2\n", how: Apply::Reload };
     node.sh(&launch(&node.ready, &work, &id));
-    assert_eq!(node.end(&id), "refused");
+    assert_eq!(node.end(&id), "unsure");
     let said = node.sh(&ask(&node.ready, &id)).1;
     assert!(said.contains("could not be told to read its file again: no way in"), "{said}");
     assert_eq!(node.text(), "v = 1\n");
@@ -479,4 +479,116 @@ fn an_update_that_goes_back_leaves_no_step_back_to_the_same_version() {
         assert_eq!(fs::read_to_string(&file).ok().as_deref(), prev);
     }
     fs::remove_dir_all(&node.dir).unwrap();
+}
+
+/// From 0.3.14 the unit reloads with `haldir reload`, which waits for the answer of Haldir and fails
+/// when it was no, or when it got none. What it says goes to the same log. Words of 0.3.18.
+const WAITS_FOR_AN_ANSWER: &str = "say() { echo \"$1\" >> \"$CONF.log\"; }\n\
+    fails() {\n\
+      say \"error: $1\"\n\
+      say 'haldir.service: Control process exited, code=exited, status=1/FAILURE'\n\
+      say 'Reload failed for haldir.service - Haldir.'\n\
+      echo 'Job for haldir.service failed because the control process exited with error code.' >&2\n\
+      echo 'See \"systemctl status haldir.service\" and \"journalctl -xeu haldir.service\" for details.' >&2\n\
+      exit 1\n\
+    }\n\
+    [ \"$1\" = reload ] || exit 0\n\
+    if grep -q nope \"$CONF\"; then\n\
+      why='failed to read ML-DSA-65 public key `/nope.pub`: No such file or directory (os error 2)'\n\
+      say '{\"level\":\"WARN\",\"message\":\"config reload failed; keeping active configuration\",\"error\":\"'\"$why\"'\"}'\n\
+      say '{\"level\":\"WARN\",\"message\":\"SIGHUP reload rejected; continuing with active config\",\"error\":\"'\"$why\"'\"}'\n\
+      fails \"the daemon refused \\`$CONF\\` and keeps its old configuration; its log has the reason: journalctl -u haldir\"\n\
+    fi\n\
+    cp \"$CONF\" \"$CONF.read\"\n\
+    [ -e \"$CONF.quiet\" ] || say '{\"level\":\"INFO\",\"message\":\"hot-reloaded haldir configuration\"}'\n\
+    ! grep -q deaf \"$CONF\" || fails \"sent SIGHUP (kill -HUP), but it is unknown whether the daemon applied \\`$CONF\\`: \\\n\
+    connect 127.0.0.1:9099 failed: Connection refused (os error 61); see journalctl -u haldir\"";
+/// A place in the log is the number of its lines.
+const LOG: &str = "after=0\n\
+    for a; do case $a in\n\
+      --show-cursor) echo \"-- cursor: $(cat \"$CONF.log\" 2>/dev/null | wc -l | tr -d ' ')\"; exit;;\n\
+      --after-cursor=*) after=${a#*=};;\n\
+    esac; done\n\
+    tail -n +$((after + 1)) \"$CONF.log\"";
+
+/// How a change ends with that unit: the word, the reason, the file and what Haldir read last.
+fn reloaded_by_command(name: &str, new: &str, quiet: bool) -> (String, Option<String>, String, String) {
+    let node = Node::new(name);
+    for (program, text) in [("systemctl", WAITS_FOR_AN_ANSWER), ("journalctl", LOG)] {
+        fs::write(node.dir.join(program), format!("#!/bin/sh\n{text}\n")).unwrap();
+    }
+    fs::write(node.dir.join("haldir.toml.read"), "v = 1\n").unwrap();
+    if quiet {
+        fs::write(node.dir.join("haldir.toml.quiet"), "").unwrap();
+    }
+    let id = random_hex().unwrap();
+    let work = Work::Configure { old: "v = 1\n", new, how: Apply::Reload };
+    node.sh(&launch(&node.ready, &work, &id));
+    let end = node.end(&id);
+    let said = node.sh(&ask(&node.ready, &id)).1;
+    let read = fs::read_to_string(node.dir.join("haldir.toml.read")).unwrap();
+    let text = node.text();
+    fs::remove_dir_all(&node.dir).unwrap();
+    (end, complaint(&said), text, read)
+}
+
+#[test]
+fn a_refusal_that_the_unit_reports_too_keeps_its_reason() {
+    let (end, why, text, read) = reloaded_by_command("refusal", "v = 'nope'\n", false);
+    assert_eq!((end.as_str(), text.as_str(), read.as_str()), ("back", "v = 1\n", "v = 1\n"), "{why:?}");
+    assert!(why.as_ref().unwrap().contains("public key `/nope.pub`"), "{why:?}");
+}
+
+#[test]
+fn a_reload_that_got_no_answer_but_worked_is_done() {
+    let (end, why, text, read) = reloaded_by_command("unanswered", "v = 'deaf'\n", false);
+    assert_eq!(
+        (end.as_str(), text.as_str(), read.as_str()),
+        ("done", "v = 'deaf'\n", "v = 'deaf'\n"),
+        "{why:?}"
+    );
+}
+
+/// With `log_level = "error"` nobody can tell. The file goes back, and Haldir must follow it.
+#[test]
+fn haldir_and_its_file_agree_after_a_reload_that_nobody_can_judge() {
+    let (end, why, text, read) = reloaded_by_command("unjudged", "v = 'deaf'\n", true);
+    assert_eq!((end.as_str(), text.as_str(), read.as_str()), ("back", "v = 1\n", "v = 1\n"), "{why:?}");
+    assert!(why.as_ref().unwrap().contains("unknown whether the daemon applied"), "{why:?}");
+}
+
+/// The word at the end and the reason, when both orders to read the file fail in their own way.
+fn after_two_failures(name: &str, first: &str, second: &str) -> (String, Option<String>) {
+    let node = Node::new(name);
+    let systemctl = format!(
+        "[ \"$1\" = reload ] || exit 0\n\
+         say() {{ echo \"$1\" >> \"$CONF.log\"; }}\n\
+         if grep -q 'v = 1' \"$CONF\"; then {second}; else {first}; fi\n\
+         echo 'Job for haldir.service failed.' >&2; exit 1"
+    );
+    for (program, text) in [("systemctl", systemctl.as_str()), ("journalctl", LOG)] {
+        fs::write(node.dir.join(program), format!("#!/bin/sh\n{text}\n")).unwrap();
+    }
+    let id = random_hex().unwrap();
+    let work = Work::Configure { old: "v = 1\n", new: "v = 2\n", how: Apply::Reload };
+    node.sh(&launch(&node.ready, &work, &id));
+    let end = node.end(&id);
+    let said = node.sh(&ask(&node.ready, &id)).1;
+    assert_eq!(node.text(), "v = 1\n");
+    fs::remove_dir_all(&node.dir).unwrap();
+    (end, complaint(&said))
+}
+
+/// A Haldir that refused the new file still works with the old one, whatever the second order did.
+#[test]
+fn what_haldir_runs_is_told_only_when_somebody_knows() {
+    let no = "say 'SIGHUP reload rejected'; say 'error: no such key'";
+    let (end, why) = after_two_failures("known", no, ":");
+    assert_eq!((end.as_str(), why.as_deref()), ("back", Some("no such key")));
+    let (end, why) = after_two_failures("neither", no, no);
+    assert_eq!((end.as_str(), why.as_deref()), ("down", Some("no such key")));
+    // It may have taken the new file in silence, and then refused the old one.
+    for second in [":", no] {
+        assert_eq!(after_two_failures("silent", ":", second).0, "unsure", "{second}");
+    }
 }
