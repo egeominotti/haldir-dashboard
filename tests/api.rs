@@ -512,6 +512,17 @@ fn a_closed_terminal_ends_it_unless_it_was_started_with_nohup() {
     assert!(kept.ends_on("-TERM"));
 }
 
+#[tokio::test]
+async fn campaigns_come_without_the_rest_of_the_report() {
+    let app = app();
+    let (router, cookie) = (router(app.clone()), cookie(&app));
+    let (status, all) = get(&router, "/api/campaigns", &cookie).await;
+    let all = all.as_array().unwrap();
+    assert_eq!((status, all.len()), (StatusCode::OK, demo::DemoNode::all().count()));
+    assert!(all.iter().filter(|one| one["ok"] == true).all(|one| one["data"].is_array()), "{all:?}");
+    assert!(all.iter().any(|one| one["ok"] == true));
+}
+
 /// What it did can be long out of memory.
 #[tokio::test]
 async fn whoever_is_still_blocked_is_found_without_events() {

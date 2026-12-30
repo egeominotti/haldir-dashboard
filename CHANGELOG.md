@@ -5,9 +5,44 @@ What users notice, newest first. The full notes and the files are on the [releas
 ## Unreleased
 
 ### Added
+- Works with Haldir up to 0.3.18, with its settings `http.preserve_host` and `http.client_ip_header`.
 - Releases carry an attestation: anybody can check that the files were built from this repository.
 
+### Changed
+- A block or a restart that would let a firewall cut off this dashboard is refused, with the reason.
+- With many nodes and much traffic it needs about half the memory and the processor time.
+- A webhook that takes a message but never answers holds the others back for about a quarter of an hour, and no longer for ever.
+- If you run the alerts on Linux, run `haldir-dashboard watch --install` once more: a message on its way is then finished when the service stops.
+
 ### Fixed
+Changing a node:
+- "Nothing was touched" was said although Haldir ran the new configuration, when the order to reload failed. This happened with Haldir 0.3.14 and later.
+- A file that broke after the plan was shown could stop a working Haldir at the next restart or update.
+- Going back to the previous configuration overwrote what somebody had saved in the meantime. It is now kept next to the file.
+- Going back a version twice, from two tabs, led forward again.
+- The security labels of the configuration file were lost, and comments in lists moved to another address.
+- A good update was called failed when the counters of Haldir were off.
+
+Mesh and kernel:
+- A list of members that could not be read was replaced by an empty one, and with it the certificates to refuse were forgotten.
+- A node that was only half taken out could not come back, and a node written as `user@server` could not be linked.
+- Making the authority, removing Tetragon or replacing a policy can be interrupted and done again.
+
+Page:
+- A double click on some buttons could confirm a plan that nobody had read.
+- After a restart of the dashboard, what was typed is still there, not only configuration changes.
+- A failed request looked like an empty list in some places.
+- On a phone the keyboard stays in the panel that is open, and long names no longer push the page aside.
+- In spreadsheets that divide at `;`, a path in the exported list could become a formula.
+
+Alerts and connections:
+- A clock that had been wrong could silence news about intruders, or repeat it.
+- It goes on after the terminal closes when started with `nohup`.
+- A Haldir that hangs no longer collects open connections, and `ProxyCommand` ends with its `ssh`.
+- A log whose first line was cut by a power failure hid all events of the node.
+- Two dashboards open at once no longer undo each other's settings.
+
+Installer:
 - Uninstalling while alerts ran in the background left them running, and their service behind, with no program to remove it. Both now go too.
 - `curl ... | sudo sh` on a Mac gave `~/.haldir` to root, and the program could not save anything. The installer now refuses.
 - The licenses of musl and of Rust's own library were missing from the archives.
