@@ -2,7 +2,7 @@
 //! leaves it. Certificates are made by the `haldir` program installed here.
 
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::os::unix::fs::DirBuilderExt;
@@ -80,9 +80,46 @@ impl Keys {
         fs::read_to_string(self.dir().join("peer-ca.crt")).ok()
     }
 
-    fn ledger(&self) -> Ledger {
-        let text = fs::read_to_string(self.dir().join("members.json")).unwrap_or_default();
-        serde_json::from_str(&text).unwrap_or_default()
+    /// Fails when there is one that cannot be read. Written again without what it knew, the
+    /// certificates of nodes that left would be accepted again.
+    fn ledger(&self) -> Result<Ledger, String> {
+        let path = self.dir().join("members.json");
+        let why = |err: &dyn std::fmt::Display| format!("cannot read {}: {err}", path.display());
+        match fs::read_to_string(&path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Ledger::default()),
+            Err(err) => Err(why(&err)),
+            Ok(text) => serde_json::from_str(&text).map_err(|err| why(&err)),
+        }
+    }
+
+    /// Another dashboard of this user may be changing the same files. Held until it is dropped.
+    async fn turn(&self) -> Option<File> {
+        let dir = File::open(self.dir()).ok()?;
+        while matches!(dir.try_lock(), Err(TryLockError::WouldBlock)) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Some(dir)
+    }
+
+    /// Haldir was stopped while it made the authority, before anybody got a certificate from it.
+    fn is_halfway(&self, ledger: &Ledger) -> bool {
+        let Ledger { issued, retired, replaced, gone, .. } = ledger;
+        let missing = |name: &&str| fs::metadata(self.dir().join(name)).map_or(true, |file| file.len() == 0);
+        issued.is_empty()
+            && retired.is_empty()
+            && replaced.is_empty()
+            && gone.is_empty()
+            && ["peer-ca.crt", "peer-ca.key", "haldir-peer.key"].iter().any(missing)
+    }
+
+    /// Nothing is deleted: somebody may have made these keys by hand.
+    fn set_aside(&self) -> std::io::Result<()> {
+        for path in fs::read_dir(self.dir())?.flatten().map(|file| file.path()) {
+            if path.extension().is_some_and(|end| end == "crt" || end == "key") {
+                fs::rename(&path, format!("{}.unfinished", path.display()))?;
+            }
+        }
+        Ok(())
     }
 
     fn write(&self, ledger: &Ledger) -> Result<(), String> {
@@ -93,7 +130,7 @@ impl Keys {
 
     /// The name a certificate was made for. A node that is gone may be known only by its address.
     pub fn name(&self, node: &str, address: &str) -> String {
-        let Ledger { issued, gone, .. } = self.ledger();
+        let Ledger { issued, gone, .. } = self.ledger().unwrap_or_default();
         if issued.contains_key(node) {
             return node.to_owned();
         }
@@ -105,7 +142,7 @@ impl Keys {
 
     /// Every address this node ever had, but for those where another member is now.
     pub fn addresses(&self, node: &str) -> Vec<IpAddr> {
-        let ledger = self.ledger();
+        let ledger = self.ledger().unwrap_or_default();
         let before = [ledger.moved.get(node), ledger.gone.get(node)];
         let all = before.into_iter().flatten().flatten().chain(ledger.issued.get(node));
         all.filter(|ip| !ledger.issued.iter().any(|(name, at)| name != node && at == *ip)).copied().collect()
@@ -113,13 +150,13 @@ impl Keys {
 
     /// Certificates that no member may accept any more.
     pub fn retired(&self) -> Vec<String> {
-        self.ledger().retired
+        self.ledger().unwrap_or_default().retired
     }
 
     /// Whether this is the certificate that was made for this member at this address.
     pub fn is_current(&self, member: &Member, certificate: &str) -> bool {
         let name = member.node.as_str();
-        self.ledger().issued.get(name) == Some(&member.address)
+        self.ledger().unwrap_or_default().issued.get(name) == Some(&member.address)
             && self.papers(name).is_ok_and(|papers| papers.certificate.trim() == certificate.trim())
     }
 
@@ -131,7 +168,11 @@ impl Keys {
         made.map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
         let text = dir.to_str().ok_or("the home directory has a name that cannot be used")?;
         let (ca, key) = (format!("{text}/peer-ca.crt"), format!("{text}/peer-ca.key"));
-        let mut ledger = self.ledger();
+        let _turn = self.turn().await;
+        let mut ledger = self.ledger()?;
+        if self.is_halfway(&ledger) {
+            self.set_aside().map_err(|err| format!("cannot write in {text}: {err}"))?;
+        }
         for member in members {
             let (name, address) = (member.node.as_str(), member.address.to_string());
             if ledger.issued.get(name) == Some(&member.address) && self.papers(name).is_ok() {
@@ -183,7 +224,7 @@ impl Keys {
     /// The serial numbers of all certificates a node ever got, to refuse them, along with those of
     /// everybody who left. `None` when no certificate of it is known here.
     pub async fn serials(&self, node: &str) -> Result<Option<Vec<String>>, String> {
-        let mut ledger = self.ledger();
+        let mut ledger = self.ledger()?;
         let now = self.serial(node).await?;
         if now.is_none() && !ledger.gone.contains_key(node) {
             return Ok(None);
@@ -215,7 +256,8 @@ impl Keys {
 
     /// After a node is out, its certificate must not be handed out again, nor accepted.
     pub async fn retire(&self, node: &str) -> Result<(), String> {
-        let mut ledger = self.ledger();
+        let _turn = self.turn().await;
+        let mut ledger = self.ledger()?;
         let Some(address) = ledger.issued.remove(node) else { return Ok(()) };
         let mut places = ledger.moved.remove(node).unwrap_or_default();
         places.push(address);
