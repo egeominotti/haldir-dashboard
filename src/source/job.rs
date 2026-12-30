@@ -334,19 +334,24 @@ fn common(ready: &Ready) -> String {
 fn configure(ready: &Ready, how: Apply) -> String {
     // Asked before anything changes: a Haldir that nobody can signal never stopped running.
     const KNOWN: &str = "if deaf; then w=$(one 2>&1) || { tell refused \"$w\"; exit; }; fi\n";
-    // Haldir says in its log whether it took the file.
+    // Haldir says in its log whether it took the file. From 0.3.14 the order to reload also fails when
+    // Haldir refuses the file or does not answer in time: then too the log knows better.
     const LISTEN: &str = "n=0\n\
         while [ $n -lt 12 ]; do\n\
           case $(heard) in\n\
-            *'reload rejected'*) return 1;;\n\
-            *'hot-reloaded haldir'*|*'hot-reloaded policy'*) return 0;;\n\
+            *'reload rejected'*|*'the daemon refused'*) fails=; return 1;;\n\
+            *'hot-reloaded haldir'*|*'hot-reloaded policy'*) fails=; return 0;;\n\
           esac\n\
           n=$((n + 1)); sleep 0.25\n\
-        done\n";
+        done\n\
+        case $fails in 'Job for '*)\n\
+          w=$(heard | sed -n 's/^error: //p' | tail -n 1)\n\
+          fails=${w:-$fails};;\n\
+        esac\n";
     let take = match how {
         Apply::Restart => "take() { begin; }\n".to_owned(),
         Apply::Reload => format!(
-            "{}take() {{\nmark\nfails=$(wake 2>&1) || {{ fails=${{fails:-it gave no reason}}; return 1; }}\nfails=\n{}}}\n{KNOWN}",
+            "{}take() {{\nmark\nif fails=$(wake 2>&1); then fails=; else fails=${{fails:-it gave no reason}}; fi\n{}[ -z \"$fails\" ]\n}}\n{KNOWN}",
             wake(ready),
             if ready.at.service { LISTEN } else { "" },
         ),
@@ -358,11 +363,14 @@ fn configure(ready: &Ready, how: Apply) -> String {
          mv -f \"$t\" \"$f\" || {{ tell refused 'error: the file cannot be replaced'; exit; }}\n\
          t=\n\
          if take; then tell done ''; exit; fi\n\
-         w=$(heard)\n\
+         w=$(heard) why=$fails\n\
          mv -f \"$b\" \"$f\"\n\
          b=\n\
-         [ -z \"$fails\" ] || {{ tell refused \"error: Haldir could not be told to read its file again: ${{fails#error: }}\"; exit; }}\n\
-         if take; then tell back \"$w\"; else tell down \"$w\"; fi"
+         [ -z \"$why\" ] || w=\"$w\n\
+error: ${{why#error: }}\"\n\
+         if take; then tell back \"$w\"\n\
+         elif [ -n \"$fails\" ]; then tell refused \"error: Haldir could not be told to read its file again: ${{fails#error: }}\"\n\
+         else tell down \"$w\"; fi"
     )
 }
 

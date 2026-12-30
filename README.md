@@ -8,7 +8,7 @@ It is one program that runs on your own computer, macOS or Linux. It reaches you
 
 ## Status
 
-Made for Haldir 0.3, and tested with 0.3.6 and 0.3.8. The programs are not signed; the installer checks their checksums.
+Made for Haldir 0.3, and tested with 0.3.6, 0.3.8 and 0.3.18. The programs are not signed; the installer checks their checksums.
 
 ## Install
 
