@@ -83,7 +83,7 @@ impl Node {
         loop {
             let said = self.sh(&ask(&self.ready, id)).1;
             let state = said.lines().next().unwrap_or_default().to_owned();
-            if state != "working" || Instant::now() > end {
+            if !state.starts_with("working") || Instant::now() > end {
                 // After `nothing` it says since when the server runs.
                 return state.split(' ').next().unwrap_or_default().to_owned();
             }
@@ -398,5 +398,33 @@ fn a_file_that_cannot_come_back_is_not_called_back() {
     let id = random_hex().unwrap();
     assert_eq!(node.change("v = 1\n", "v = 2\n", &id), Some(0));
     assert_eq!((node.end(&id).as_str(), node.text().as_str()), ("stuck", "v = 2\n"));
+    fs::remove_dir_all(&node.dir).unwrap();
+}
+
+#[test]
+fn a_change_that_was_killed_is_not_called_busy() {
+    let (node, id) = (Node::new("killed"), random_hex().unwrap());
+    assert_eq!(node.change("v = 1\n", "v = 'broken'\n", &id), Some(0));
+    let lock = fs::read_link(node.dir.join("haldir.toml.haldir-dashboard")).unwrap();
+    assert!(Command::new("kill").args(["-9", lock.to_str().unwrap()]).status().unwrap().success());
+    let began = Instant::now();
+    assert_eq!(node.end(&id), "gone");
+    assert!(began.elapsed() < Duration::from_secs(10));
+    fs::remove_dir_all(&node.dir).unwrap();
+}
+
+/// Such as the label that lets a confined Haldir read its file.
+#[test]
+fn what_the_system_noted_about_the_file_stays() {
+    let node = Node::new("notes");
+    let note = |args: &[&str]| Command::new(args[0]).args(&args[1..]).arg(&node.config).output();
+    let is_set = note(&["setfattr", "-n", "user.note", "-v", "ours"]).is_ok_and(|out| out.status.success());
+    if is_set {
+        let id = random_hex().unwrap();
+        assert_eq!(node.change("v = 1\n", "v = 2\n", &id), Some(0));
+        assert_eq!((node.end(&id).as_str(), node.text().as_str()), ("done", "v = 2\n"));
+        let kept = note(&["getfattr", "-n", "user.note"]).unwrap();
+        assert!(String::from_utf8_lossy(&kept.stdout).contains("ours"), "{kept:?}");
+    }
     fs::remove_dir_all(&node.dir).unwrap();
 }

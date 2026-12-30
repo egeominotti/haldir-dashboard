@@ -125,6 +125,10 @@ impl Remote {
                     let why = "the node forgot how the change ended, as after a restart of the server";
                     return Err(Trouble::Lost(why.into()));
                 }
+                "gone" => {
+                    let why = "the change was interrupted on the node, so nobody knows how far it came";
+                    return Err(Trouble::Lost(why.into()));
+                }
                 "nothing" => End::Untouched("the connection was lost before the node got the change".into()),
                 _ => {
                     sleep(LOOK).await;
@@ -247,14 +251,14 @@ fn launch(ready: &Ready, work: &Work<'_>, id: &str) -> String {
 }
 
 /// Asks how a job is doing, and waits a little for news. `nothing` is final, and comes with the
-/// seconds since the server started.
+/// seconds since the server started. `gone` is a job that somebody ended before it could say more.
 fn ask(ready: &Ready, id: &str) -> String {
     format!(
         "{place}n=0\n\
          while :; do\n\
            s=$(head -n 1 \"$r\" 2>/dev/null)\n\
            case $s in\n\
-             working) ;;\n\
+             'working '*) kill -0 \"${{s#working }}\" 2>/dev/null || break;;\n\
              'waiting '*) kill -0 \"${{s#waiting }}\" 2>/dev/null || break;;\n\
              ''|nothing) break;;\n\
              *) cat \"$r\"; exit 0;;\n\
@@ -266,6 +270,7 @@ fn ask(ready: &Ready, id: &str) -> String {
          case $(head -n 1 \"$r\" 2>/dev/null) in\n\
            ''|waiting*|nothing)\n\
              echo nothing > \"$r\" && echo \"nothing $(cut -d. -f1 /proc/uptime 2>/dev/null)\";;\n\
+           'working '*) echo gone;;\n\
            *) cat \"$r\";;\n\
          esac",
         place = place(id),
@@ -274,12 +279,13 @@ fn ask(ready: &Ready, id: &str) -> String {
 }
 
 /// The new text next to the file under a name nobody can guess, accepted by Haldir, and a copy
-/// of the present one. Both keep owner and permissions.
+/// of the present one. Both keep owner, permissions and what the system noted about the file, such
+/// as the label that lets a confined Haldir read it.
 fn copies(ready: &Ready, old: &str, new: &str) -> String {
     let (old, new) = (quote(old), quote(new));
     format!(
         "printf %s {old} | cmp -s - \"$f\" || exit {CHANGED}\n\
-         t=$(mktemp \"$f.XXXXXX\") && cp -p \"$f\" \"$t\" && printf %s {new} > \"$t\" || exit 4\n\
+         t=$(mktemp \"$f.XXXXXX\") && cp -a \"$f\" \"$t\" && printf %s {new} > \"$t\" || exit 4\n\
          printf %s {new} | cmp -s - \"$t\" || {{ echo 'the disk is full' >&2; exit 4; }}\n\
          (cd {dir} 2>/dev/null; {haldir} validate-config --config \"$t\" >/dev/null) || exit {REFUSED}\n\
          sync \"$t\" 2>/dev/null\n\
@@ -287,7 +293,7 @@ fn copies(ready: &Ready, old: &str, new: &str) -> String {
          b=\"$f.$s.bak\"\n\
          n=1\n\
          while [ -e \"$b\" ]; do n=$((n + 1)); b=\"$f.$s-$n.bak\"; done\n\
-         cp -p \"$f\" \"$b\" && printf %s {old} | cmp -s - \"$b\" || {{ rm -f \"$b\"; exit 4; }}\n\
+         cp -a \"$f\" \"$b\" && printf %s {old} | cmp -s - \"$b\" || {{ rm -f \"$b\"; exit 4; }}\n\
          n='[0-9][0-9][0-9][0-9]'\n\
          set -- \"$f\".$n$n-$n[0-9][0-9]*.bak\n\
          while [ $# -gt {BACKUPS} ]; do [ \"$1\" = \"$b\" ] || rm -f \"$1\"; shift; done\n",
@@ -309,7 +315,7 @@ fn common(ready: &Ready) -> String {
          trap 'rm -f \"$l\"; [ -z \"$t\" ] || rm -f \"$t\"' EXIT\n\
          trap '' HUP PIPE\n\
          tell() {{ {{ echo \"$1\"; echo \"$b\"; printf '%s\\n' \"$2\"; }} > \"$r.new\" && mv -f \"$r.new\" \"$r\"; }}\n\
-         tell working ''\n\
+         tell \"working $$\" ''\n\
          {LIMITED}\
          haldir() {{ (cd {dir} 2>/dev/null; limited 10 {haldir} \"$@\"); }}\n\
          mark() {{ c=$(journalctl -u {unit} -n 0 --show-cursor 2>/dev/null | sed -n 's/^-- cursor: //p'); }}\n\
@@ -371,7 +377,7 @@ fn configure(ready: &Ready, how: Apply) -> String {
          e=\n\
          if [ -f \"$f\" ] && [ \"$(cksum < \"$f\")\" != \"$put\" ]; then\n\
            e=\"${{b%.bak}}-edited.bak\"\n\
-           ln -f \"$f\" \"$e\" 2>/dev/null || cp -p \"$f\" \"$e\"\n\
+           ln -f \"$f\" \"$e\" 2>/dev/null || cp -a \"$f\" \"$e\"\n\
          fi\n\
          mv -f \"$b\" \"$f\" || {{ [ -f \"$b\" ] || b=; tell stuck \"$w\"; exit; }}\n\
          b=$e\n\
@@ -386,7 +392,7 @@ fn keep(ready: &Ready) -> String {
         "p=$(readlink -f {binary}) && [ -f \"$p\" ] || {{ tell refused 'error: the program is not there'; exit; }}\n\
          k=\"$p.haldir-dashboard\"\n\
          trap 'rm -f \"$l\" \"$k\" \"$k.prev\" \"$k.new\"' EXIT\n\
-         ln -f \"$p\" \"$k\" 2>/dev/null || cp -p \"$p\" \"$k\" || {{ tell refused 'error: the present program cannot be kept'; exit; }}\n",
+         ln -f \"$p\" \"$k\" 2>/dev/null || cp -a \"$p\" \"$k\" || {{ tell refused 'error: the present program cannot be kept'; exit; }}\n",
         binary = quote(ready.at.binary.as_str()),
     )
 }
@@ -394,7 +400,7 @@ fn keep(ready: &Ready) -> String {
 fn update(ready: &Ready, to: &str) -> String {
     format!(
         "{keep}\
-         [ ! -f \"$p.prev\" ] || cp -p \"$p.prev\" \"$k.prev\"\n\
+         [ ! -f \"$p.prev\" ] || cp -a \"$p.prev\" \"$k.prev\"\n\
          back() {{ mv -f \"$k\" \"$p\"; [ ! -f \"$k.prev\" ] || mv -f \"$k.prev\" \"$p.prev\"; }}\n\
          w=$(limited 300 \"$p\" update --version {to} --json 2>&1)\n\
          c=$?\n\
@@ -420,7 +426,7 @@ fn rollback(ready: &Ready, to: &str) -> String {
          v=$(limited 10 \"$p.prev\" --version 2>/dev/null)\n\
          v=${{v#haldir }}\n\
          [ \"${{v#v}}\" = {to} ] || {{ tell refused 'error: the previous version on the node is another one by now'; exit; }}\n\
-         cp -p \"$p.prev\" \"$k.new\" && mv -f \"$k.new\" \"$p\" || {{ tell refused 'error: the previous program cannot be copied'; exit; }}\n\
+         cp -a \"$p.prev\" \"$k.new\" && mv -f \"$k.new\" \"$p\" || {{ tell refused 'error: the previous program cannot be copied'; exit; }}\n\
          if begin; then\n\
            ! limited 10 \"$k\" --version >/dev/null 2>&1 || mv -f \"$k\" \"$p.prev\"\n\
            tell done ''; exit\n\
