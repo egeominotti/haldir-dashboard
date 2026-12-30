@@ -3,8 +3,10 @@
 
 use std::collections::BTreeMap;
 
-use ::toml_edit::{Array, Decor, DocumentMut, Item, Table, Value, value};
+use ::toml_edit::{Array, DocumentMut, Item, Table, Value, value};
 use serde_json::Value as Json;
+
+use super::rows::Rows;
 
 /// Settings by name, such as `http.listen_addr`.
 pub type Values = BTreeMap<String, Json>;
@@ -100,26 +102,14 @@ fn scalar(json: &Json) -> Option<Value> {
 
 /// Entries that stay keep their comments, and new ones are written like the ones before.
 fn replace(list: &mut Array, new: &[Json]) -> Option<()> {
-    let old: Vec<Value> = list.iter().cloned().collect();
-    let same = |a: &Value, b: &Value| {
-        a.clone().decorated("", "").to_string() == b.clone().decorated("", "").to_string()
-    };
-    let mut before =
-        old.last().and_then(|v| v.decor().prefix()).and_then(|p| p.as_str()).unwrap_or(" ").to_owned();
-    if before.contains('#') {
-        before = "\n  ".into();
+    let old = Rows::read(list);
+    let mut rows = Vec::new();
+    for json in new {
+        let wanted = scalar(json)?.decorated("", "");
+        let same = old.rows.iter().find(|row| row.value.to_string() == wanted.to_string());
+        rows.push(same.cloned().unwrap_or_else(|| old.new_row(wanted)));
     }
-    list.clear();
-    for (at, json) in new.iter().enumerate() {
-        let wanted = scalar(json)?;
-        let entry = old.iter().find(|v| same(v, &wanted)).cloned().unwrap_or_else(|| {
-            let mut entry = wanted;
-            let first = at == 0 && !before.contains('\n');
-            *entry.decor_mut() = Decor::new(if first { "" } else { &before }, "");
-            entry
-        });
-        list.push_formatted(entry);
-    }
+    old.write(rows, list);
     Some(())
 }
 
@@ -160,7 +150,11 @@ mod tests {
         assert_eq!(values(&new).unwrap()["allowlist_cidrs"], json!(["10.0.0.0/8", "192.0.2.1/32"]));
         let new = change(&new, "allowlist_cidrs", json!([]));
         assert_eq!(values(&new).unwrap()["allowlist_cidrs"], json!([]));
-        assert_eq!(change("a = [1, 2]\n", "a", json!([2, 3])), "a = [ 2, 3]\n");
+        assert_eq!(change("a = [1, 2]\n", "a", json!([2, 3])), "a = [2, 3]\n");
+        let two = "a = [ # both\n  1, # one\n  2, # two\n]\n";
+        assert_eq!(change(two, "a", json!([2, 3])), "a = [ # both\n  2, # two\n  3,\n]\n");
+        assert_eq!(change(two, "a", json!([2, 1])), "a = [ # both\n  2, # two\n  1, # one\n]\n");
+        assert_eq!(change("a = [1, 2]\n", "a", json!([2, 1])), "a = [2, 1]\n");
         assert_eq!(change("[t]\n", "t.a", json!(["x", "y"])), "[t]\na = [\"x\", \"y\"]\n");
     }
 

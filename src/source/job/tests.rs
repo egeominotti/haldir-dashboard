@@ -83,7 +83,7 @@ impl Node {
         loop {
             let said = self.sh(&ask(&self.ready, id)).1;
             let state = said.lines().next().unwrap_or_default().to_owned();
-            if state != "working" || Instant::now() > end {
+            if !state.starts_with("working") || Instant::now() > end {
                 // After `nothing` it says since when the server runs.
                 return state.split(' ').next().unwrap_or_default().to_owned();
             }
@@ -267,10 +267,13 @@ fn a_service_that_cannot_reload_is_told_by_a_signal() {
     node.sh(&launch(&node.ready, &work, &id));
     assert_eq!((node.end(&id).as_str(), node.text().as_str()), ("refused", "v = 2\n"));
     assert_eq!(node.number(), file, "it was changed and put back");
+    let files = fs::read_dir(&node.dir).unwrap().map(|f| f.unwrap().path());
+    let copies = files.filter(|f| f.extension().is_some_and(|e| e == "bak")).count();
+    assert_eq!(copies, 1, "a copy of a file that never changed");
     fs::remove_dir_all(&node.dir).unwrap();
 }
 
-/// Haldir still works with the file from before, so nothing went wrong with it.
+/// The order fails for both files, and nobody says whether Haldir read one: its counters have to tell.
 #[test]
 fn a_service_that_refuses_to_reload_has_not_failed() {
     let node = Node::new("shut");
@@ -278,10 +281,203 @@ fn a_service_that_refuses_to_reload_has_not_failed() {
     let id = random_hex().unwrap();
     let work = Work::Configure { old: "v = 1\n", new: "v = 2\n", how: Apply::Reload };
     node.sh(&launch(&node.ready, &work, &id));
-    assert_eq!(node.end(&id), "refused");
+    assert_eq!(node.end(&id), "unsure");
     let said = node.sh(&ask(&node.ready, &id)).1;
     assert!(said.contains("could not be told to read its file again: no way in"), "{said}");
     assert_eq!(node.text(), "v = 1\n");
+    fs::remove_dir_all(&node.dir).unwrap();
+}
+
+/// From 0.3.15 the service asks Haldir how the reload went, and fails when Haldir refused the file or
+/// did not answer in time. The log knows more than that.
+#[test]
+fn a_reload_that_fails_is_judged_by_the_log() {
+    let node = Node::new("answer");
+    let log = node.dir.join("log");
+    let program = |name: &str, text: &str| {
+        fs::write(node.dir.join(name), format!("#!/bin/sh\n{text}\n")).unwrap();
+    };
+    program(
+        "journalctl",
+        &format!(
+            "a=$*\ncase $a in *show-cursor*) echo \"-- cursor: $(wc -l < '{0}' | tr -d ' ')\";;\n\
+             *after-cursor=*) n=${{a#*after-cursor=}}; tail -n +$((${{n%% *}} + 1)) '{0}';; esac",
+            log.display()
+        ),
+    );
+    let reload = |new: &str, log_line: &str| {
+        fs::write(&log, "INFO hot-reloaded haldir configuration\n").unwrap();
+        fs::write(node.dir.join("reloads"), "").unwrap();
+        program(
+            "systemctl",
+            &format!(
+                "[ \"$1\" = reload ] || exit 0\n\
+                 cat \"$CONF\" >> '{dir}/reloads'\n\
+                 if grep -q 'v = 1' \"$CONF\"; then echo 'hot-reloaded haldir configuration' >> '{dir}/log'; exit 0; fi\n\
+                 {log_line}\n\
+                 echo 'Job for haldir.service failed because the control process exited with error code.' >&2\n\
+                 echo 'See \"systemctl status haldir.service\" and \"journalctl -xeu haldir.service\" for details.' >&2\n\
+                 exit 1",
+                dir = node.dir.display()
+            ),
+        );
+        let id = random_hex().unwrap();
+        let work = Work::Configure { old: "v = 1\n", new, how: Apply::Reload };
+        assert_eq!(node.sh(&launch(&node.ready, &work, &id)).0, Some(0));
+        let state = node.end(&id);
+        let said = node.sh(&ask(&node.ready, &id)).1;
+        (state, node.text(), said, fs::read_to_string(node.dir.join("reloads")).unwrap())
+    };
+    let rejected = r#"echo '{"message":"SIGHUP reload rejected; continuing","error":"no such certificate"}' >> "$(dirname "$CONF")/log""#;
+    let (state, text, said, _) = reload("v = 2\n", rejected);
+    assert!(state == "back" && text == "v = 1\n" && said.contains("no such certificate"), "{state} {said}");
+
+    // Nobody knows whether Haldir has the new one, so it must read the one from before again.
+    let (state, text, said, reloads) = reload("v = 2\n", ":");
+    assert_eq!((text.as_str(), reloads.as_str()), ("v = 1\n", "v = 2\nv = 1\n"));
+    assert!(state == "back" && said.contains("Job for haldir.service failed"), "{state} {said}");
+
+    // It took the file, only too slowly for the service.
+    let taken = "echo 'hot-reloaded haldir configuration' >> \"$(dirname \"$CONF\")/log\"";
+    let (state, text, ..) = reload("v = 2\n", taken);
+    assert_eq!((state.as_str(), text.as_str()), ("done", "v = 2\n"));
+    fs::remove_dir_all(&node.dir).unwrap();
+}
+
+/// Two tabs prepared the same step back. The second yes must not undo the first one.
+#[test]
+fn a_second_step_back_does_not_return_to_where_it_began() {
+    let node = Node::new("twice");
+    let program = |name: &str, version: &str| {
+        let text =
+            format!("#!/bin/sh\n[ \"$1\" != --version ] || {{ echo haldir {version}; exit; }}\n{HALDIR}\n");
+        fs::write(node.dir.join(name), text).unwrap();
+        fs::set_permissions(node.dir.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    program("haldir", "0.3.18");
+    program("haldir.prev", "0.3.17");
+    let version = |name: &str| node.sh(&format!("'{}' --version", node.dir.join(name).display())).1;
+    let back = || {
+        let id = random_hex().unwrap();
+        assert_eq!(node.sh(&launch(&node.ready, &Work::Rollback("0.3.17"), &id)).0, Some(0));
+        (node.end(&id), node.sh(&ask(&node.ready, &id)).1)
+    };
+    assert_eq!(back().0, "done");
+    assert_eq!((&*version("haldir"), &*version("haldir.prev")), ("haldir 0.3.17\n", "haldir 0.3.18\n"));
+    let (state, said) = back();
+    assert_eq!((&*version("haldir"), &*state), ("haldir 0.3.17\n", "refused"), "{said}");
+    fs::remove_dir_all(&node.dir).unwrap();
+}
+
+/// Somebody else saves the file while Haldir tries the new one, for example to repair it.
+#[test]
+fn going_back_does_not_lose_what_somebody_saved_meanwhile() {
+    let node = Node::new("editor");
+    let systemctl = "case $1 in\n\
+        restart) ! grep -q broken \"$CONF\" || echo 'v = 3 # by hand, broken' > \"$CONF\";;\n\
+        show) ! grep -q broken \"$CONF\" || echo SubState=auto-restart;;\n\
+        esac";
+    fs::write(node.dir.join("systemctl"), format!("#!/bin/sh\n{systemctl}\n")).unwrap();
+    let id = random_hex().unwrap();
+    assert_eq!(node.change("v = 1\n", "v = 'broken'\n", &id), Some(0));
+    assert_eq!((node.end(&id).as_str(), node.text().as_str()), ("back", "v = 1\n"));
+    let files = fs::read_dir(&node.dir).unwrap().map(|f| f.unwrap().path());
+    let kept: Vec<_> = files.filter(|f| fs::read_to_string(f).unwrap().contains("by hand")).collect();
+    assert!(kept.iter().any(|f| f.extension().is_some_and(|e| e == "bak")), "{kept:?}");
+    let said = node.sh(&ask(&node.ready, &id)).1;
+    assert!(said.contains("-edited.bak"), "{said}");
+    fs::remove_dir_all(&node.dir).unwrap();
+}
+
+/// The directory was closed, or the copy taken away, while Haldir tried the new file.
+#[test]
+fn a_file_that_cannot_come_back_is_not_called_back() {
+    let node = Node::new("stuck");
+    let systemctl = "case $1 in\n\
+        restart) rm -f \"$CONF\".*.bak;;\n\
+        show) [ -e \"$CONF.once\" ] || { : > \"$CONF.once\"; echo SubState=auto-restart; };;\n\
+        esac";
+    fs::write(node.dir.join("systemctl"), format!("#!/bin/sh\n{systemctl}\n")).unwrap();
+    let id = random_hex().unwrap();
+    assert_eq!(node.change("v = 1\n", "v = 2\n", &id), Some(0));
+    assert_eq!((node.end(&id).as_str(), node.text().as_str()), ("stuck", "v = 2\n"));
+    fs::remove_dir_all(&node.dir).unwrap();
+}
+
+#[test]
+fn a_change_that_was_killed_is_not_called_busy() {
+    let (node, id) = (Node::new("killed"), random_hex().unwrap());
+    assert_eq!(node.change("v = 1\n", "v = 'broken'\n", &id), Some(0));
+    let lock = fs::read_link(node.dir.join("haldir.toml.haldir-dashboard")).unwrap();
+    assert!(Command::new("kill").args(["-9", lock.to_str().unwrap()]).status().unwrap().success());
+    let began = Instant::now();
+    assert_eq!(node.end(&id), "gone");
+    assert!(began.elapsed() < Duration::from_secs(10));
+    fs::remove_dir_all(&node.dir).unwrap();
+}
+
+/// Such as the label that lets a confined Haldir read its file.
+#[test]
+fn what_the_system_noted_about_the_file_stays() {
+    let node = Node::new("notes");
+    let note = |args: &[&str]| Command::new(args[0]).args(&args[1..]).arg(&node.config).output();
+    let is_set = note(&["setfattr", "-n", "user.note", "-v", "ours"]).is_ok_and(|out| out.status.success());
+    if is_set {
+        let id = random_hex().unwrap();
+        assert_eq!(node.change("v = 1\n", "v = 2\n", &id), Some(0));
+        assert_eq!((node.end(&id).as_str(), node.text().as_str()), ("done", "v = 2\n"));
+        let kept = note(&["getfattr", "-n", "user.note"]).unwrap();
+        assert!(String::from_utf8_lossy(&kept.stdout).contains("ours"), "{kept:?}");
+    }
+    fs::remove_dir_all(&node.dir).unwrap();
+}
+
+/// Alpine has the `ps` of Busybox.
+#[test]
+fn haldir_is_found_where_ps_knows_few_options() {
+    let node = Node::new("ps");
+    let ps = "#!/bin/sh\n[ \"$1\" = -o ] || { echo 'ps: unrecognized option: x' >&2; exit 1; }\n\
+        PATH=/bin:/usr/bin exec ps -axo pid,ppid,args\n";
+    fs::write(node.dir.join("ps"), ps).unwrap();
+    fs::set_permissions(node.dir.join("ps"), fs::Permissions::from_mode(0o755)).unwrap();
+    let config = node.config.to_str().unwrap();
+    let script = ["-c", "while :; do sleep 0.1; done", "haldir", "run", "--config", config];
+    let mut haldir = Command::new("sh").args(script).spawn().unwrap();
+    let (code, said) = node.sh(&format!("{}one", one(&node.ready)));
+    let id = haldir.id().to_string();
+    haldir.kill().unwrap();
+    haldir.wait().unwrap();
+    assert_eq!((code, said.trim()), (Some(0), &*id));
+    fs::remove_dir_all(&node.dir).unwrap();
+}
+
+/// The updater keeps the present version as the previous one, and then the new one does not start.
+#[test]
+fn an_update_that_goes_back_leaves_no_step_back_to_the_same_version() {
+    let node = Node::new("update");
+    let new = "[ \"$1\" != --version ] || { echo haldir 0.3.19; exit; }; [ \"$1\" != status ]";
+    let old = format!(
+        "if [ \"$1\" = update ]; then\n\
+           cp \"$0\" \"$0.tmp\" && mv \"$0.tmp\" \"$0.prev\"\n\
+           printf '#!/bin/sh\\n%s\\n' '{new}' > \"$0.tmp\"; chmod 755 \"$0.tmp\"; mv \"$0.tmp\" \"$0\"; exit\n\
+         fi\n{HALDIR}"
+    );
+    let program = node.dir.join("haldir");
+    fs::write(&program, format!("#!/bin/sh\n{old}\n")).unwrap();
+    let systemctl = "[ \"$1\" != show ] || ! \"$(dirname \"$CONF\")/haldir\" --version | grep -q 0.3.19 || echo SubState=auto-restart";
+    fs::write(node.dir.join("systemctl"), format!("#!/bin/sh\n{systemctl}\n")).unwrap();
+    let before = fs::read_to_string(&program).unwrap();
+    for prev in [None, Some("older")] {
+        let file = node.dir.join("haldir.prev");
+        if let Some(text) = prev {
+            fs::write(&file, text).unwrap();
+        }
+        let id = random_hex().unwrap();
+        assert_eq!(node.sh(&launch(&node.ready, &Work::Update("0.3.19"), &id)).0, Some(0));
+        assert_eq!(node.end(&id), "back");
+        assert_eq!(fs::read_to_string(&program).unwrap(), before);
+        assert_eq!(fs::read_to_string(&file).ok().as_deref(), prev);
+    }
     fs::remove_dir_all(&node.dir).unwrap();
 }
 
@@ -359,4 +555,40 @@ fn haldir_and_its_file_agree_after_a_reload_that_nobody_can_judge() {
     let (end, why, text, read) = reloaded_by_command("unjudged", "v = 'deaf'\n", true);
     assert_eq!((end.as_str(), text.as_str(), read.as_str()), ("back", "v = 1\n", "v = 1\n"), "{why:?}");
     assert!(why.as_ref().unwrap().contains("unknown whether the daemon applied"), "{why:?}");
+}
+
+/// The word at the end and the reason, when both orders to read the file fail in their own way.
+fn after_two_failures(name: &str, first: &str, second: &str) -> (String, Option<String>) {
+    let node = Node::new(name);
+    let systemctl = format!(
+        "[ \"$1\" = reload ] || exit 0\n\
+         say() {{ echo \"$1\" >> \"$CONF.log\"; }}\n\
+         if grep -q 'v = 1' \"$CONF\"; then {second}; else {first}; fi\n\
+         echo 'Job for haldir.service failed.' >&2; exit 1"
+    );
+    for (program, text) in [("systemctl", systemctl.as_str()), ("journalctl", LOG)] {
+        fs::write(node.dir.join(program), format!("#!/bin/sh\n{text}\n")).unwrap();
+    }
+    let id = random_hex().unwrap();
+    let work = Work::Configure { old: "v = 1\n", new: "v = 2\n", how: Apply::Reload };
+    node.sh(&launch(&node.ready, &work, &id));
+    let end = node.end(&id);
+    let said = node.sh(&ask(&node.ready, &id)).1;
+    assert_eq!(node.text(), "v = 1\n");
+    fs::remove_dir_all(&node.dir).unwrap();
+    (end, complaint(&said))
+}
+
+/// A Haldir that refused the new file still works with the old one, whatever the second order did.
+#[test]
+fn what_haldir_runs_is_told_only_when_somebody_knows() {
+    let no = "say 'SIGHUP reload rejected'; say 'error: no such key'";
+    let (end, why) = after_two_failures("known", no, ":");
+    assert_eq!((end.as_str(), why.as_deref()), ("back", Some("no such key")));
+    let (end, why) = after_two_failures("neither", no, no);
+    assert_eq!((end.as_str(), why.as_deref()), ("down", Some("no such key")));
+    // It may have taken the new file in silence, and then refused the old one.
+    for second in [":", no] {
+        assert_eq!(after_two_failures("silent", ":", second).0, "unsure", "{second}");
+    }
 }

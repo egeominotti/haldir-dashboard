@@ -45,8 +45,12 @@ pub struct Step {
     pub kernel: Option<Load>,
     #[serde(skip)]
     pub source: Arc<Source>,
+    /// This computer as the node sees it, and the blocks there that cover it.
     #[serde(skip)]
-    pub(super) at_risk: Option<(IpAddr, String)>,
+    at_risk: Option<(IpAddr, Vec<Target>)>,
+    /// Its firewall lets those in who are never blocked, also out of a network that is.
+    #[serde(skip)]
+    spares: bool,
 }
 
 #[derive(Clone)]
@@ -84,6 +88,7 @@ pub async fn prepare(
         kernel: None,
         source,
         at_risk: None,
+        spares: false,
     };
     let view = fleet.lock().nodes.iter().find(|n| &*n.id == node).cloned();
     step.problem = match view {
@@ -109,11 +114,11 @@ pub async fn prepare(
         Some(view) => {
             (step.stopped, step.hangs) = (view.stopped, view.hangs);
             step.at_risk = step.at_risk(fleet);
-            let problem = step.fill(fleet, keys, action, &view).await.err();
-            if problem.is_none() {
-                step.comes_along(action, &view).await;
+            step.spares = lifts_everywhere(&view);
+            match step.fill(fleet, keys, action, &view).await {
+                Ok(()) => step.comes_along(action, &view).await.err(),
+                problem => problem.err(),
             }
-            problem
         }
     };
     step
@@ -121,7 +126,7 @@ pub async fn prepare(
 
 impl Step {
     /// Haldir always reads its whole file, also what somebody else wrote there and it did not know yet.
-    async fn comes_along(&mut self, action: &Action, view: &NodeView) {
+    async fn comes_along(&mut self, action: &Action, view: &NodeView) -> Result<(), Problem> {
         let starts = match (action, &self.work) {
             (Action::Restart, _) | (_, Work::Version(_) | Work::Edit { how: Apply::Restart, .. }) => true,
             (
@@ -132,9 +137,13 @@ impl Step {
                 _,
             )
             | (_, Work::Edit { .. }) => false,
-            _ => return,
+            _ => return Ok(()),
         };
         if view.unread {
+            // An edit was asked about its own text already.
+            if starts && !matches!(self.work, Work::Edit { .. }) {
+                self.settings().await.map_or(Ok(()), |settings| self.stays_connected(&settings))?;
+            }
             self.warns(if starts {
                 "Its file has other changes that Haldir has not read yet. They take effect too."
             } else {
@@ -142,7 +151,7 @@ impl Step {
             });
         }
         if self.stopped || matches!(action, Action::Observe | Action::Enforce) {
-            return;
+            return Ok(());
         }
         let next = match &self.work {
             Work::Edit { shadow, .. } => Some(*shadow),
@@ -158,14 +167,43 @@ impl Step {
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// This computer, when a block there covers it: a firewall would cut the connection.
-    fn at_risk(&self, fleet: &Fleet) -> Option<(IpAddr, String)> {
+    fn at_risk(&self, fleet: &Fleet) -> Option<(IpAddr, Vec<Target>)> {
         let from = self.source.seen_from()?.to_canonical();
-        let mut bans = fleet.bans(&self.node).into_iter();
-        let ban = bans.find(|b| Target::parse(&b.target).is_ok_and(|net| net.network().contains(&from)))?;
-        Some((from, ban.target))
+        let bans = fleet.bans(&self.node).into_iter().filter_map(|b| Target::parse(&b.target).ok());
+        Some((from, bans.filter(|net| net.network().contains(&from)).collect()))
+    }
+
+    /// What on that server would refuse `from` when `net` is blocked there.
+    fn walls(&self, settings: &Settings, from: IpAddr, net: Target) -> Vec<String> {
+        let list = toml_edit::allowed(&settings.text);
+        let mut walls = settings.walls();
+        if list.iter().any(|one| one.covers(net)) {
+            walls.clear();
+        } else if list.iter().any(|one| one.network().contains(&from)) {
+            // Before 0.3.8 a firewall got the whole network, whoever is never blocked inside it.
+            walls.retain(|wall| !self.spares && wall.contains("firewall"));
+        }
+        walls
+    }
+
+    /// The blocks that are there do not cut this connection once Haldir works with these settings.
+    pub(super) fn stays_connected(&self, settings: &Settings) -> Result<(), Problem> {
+        let Some((from, bans)) = &self.at_risk else { return Ok(()) };
+        for ban in bans {
+            let walls = self.walls(settings, *from, *ban);
+            if !walls.is_empty() {
+                return Err(format!(
+                    "{ban} is blocked there and includes {from}, the address this dashboard connects from: {} would \
+                     cut the connection to the whole server. Unblock it or never block {from} first.",
+                    walls.join(" and ")
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn says(&mut self, text: impl Into<String>) {
@@ -403,15 +441,25 @@ impl Step {
         }
         let from =
             self.source.seen_from().map(|ip| ip.to_canonical()).filter(|ip| target.network().contains(ip));
-        let from = from.filter(|ip| !list.iter().any(|net| net.network().contains(ip)));
         let walls = settings.walls();
-        if let (Some(from), false) = (from, walls.is_empty()) {
-            return Err(format!(
-                "It includes {from}, the address this dashboard connects from, and {} would cut the connection \
-                 to the whole server. Never block {from} first, then try again.",
-                walls.join(" and ")
-            ));
+        if let Some(from) = from {
+            let shut = self.walls(settings, from, target);
+            if !shut.is_empty() {
+                let known = list.iter().any(|net| net.network().contains(&from));
+                return Err(format!(
+                    "It includes {from}, the address this dashboard connects from, and {} would cut the connection \
+                     to the whole server. {}",
+                    shut.join(" and "),
+                    if known {
+                        "Before version 0.3.8 it does so to who is never blocked too. Choose a smaller network."
+                            .to_owned()
+                    } else {
+                        format!("Never block {from} first, then try again.")
+                    }
+                ));
+            }
         }
+        let from = from.filter(|ip| !list.iter().any(|net| net.network().contains(ip)));
         self.says(format!("Everything from {target} is refused, usually within a second."));
         let spared = list.iter().any(|net| target.covers(*net));
         let mut places = settings.destinations();

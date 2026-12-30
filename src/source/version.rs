@@ -82,7 +82,11 @@ impl Remote {
     /// Moves to the version in the plan. The node goes back by itself when it does not run.
     pub async fn change_version(&self, to: &str, up: bool) -> Result<Ended, Trouble> {
         let ready = self.ready()?;
-        let work = if up { Work::Update(to) } else { Work::Rollback };
+        // One that does not run has nothing to lose.
+        if self.health().await.is_ok_and(|h| h.online) {
+            self.would_start().await?;
+        }
+        let work = if up { Work::Update(to) } else { Work::Rollback(to) };
         let report = self.carry(&ready, &work).await?;
         self.changed.notify_one();
         match report.end {
@@ -97,7 +101,7 @@ impl Remote {
                 )
                 .into());
             }
-            End::Down(why) => {
+            End::Down(why) | End::Stuck(why) | End::Unsure(why) => {
                 return Err(format!(
                     "Haldir {to} does not start: {why}. The version from before is back, but it does not run either"
                 )

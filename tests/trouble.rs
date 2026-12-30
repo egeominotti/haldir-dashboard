@@ -97,16 +97,29 @@ async fn two_dashboards_cannot_mix_their_changes() {
     let dir = temp_dir();
     let haldir = Haldir::start(&bin, dir.path());
     let _sshd = slow_disk(dir.path(), 3);
+    // Who comes here has its turn, and says so.
+    let turn = dir.path().join("turn");
+    let sync = format!("#!/bin/sh\n: > '{}'\nsleep 3\n", turn.display());
+    fs::write(dir.path().join("bin/sync"), sync).unwrap();
     configure(dir.path(), "aurora", &haldir);
     let dashboard = Dashboard::open(dir.path()).await;
     dashboard.live("aurora").await;
     let source = dashboard.source("aurora").await;
-    let one = run(&dashboard, &source, "aurora", json!({"do": "allow", "target": ALLOW}));
-    let two = async {
-        sleep(Duration::from_millis(1500)).await;
-        run(&dashboard, &source, "aurora", json!({"do": "allow", "target": "198.51.100.0/24"})).await
+    let plan = async |target: &str| {
+        let engine = Arc::new(Engine::new(dashboard.fleet.clone(), None));
+        let action = serde_json::from_value(json!({"do": "allow", "target": target})).unwrap();
+        let plan = engine.prepare(action, vec![("aurora".to_owned(), Arc::clone(&source))]).await.unwrap();
+        (engine, plan["id"].as_str().unwrap().to_owned())
     };
-    let (one, two) = tokio::join!(one, two);
+    // Both read the same file.
+    let ((first, one), (second, two)) = (plan(ALLOW).await, plan("198.51.100.0/24").await);
+    let one = tokio::spawn(async move { first.run(&one).await.unwrap().remove(0) });
+    while !turn.exists() {
+        assert!(!one.is_finished(), "{}", one.await.unwrap().text);
+        sleep(Duration::from_millis(50)).await;
+    }
+    let two = second.run(&two).await.unwrap().remove(0);
+    let one = one.await.unwrap();
     let text = fs::read_to_string(&haldir.config).unwrap();
     assert_eq!((one.status, two.status), (Status::Done, Status::Failed), "{} / {}", one.text, two.text);
     assert!(text.contains(ALLOW) && !text.contains("198.51.100.0/24"));

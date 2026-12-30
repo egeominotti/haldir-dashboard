@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use haldir_dashboard::source::Source;
 use haldir_dashboard::source::apply::Apply;
+use haldir_dashboard::source::trouble::Trouble;
 use support::{Dashboard, Haldir, Sshd, configure, haldir_bin, temp_dir, version};
 
 const SUDO: &str = "while [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"";
@@ -156,4 +157,48 @@ async fn a_change_of_version_without_counters_is_done() {
     let done = node.change_version(&to, false).await.map_err(|why| why.text()).unwrap();
     assert_eq!(done.1, format!("Haldir {} is running.", version(&service.bin)));
     dashboard.nodes.close().await;
+}
+
+/// The first order reaches Haldir and nobody hears so, the next `lost` ones do not reach it.
+async fn silent_change(lost: u32) -> (String, String, bool) {
+    let dir = temp_dir();
+    let Some(service) = Service::start(dir.path(), |text| text) else { return Default::default() };
+    let (_sshd, dashboard, source) = service.watched(dir.path()).await;
+    let programs = service.programs();
+    let count = dir.path().join("orders");
+    let systemctl = format!(
+        "case \"$*\" in reload*)\n\
+           echo >> {count}; n=$(($(wc -l < {count})))\n\
+           [ $n != 1 ] || {{ kill -HUP $(cat {pid}); sleep 2; }}\n\
+           [ $n -gt $((1 + {lost})) ] || {{ echo 'Connection timed out' >&2; exit 1; }};;\n\
+         esac\n{}",
+        programs[0].1,
+        count = count.display(),
+        pid = service.pid.display()
+    );
+    for (name, text) in [("systemctl", systemctl.as_str()), ("journalctl", "exit 1")] {
+        fs::write(dir.path().join("programs").join(name), format!("#!/bin/sh\n{text}\n")).unwrap();
+    }
+    let node = source.remote().unwrap();
+    let old = node.read_config().await.map_err(|why| why.text()).unwrap();
+    let new = old.replacen("shadow_mode = false", "shadow_mode = true", 1);
+    assert_ne!(old, new);
+    let why = node.configure(&old, &new, Apply::Reload, true).await.unwrap_err();
+    let lost = matches!(why, Trouble::Lost(_));
+    dashboard.nodes.close().await;
+    (why.text(), fs::read_to_string(&service.haldir.config).unwrap().replace(&old, "old"), lost)
+}
+
+/// Haldir works with the new file while the old one is back: "Nothing was touched" would be wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_that_was_taken_in_silence_is_not_forgotten() {
+    if haldir_bin().is_none() {
+        return;
+    }
+    let (why, file, lost) = silent_change(1).await;
+    assert!(why.ends_with("The previous configuration is back and running") && !lost, "{why}");
+    assert_eq!(file, "old");
+    let (why, file, lost) = silent_change(9).await;
+    assert!(why.ends_with("but Haldir may still work with the new one") && lost, "{why}");
+    assert_eq!(file, "old");
 }
