@@ -80,7 +80,8 @@
 {/if}
 
 <style>
-  .app:not([hidden]) { height: 100%; display: grid; grid-template-rows: 48px minmax(0, 1fr) 28px; }
+  .app { height: 100%; display: grid; grid-template-rows: 48px minmax(0, 1fr) 28px; }
+  .app[hidden] { display: none; }
   main { display: grid; grid-template-columns: minmax(0, 1fr) 408px; min-height: 0; }
   main.alone { grid-template-columns: minmax(0, 1fr); }
   .view { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
