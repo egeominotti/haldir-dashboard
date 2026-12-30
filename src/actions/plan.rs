@@ -196,10 +196,13 @@ impl Step {
         for ban in bans {
             let walls = self.walls(settings, *from, *ban);
             if !walls.is_empty() {
+                // Where its firewall stops those too, that list does not help.
+                let known = toml_edit::allowed(&settings.text).iter().any(|net| net.network().contains(from));
                 return Err(format!(
                     "{ban} is blocked there and includes {from}, the address this dashboard connects from: {} would \
-                     cut the connection to the whole server. Unblock it or never block {from} first.",
-                    walls.join(" and ")
+                     cut the connection to the whole server. Unblock it{} first.",
+                    walls.join(" and "),
+                    if known { String::new() } else { format!(" or never block {from}") }
                 ));
             }
         }
