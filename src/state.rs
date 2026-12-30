@@ -159,10 +159,13 @@ impl Fleet {
             near.filter(|(_, e)| told.contains(&e.id)).map(|(at, _)| start + at).collect();
         for event in events {
             let what = |e: &ThreatEvent| sign(e).map(|s| s.what);
+            let near = event.ts.saturating_sub(SAME_MS);
+            let start = waiting.partition_point(|at| here.get(*at).is_some_and(|e| e.ts < near));
             let twin = waiting
                 .iter()
+                .skip(start)
                 .filter_map(|at| Some((*at, here.get(*at)?)))
-                .filter(|(_, e)| e.ts.abs_diff(event.ts) <= SAME_MS)
+                .take_while(|(_, e)| e.ts <= event.ts + SAME_MS)
                 .filter(|(_, e)| told.contains(&e.id) && e.node == event.node && e.actor == event.actor)
                 .filter(|(_, e)| e.layer == event.layer && what(e) == what(&event))
                 .min_by_key(|(_, e)| e.ts.abs_diff(event.ts))
