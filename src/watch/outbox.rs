@@ -18,6 +18,9 @@ const MAX: usize = 100;
 const OLD_MS: u64 = 120_000;
 const FIRST_PAUSE_MS: u64 = 15_000;
 const LAST_PAUSE_MS: u64 = 120_000;
+/// About a quarter of an hour. A receiver that takes a message and never says so would get the same
+/// one for ever, and none of those behind it.
+const MAX_UNANSWERED: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -73,6 +76,8 @@ pub struct Memory {
     waiting: VecDeque<Message>,
     /// Messages that had to go, which nobody was told yet.
     dropped: u64,
+    /// How often the first one was taken without an answer.
+    unanswered: u32,
     /// Until one arrives.
     pub failed: Option<Failed>,
     #[serde(skip)]
@@ -132,6 +137,7 @@ impl Memory {
     }
 
     fn is_done(&mut self, about_dropped: bool) {
+        self.unanswered = 0;
         if about_dropped {
             self.dropped = 0;
         } else {
@@ -161,8 +167,22 @@ impl Memory {
         }
         let (message, about_dropped) = self.next(now)?;
         let outcome = webhook.send(&message, now).await;
+        self.settle(outcome, about_dropped, now)
+    }
+
+    fn settle(&mut self, outcome: Outcome, about_dropped: bool, now: u64) -> Option<String> {
+        if let Outcome::Unanswered(why) = &outcome {
+            self.unanswered += 1;
+            if self.unanswered >= MAX_UNANSWERED {
+                self.is_done(about_dropped);
+                let why = format!("it got a message {MAX_UNANSWERED} times and never answered: {why}");
+                let said = format!("The webhook goes on with the next message: {why}.");
+                self.failed = Some(Failed { at: now, why, lost: true });
+                return Some(said);
+            }
+        }
         match outcome {
-            Outcome::Later(why) => {
+            Outcome::Later(why) | Outcome::Unanswered(why) => {
                 let first = self.pause == 0;
                 self.pause = (self.pause * 2).clamp(FIRST_PAUSE_MS, LAST_PAUSE_MS);
                 self.next_try = now + self.pause;
@@ -185,5 +205,27 @@ impl Memory {
                 Some(said)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_receiver_that_never_answers_does_not_hold_back_the_others() {
+        let mut memory = Memory::default();
+        memory.push(Message::test(1));
+        memory.push(Message::test(2));
+        for _ in 1..MAX_UNANSWERED {
+            memory.settle(Outcome::Unanswered("timed out".into()), false, 10);
+            // A failure of another kind says nothing about whether it has the message.
+            memory.settle(Outcome::Later("no network".into()), false, 10);
+            assert_eq!(memory.waiting(), 2);
+        }
+        assert!(memory.settle(Outcome::Unanswered("timed out".into()), false, 10).is_some());
+        assert_eq!((memory.waiting(), memory.unanswered), (1, 0));
+        assert!(memory.failed.as_ref().is_some_and(|f| f.lost));
+        assert_eq!(memory.waiting.front().map(|m| m.at), Some(2));
     }
 }

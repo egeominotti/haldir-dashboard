@@ -614,3 +614,97 @@ fn a_clock_that_goes_further_away_is_told_again() {
     w.clock(0, 90_000);
     assert_eq!(w.kinds(10 * MIN), [""; 0]);
 }
+
+#[test]
+fn a_clock_that_was_ahead_does_not_silence_what_comes_after_it_is_right() {
+    const DAY: u64 = 24 * 60 * MIN;
+    let sign = |at, who: &str| Sign { at, who: who.into(), what: "a decoy AWS key".into(), inside: false };
+    // The first look was with a clock a month ahead, compared to which the node was behind.
+    let mut w = Watch::new(&["a"]);
+    let old = w.now - 2 * DAY * 1000;
+    w.nodes[0].signs = vec![sign(old + 60_000, "203.0.113.1")];
+    w.nodes[0].disk_low = Some(45 << 20);
+    assert_eq!(w.kinds(MIN), ["disk_low"]);
+    w.nodes[0].disk_low = None;
+    let month = 30 * DAY * 1000;
+    let before = w.now;
+    w.now += month;
+    w.decider = Decider::default();
+    w.nodes[0].signs[0].at += month;
+    w.nodes[0].disk_low = Some(45 << 20);
+    assert_eq!(w.kinds(5 * MIN), ["disk_low"], "what was there before the first look is not news");
+    // It is put right. The node was asked for its own clock before, and is asked again within a minute.
+    w.now -= month;
+    assert_eq!(w.kinds(MIN), [""; 0]);
+    assert!(w.now > before);
+    w.restart();
+    w.nodes[0].signs[0].at = old;
+    w.nodes[0].signs.push(sign(w.now + 5_000, "203.0.113.2"));
+    let texts = w.texts(5 * MIN);
+    assert!(texts.len() == 1 && texts[0].starts_with("203.0.113.2 used"), "{texts:?}");
+    // Also what was told before is over an hour later, and not in a month.
+    w.nodes[0].disk_low = None;
+    assert_eq!(w.kinds(70 * MIN), [""; 0]);
+    w.nodes[0].disk_low = Some(45 << 20);
+    assert_eq!(w.kinds(MIN), ["disk_low"]);
+}
+
+/// Some computers begin in 1970, until they hear the time from the network.
+#[test]
+fn a_clock_that_starts_far_behind_brings_no_old_news() {
+    let mut w = Watch::new(&["a"]);
+    let sign =
+        |at, n: u8| Sign { at, who: format!("203.0.113.{n}"), what: "a decoy AWS key".into(), inside: false };
+    w.nodes[0].signs = vec![sign(w.now - 400_000, 1), sign(w.now, 2)];
+    assert_eq!(w.kinds(MIN), ["intruder"]);
+    let now = w.now;
+    w.restart();
+    w.now = 1_000;
+    assert_eq!(w.kinds(30), [""; 0]);
+    w.now = now + 60_000;
+    assert_eq!(w.kinds(30 * MIN), [""; 0]);
+    w.nodes[0].signs.push(sign(w.now, 3));
+    assert_eq!(w.kinds(MIN), ["intruder"]);
+}
+
+#[test]
+fn a_clock_set_back_does_not_shorten_an_absence() {
+    let mut w = Watch::new(&["a", "b"]);
+    w.set("a", Some(Unreachable));
+    assert_eq!(w.kinds(30 * MIN), ["node_unreachable"]);
+    w.now -= 2 * 3_600_000;
+    assert_eq!(w.kinds(10 * MIN), [""; 0]);
+    w.set("a", None);
+    let texts = w.texts(5 * MIN);
+    assert!(texts[0].starts_with("a is back. It was away for 39 minutes."), "{texts:?}");
+}
+
+#[test]
+fn who_turns_attacks_off_hears_no_more_of_them() {
+    let sign = |at, n: u8| Sign {
+        at,
+        who: format!("203.0.113.{n}"),
+        what: "a decoy AWS key".into(),
+        inside: n % 2 == 0,
+    };
+    let mut w = Watch::new(&["a"]);
+    w.nodes[0].signs = vec![sign(w.now, 1)];
+    assert_eq!(w.kinds(MIN), ["intruder"]);
+    // These wait for the ten minutes to pass.
+    w.nodes[0].signs.extend([sign(w.now, 2), sign(w.now, 3)]);
+    assert_eq!(w.kinds(MIN), [""; 0]);
+    let all = std::mem::take(&mut w.nodes[0].signs);
+    w.decider.quiet = true;
+    assert_eq!(w.kinds(20 * MIN), [""; 0]);
+    let meanwhile = sign(w.now, 5);
+    w.restart();
+    w.decider.quiet = true;
+    assert_eq!(w.kinds(20 * MIN), [""; 0]);
+    // On again: what happened while nobody wanted to know is not news.
+    w.decider.quiet = false;
+    w.nodes[0].signs = all;
+    w.nodes[0].signs.push(meanwhile);
+    assert_eq!(w.kinds(20 * MIN), [""; 0]);
+    w.nodes[0].signs.push(sign(w.now, 7));
+    assert_eq!(w.texts(MIN).len(), 1);
+}

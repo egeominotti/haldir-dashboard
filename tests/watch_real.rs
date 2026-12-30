@@ -8,14 +8,16 @@ mod support;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use haldir_dashboard::model::now_ms;
 use haldir_dashboard::watch::decide::Limits;
 use haldir_dashboard::watch::service::Manager;
 use support::receiver::Receiver;
-use support::{Haldir, Sshd, configure, haldir_bin, temp_dir};
+use support::{Haldir, Sshd, configure, free_port, haldir_bin, temp_dir};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -265,7 +267,100 @@ fn the_service_is_installed_replaced_and_removed_without_sudo() {
 
 #[test]
 fn a_systemd_unit_keeps_unusual_paths_intact() {
+    // Tried with systemd 252. It takes `$$` for two of them here, and nothing makes it accept a quote.
     let unit = Manager::Systemd.render("/home/a b/100%/$x/haldir-dashboard", "/home/a b", "/usr/bin:/o\"p");
-    assert!(unit.contains("ExecStart=\"/home/a b/100%%/$$x/haldir-dashboard\" watch\n"), "{unit}");
+    assert!(unit.contains("ExecStart=\"/home/a b/100%%/$x/haldir-dashboard\" watch\n"), "{unit}");
+    for (path, can) in
+        [("/home/a b/$x%/h", true), ("/o'neill/h", false), ("/a\"b/h", false), ("/a\\b/h", false)]
+    {
+        assert_eq!(Manager::Systemd.can_start(path), can, "{path}");
+        assert!(Manager::Launchd.can_start(path));
+    }
     assert!(unit.contains("Environment=\"PATH=/usr/bin:/o\\\"p\"\n"));
+}
+
+/// The program with one message to send, about a node that nobody listens for.
+fn with_a_message(home: &Path, receiver: &Receiver) {
+    fs::write(
+        home.join("ssh_config"),
+        format!("Host aurora\n  HostName 127.0.0.1\n  Port {}\n", free_port()),
+    )
+    .unwrap();
+    append(
+        home,
+        &format!(
+            "ssh_config = \"{}/ssh_config\"\n[[nodes]]\nhost = \"aurora\"\n[alerts]\nwebhook = \"{}\"\n",
+            home.display(),
+            receiver.url("hook")
+        ),
+    );
+    let waiting = serde_json::json!({ "waiting": [
+        { "at": now_ms(), "kind": "node_back", "node": "aurora", "text": "aurora is back." }
+    ] });
+    fs::write(home.join(".haldir/alerts.json"), waiting.to_string()).unwrap();
+}
+
+/// In a group of its own, as a shell starts it.
+fn in_background(home: &Path) -> Child {
+    let mut command = Command::new("sh");
+    // As `nohup` starts it. The shell becomes the program, with the same number.
+    command.args(["-c", "trap '' HUP; exec \"$0\" watch", env!("CARGO_BIN_EXE_haldir-dashboard")]);
+    command.env("HOME", home).process_group(0);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+}
+
+fn signal(name: &str, target: &str) {
+    assert!(Command::new("kill").args([name, "--", target]).status().unwrap().success());
+}
+
+fn arrives(receiver: &Receiver) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while receiver.count() == 0 {
+        assert!(Instant::now() < end, "never sent");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_message_on_its_way_is_not_sent_again_after_ctrl_c() {
+    let dir = temp_dir();
+    let receiver = Receiver::start();
+    receiver.answer(200, "ok", Duration::from_secs(2));
+    with_a_message(dir.path(), &receiver);
+    let mut child = in_background(dir.path());
+    arrives(&receiver);
+    // A terminal tells everybody, also the program that sends.
+    signal("-INT", &format!("-{}", child.id()));
+    assert!(child.wait().unwrap().success());
+    let left = fs::read_to_string(dir.path().join(".haldir/alerts.json")).unwrap();
+    assert!(left.contains("\"waiting\":[]"), "{left}");
+}
+
+#[test]
+fn it_goes_on_when_the_terminal_closes_if_it_was_started_with_nohup() {
+    let dir = temp_dir();
+    let receiver = Receiver::start();
+    with_a_message(dir.path(), &receiver);
+    let mut child = in_background(dir.path());
+    arrives(&receiver);
+    signal("-HUP", &child.id().to_string());
+    std::thread::sleep(Duration::from_secs(3));
+    let ended = child.try_wait().unwrap();
+    signal("-TERM", &child.id().to_string());
+    assert!(ended.is_none() && child.wait().unwrap().success(), "{ended:?}");
+}
+
+/// To see whether alerts run, the page tries to take what the program holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_from_the_page_does_not_stop_it_from_starting() {
+    let dir = temp_dir();
+    fs::create_dir_all(dir.path().join(".haldir")).unwrap();
+    let look = fs::File::create(dir.path().join(".haldir/watch.lock")).unwrap();
+    look.lock().unwrap();
+    let page = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(look);
+    });
+    haldir_dashboard::watch::run(dir.path(), LIMITS, std::future::ready(())).await.unwrap();
+    page.join().unwrap();
 }

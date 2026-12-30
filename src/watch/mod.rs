@@ -177,6 +177,7 @@ async fn watch(
     let began = now_ms();
     let mut mistake = mistake.map(|why| Alert::BrokenSettings { why: why.to_owned() });
     let mut attacks = config.alerts.attacks.then(Attacks::default);
+    memory.decider.quiet = attacks.is_none();
     let look = async {
         loop {
             tokio::select! {
@@ -314,7 +315,12 @@ async fn ask_certificates(fleet: &Fleet, sources: &Sources, certificates: &Certi
 fn alone(path: &Path) -> Result<File, String> {
     let file = File::options().write(true).create(true).truncate(false).open(path);
     let mut file = file.map_err(|err| format!("cannot create {}: {err}", path.display()))?;
-    if file.try_lock().is_err() {
+    // The page takes it for an instant to see whether somebody else has it.
+    let free = (0..10).any(|n| {
+        std::thread::sleep(Duration::from_millis(if n == 0 { 0 } else { 50 }));
+        file.try_lock().is_ok()
+    });
+    if !free {
         return Err("alerts are already running on this computer".into());
     }
     // For the page, which can be newer. Not worth ending for.
@@ -348,7 +354,7 @@ pub async fn try_all(home: &Path) -> Result<Vec<(&'static str, Option<String>)>,
     if let Some(webhook) = &alerts.webhook {
         let wrong = match webhook.send(&message, now).await {
             Outcome::Sent => None,
-            Outcome::Later(why) | Outcome::Refused(why) => Some(why),
+            Outcome::Later(why) | Outcome::Unanswered(why) | Outcome::Refused(why) => Some(why),
         };
         out.push((service_name(webhook.service()), wrong));
     }
