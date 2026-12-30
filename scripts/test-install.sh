@@ -257,7 +257,7 @@ test_uninstall_with_alerts() {
         ok "alerts that cannot be stopped keep the program" || bad "alerts that cannot be stopped keep the program"
 
     rm "$bin"
-    install --uninstall && says "still start at login" && ok "alerts left without their program are told" ||
+    install --uninstall && says "is still there" && ok "alerts left without their program are told" ||
         bad "alerts left without their program are told"
 
     with_alerts "$file" /opt/other/haldir-dashboard 0

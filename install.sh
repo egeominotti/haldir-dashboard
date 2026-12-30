@@ -94,7 +94,7 @@ uninstall() {
         echo "Removed $bin/$name"
     else
         echo "$name is not installed in $bin"
-        [ -z "$alerts" ] || echo "Its alerts still start at login. Install it again, then uninstall it: $alerts"
+        [ -z "$alerts" ] || echo "The service of its alerts is still there. Install it again, then uninstall it: $alerts"
     fi
     for left in dashboard.toml dashboard-actions.jsonl mesh; do
         [ ! -e "$home/$left" ] || echo "Your own files stay: $home/$left"
